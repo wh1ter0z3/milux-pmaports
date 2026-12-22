@@ -1,11 +1,11 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=mocha-radio
 pkgver=0.1
-pkgrel=5
+pkgrel=6
 pkgdesc="Tiny touch FM radio for the Xiaomi Mi Pad 1 (front end for mocha-fm)"
 url="https://postmarketos.org"
 arch="all"
-license="MIT"
+license="GPL-3.0-or-later"
 depends="cmd:sudo font-dejavu"
 makedepends="wayland-dev wayland-protocols stb"
 options="!check"
@@ -20,7 +20,7 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-b77bc98e4fc37e2291bbff20720d328ae65763290773db4d6beeaab503a23c1c545eca2141f407ac3832571ddec5b14f62e36f4e673450b0b414781247cdb58b  mocha-radio.c
-2a093778438fdb0bc3cb876b9c72211982308ef25fa27b365fc285c4f4f21cf7427a8a8519cc2afdee6a1f3897f048d61765b37540b647f981f5e676e1d1932d  Makefile
+23c8dbf9eff3d8a1014bcb623c820d4ac420cbbf1f01c4e2026ac1a09562d3df5d6375a6e1ddb80f08ee0436e4df06b779af5f162d9de2b6be85e8c8afe8ec40  mocha-radio.c
+c2dec36284f33c3e758c2f0defea7d20ed36da4f80690ffae7bc2aceb2d6d0dd9a6e23fcb155fa337ba41207a9d5ad5f1d6e84445ee8efca6b1df2f03b86073a  Makefile
 857a15d3710d63a4b3735f3347f1b6bbecad0f5cc0ddd68d45b4d56ef27fc1c1c2b6ead7972eb806362b862763fab7d2b430ab435cae000071f668ddacdca50d  mocha-radio.desktop
 "

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # build-image.sh: MiLux system image for the Mi Pad 1 (APP = /boot, UDA = root) with pmbootstrap.
 #
 # Run it on the build host, in the pmbootstrap checkout, after building the packages of this repository

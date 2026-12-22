@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha-fm: BCM4354 FM radio on the Xiaomi Mi Pad (root). The headphone cable is the antenna.
 #   mocha-fm on [MHz] [speaker|headset|none]   start (default: the last station or 98.3, speaker)
 #   mocha-fm path speaker|headset|none | tune MHz | next | prev | vol 0-255|up|down | rssi | scan | rds [secs]

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # Mi Pad 1 (Wi-Fi only, no modem, no printing): drop Nura's phone and desktop extras. Safe to run again.
 # Run on the tablet as the desktop user (uses sudo).
 set -e

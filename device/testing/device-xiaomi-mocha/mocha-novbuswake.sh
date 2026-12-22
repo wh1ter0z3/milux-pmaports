@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # systemd-shutdown hook ($1 = poweroff|reboot|halt|kexec), run right before the kernel powers off.
 # A charger plugged into the switched-off tablet wakes the PMIC (the palmas-usb extcon leaves the
 # VBUS interrupt unmasked), but that boot then stalls on a black screen until a 30 s power-key

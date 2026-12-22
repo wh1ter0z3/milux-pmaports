@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # Plymouth: the mocha-charge theme (postmarketOS logo + charging screen), unless the administrator chose another
 conf=/etc/plymouth/plymouthd.conf
 if ! grep -q '^Theme=' "$conf" 2>/dev/null || grep -q '^Theme=pmos-spin' "$conf" 2>/dev/null; then

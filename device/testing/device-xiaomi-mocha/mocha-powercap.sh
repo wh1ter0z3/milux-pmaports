@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha-powercap: CPU/GPU clock ceilings for the Mi Pad 1 (mocha).
 #  - the power profile (Settings / quick settings, via tuned-ppd) sets the ceiling
 #  - reactive capping against the battery: a worn cell sags hard under load, so when VDD_BAT droops the clocks

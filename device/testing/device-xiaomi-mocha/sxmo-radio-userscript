@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # title="$icon_mus Radio"
 # Sxmo menu for mocha-fm (FM radio; keep the earphones plugged in: they are the antenna)
 . sxmo_common.sh

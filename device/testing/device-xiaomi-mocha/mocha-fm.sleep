@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # systemd-sleep hook: the FM path is partly set up with raw codec writes (I2S4 power, DAC1 from IF4), which the
 # codec's register cache restores to its own values on resume; set the radio up again if it was playing.
 [ "$1" = post ] || exit 0

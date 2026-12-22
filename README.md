@@ -67,7 +67,7 @@ the Nura pmaports at commit `6f09f17b585752ea23c602102df662f5067c0d18`; postmark
 
        pmbootstrap init    # device xiaomi-mocha, UI sxmo-de-sway, systemd
        pmbootstrap build linux-postmarketos-grate mesa device-xiaomi-mocha --arch armv7
-       pmbootstrap build milux-shell milux-home milux-lock milux-settings milux-videos wvkbd \
+       pmbootstrap build milux-shell milux-home milux-lock milux-settings milux-videos milux-camera wvkbd \
            mocha-radio milux-video gst-plugins-bad milux-mocha --arch armv7
 
 4. Image: `image/build-image.sh` (read its header: it needs `APORTS` and a `PASSFILE` with the first login PIN,
@@ -111,7 +111,14 @@ tablet: see `docs/FIRMWARE.md`. Without them the tablet still boots and runs; th
 
 - `milux-autobrightness` (device package) is a Python daemon that runs for the whole session; the MiLux shell's
   design rules want no Python daemons in always-running parts. It should become C or a shell loop.
-- `milux-camera` (in milux-shell) has no APKBUILD yet, so `milux-mocha` cannot depend on it.
+
+## Licence
+
+Our own code (device package scripts and configs, mocha-radio, the image scripts, vplay) is **GPL-3.0-or-later**,
+see [LICENSE](LICENSE) and the SPDX header in each file. Third-party code keeps its licence: the kernel and its
+patches GPL-2.0-only, Mesa and its patches MIT (Mesa's own terms), gst-plugins-bad GPL/LGPL, the NB12 GStreamer
+element LGPL-2.1-or-later (its header), U-Boot patches GPL-2.0+, and the postmarketOS parts of the device package MIT.
+[LICENSES.md](LICENSES.md) has the details and what is still open.
 
 ## Contact
 

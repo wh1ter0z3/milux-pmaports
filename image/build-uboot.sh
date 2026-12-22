@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # build-uboot.sh: plain upstream U-Boot v2026.07 for the Mi Pad 1 (board/xiaomi/mocha, mocha_defconfig) in the
 # chainload configuration of doc/board/xiaomi/mocha.rst, started by the stock bootloader from LNX. No overlay; one
 # code change (uboot-patches/0001): honour the stock bootloader's mem= (r2 ATAGs) for U-Boot's RAM and the kernel's

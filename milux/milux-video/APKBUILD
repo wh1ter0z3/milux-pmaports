@@ -1,11 +1,12 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-video
 pkgver=0.1
-pkgrel=2
+pkgrel=3
 pkgdesc="MiLux hardware video playback: Tegra VDE NB12 frames to GL (nb12glconvert) and the vplay player"
 url="https://postmarketos.org"
 arch="armv7"
-license="LGPL-2.1-or-later"
+# gstnb12glconvert.c: LGPL-2.1-or-later (its header, as GStreamer plugins); vplay: GPL-3.0-or-later
+license="LGPL-2.1-or-later AND GPL-3.0-or-later"
 # gst-plugins-bad r10+: v4l2codecs knows NB12; gst-play-1.0 and glimagesink are in -base
 depends="gst-plugins-bad>=1.28.9-r10 gst-plugins-base"
 makedepends="gst-plugins-base-dev"
@@ -26,5 +27,5 @@ package() {
 }
 sha512sums="
 1a0228db9383f79c1a57ac090650abbc3315edbf89b6e4bae21b7d48437cacf8c73da4ad74aa738243e041373b75348e4bcba99ed61def45a66a796aeaa1dcf8  gstnb12glconvert.c
-b0ebed2822c60e0b60c4fa9787349307e4617c3d84b6920f6a6ddababedf784d2296859c59b829eff477ed026dc4db0f10c0b32e3d0e00b65ab91c53aa012640  vplay
+2c35051b31214f1406d99acbaff21ea613fc494b5155167d1e4268ff341b764dd717ca00791c351a2da115a13993c34c09a4d081a1890164ede1b5e345ac6ae5  vplay
 "

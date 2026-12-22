@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # Flash Nura to a Mi Pad 1 in stock fastboot: U-Boot to LNX, Nura's boot partition to APP, its root to UDA.
 # Usage: ./flash.sh [image dir]   (u-boot-mocha-upstream.img, boot.simg, root.simg)
 set -e

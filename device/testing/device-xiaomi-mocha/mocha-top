@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha-top: one line per second with what htop cannot show on the Mi Pad: CPU load/clock, GPU load/clock
 # (gpu_load needs kernel r101+), memory clock, temperatures, battery power, RAM. mocha-top [interval]
 I=${1:-1}

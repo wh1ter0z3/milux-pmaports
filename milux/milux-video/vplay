@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # vplay: play a video with the Tegra VDE hardware H.264 decoder.
 #
 # v4l2slh264dec (Tegra VDE) hands NB12 frames (YUV420, NVIDIA block-linear)

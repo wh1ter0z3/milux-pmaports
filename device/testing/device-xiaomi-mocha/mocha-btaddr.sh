@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha-btaddr: give the BCM4354 its own Bluetooth address. Its firmware default (43:50:C0:00:00:00) is flagged
 # invalid by the kernel, which leaves the controller unconfigured until an address is set. Xiaomi stores the
 # unit's address in the BKB eMMC partition: "XIAOMIBT!" then 6 bytes, least significant first.

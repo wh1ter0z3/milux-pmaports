@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # vbench.sh hw|sw clip  -> /var/tmp/vbench-<mode>-<clip>.log
 # Plays a clip to glimagesink (sync on, real time) and logs fps/drops
 # (fpsdisplaysink), process CPU and whole-system CPU.

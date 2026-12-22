@@ -6,6 +6,11 @@ Dates are UTC.
 
 Split from the MiLux workbench.
 
+- Licence: our own code is GPL-3.0-or-later (`LICENSE`, SPDX headers); device-xiaomi-mocha r94 is
+  `GPL-3.0-or-later AND MIT`, mocha-radio r6 GPL-3.0-or-later, milux-video r3 `LGPL-2.1-or-later AND GPL-3.0-or-later`.
+- milux-mocha r1 also pulls in milux-camera.
+- Third-party author email addresses kept as in the upstream sources.
+
 - device-xiaomi-mocha r93: installs `/etc/milux-shell/device.conf` for the MiLux shell, the Sxmo device profile,
   the FM radio menu (now the newer one with next/previous station), GeoClue switches for the absent modem and
   GPS, and a drop-in ordering milux-backlight-floor after the lp8556's restored brightness. The Bluetooth patchram

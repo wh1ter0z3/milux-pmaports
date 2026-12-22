@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # check-partitions.sh [--fix]: with the Mi Pad RAM-booted into TWRP, hash every eMMC partition except APP (p26) and
 # UDA (p29) on the tablet and compare with your own full backup taken earlier (BACKUP: a directory with one
 # pNN-NAME.img per partition and their SHA256SUMS.local, as `sha256sum pNN-*.img`). Prints OK / DIFFERS per partition.

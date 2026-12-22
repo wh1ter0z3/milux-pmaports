@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # customize-rootfs.sh ROOTFS USERNAME [INPUTS]
 #
 # Runs as root on the build host between `pmbootstrap install --no-image` and the image run (build-image.sh).

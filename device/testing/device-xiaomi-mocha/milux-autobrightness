@@ -1,4 +1,6 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # milux-autobrightness: automatic backlight from the ambient light sensor (ISL29035), with the stock Mi Pad curve.
 # Runs as the user (systemd user unit milux-autobrightness.service; the video group may write the backlight).
 #

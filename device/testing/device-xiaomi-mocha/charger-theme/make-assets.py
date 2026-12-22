@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # make-assets.py THEME_SRC OUTDIR: U-Boot splash (splash.bmp, Tux) and the mocha Plymouth charger theme's images.
 # THEME_SRC: pmos-spin theme directory (top/left/right.png, the postmarketOS logo in three layers).
 import sys, os, subprocess

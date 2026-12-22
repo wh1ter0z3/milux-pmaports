@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 psigod
 /* mocha-radio: a tiny touch FM radio front end for the Xiaomi Mi Pad 1 (mocha).
  *
  * Plain Wayland client (wl_shm + xdg-shell, no toolkit, no GL) with text drawn by stb_truetype,

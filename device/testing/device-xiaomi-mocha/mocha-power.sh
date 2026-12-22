@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # Mi Pad (mocha) power safety: charger setup (bq24192 /CE, input limits, charge hold), the INA231 droop alert, a clean
 # shutdown before an empty or worn cell browns out; logs every 10 s.
 # Tunables: /etc/mocha/power.conf (shipped, stock defaults), then /etc/mocha/power.conf.d/*.conf (local overrides).

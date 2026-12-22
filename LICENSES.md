@@ -1,30 +1,28 @@
 # Licences
 
-Every package keeps the licence it had; nothing was relicensed. Unclear cases are listed as questions instead of
-guessed.
+Our own code is GPL-3.0-or-later ([LICENSE](LICENSE), full text). Third-party code keeps its licence, headers and
+author lines. Each own file says which applies in its `SPDX-License-Identifier` line.
 
-## Known
-
-| Component | Licence | Source of the information |
+| Component | Licence | Notes |
 |---|---|---|
-| `device/testing/linux-postmarketos-grate` (APKBUILD, config, patches) | GPL-2.0-only | `license=` (the Linux kernel); a few patched files keep their own compatible SPDX lines |
-| `temp/mesa` | MIT AND SGI-B-2.0 AND BSL-1.0 | `license=` (Mesa); our patches follow the files they change |
-| `milux/gst-plugins-bad` | GPL-2.0-or-later LGPL-2.0-or-later | `license=` (GStreamer) |
-| `milux/milux-video` | LGPL-2.1-or-later | `license=`, SPDX line in `gstnb12glconvert.c` |
-| `milux/milux-video/nb12-egltest.c` | MIT | SPDX line (a test tool, not packaged) |
-| `milux/mocha-radio` | MIT | `license=` |
-| `device/testing/device-xiaomi-mocha` | MIT | `license=` (postmarketOS device package convention) |
-| `patches/kernel-series`, `patches/mesa-wip` | as the kernel / Mesa above | |
-| `patches/u-boot` | GPL-2.0+ (U-Boot) | the files they change |
+| `device/testing/device-xiaomi-mocha`: our scripts (mocha-power, mocha-powercap, mocha-charger, mocha-fm, mocha-fm-rds, mocha-top, mocha-btaddr, milux-autobrightness, the install scripts, the Sxmo profile and radio menu, `make-assets.py`) and configs | GPL-3.0-or-later | SPDX headers on the scripts |
+| `device/testing/device-xiaomi-mocha`: `deviceinfo` and the APKBUILD skeleton | MIT | from postmarketOS; package `license="GPL-3.0-or-later AND MIT"` |
+| `milux/mocha-radio` | GPL-3.0-or-later | |
+| `milux/milux-video`: `gstnb12glconvert.c` | LGPL-2.1-or-later | its own header (kept) |
+| `milux/milux-video`: `vplay`, `vbench.sh`, `Makefile` | GPL-3.0-or-later | package `license="LGPL-2.1-or-later AND GPL-3.0-or-later"` |
+| `milux/milux-video/nb12-egltest.c` | MIT | its own header (kept; a test tool, not packaged) |
+| `milux/milux-mocha` | GPL-3.0-or-later | meta-package |
+| `image/` | GPL-3.0-or-later | SPDX headers |
+| `device/testing/linux-postmarketos-grate` (APKBUILD, config, patches), `patches/kernel-series` | GPL-2.0-only | the Linux kernel |
+| `temp/mesa`, `patches/mesa-wip` | MIT AND SGI-B-2.0 AND BSL-1.0 | Mesa; patches follow the files they change |
+| `milux/gst-plugins-bad` | GPL-2.0-or-later LGPL-2.0-or-later | GStreamer |
+| `patches/u-boot` | GPL-2.0+ | U-Boot |
 
 ## Open questions
 
-1. **device-xiaomi-mocha** says MIT for the whole package, but it contains our own scripts and configs (mocha-power,
-   mocha-powercap, mocha-charger, mocha-fm, milux-autobrightness, the UCM2 profile, ...) without licence headers.
-   Is MIT meant for all of them?
-2. **Charger theme and splash** (`charger-theme/`): `make-assets.py` builds them from postmarketOS's pmos-spin logo
-   and Tux (Larry Ewing's Linux logo, which asks for an acknowledgement in its documentation). Which licence and
-   attribution should the README carry?
-3. **`milux/milux-video/vplay`, `vbench.sh`, `Makefile`**: no header; covered by the package's LGPL-2.1-or-later?
-4. **`image/` scripts and `docs/`**: no licence stated.
-5. **`milux/milux-mocha`** (new meta-package, no content): the APKBUILD says MIT like the device package; confirm.
+1. **Charger theme and splash** (`charger-theme/`): `make-assets.py` builds the images from postmarketOS's pmos-spin
+   logo and Tux (Larry Ewing's Linux logo, which asks for an acknowledgement), and `mocha-charge.script` extends the
+   pmos-spin Plymouth script. They have no header; their licence and attribution are TBD.
+2. **`gstnb12glconvert.c` and `nb12-egltest.c`** are our own code but already had LGPL-2.1-or-later and MIT headers;
+   they were kept. Change them to GPL-3.0-or-later too? (LGPL is the usual choice for GStreamer elements.)
+3. **Artwork** (charger theme images): origin recorded above, licence TBD.

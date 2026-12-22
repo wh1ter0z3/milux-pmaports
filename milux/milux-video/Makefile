@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # Built on the tablet. Headers: apk fetch gstreamer-dev gst-plugins-base-dev glib-dev
 # libdrm-dev, plus the GL/KHR headers of our mesa-dev apk, unpacked into $(SYSROOT).
 # Installing them would pull Alpine's mesa-dev and replace our Mesa.

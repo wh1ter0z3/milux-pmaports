@@ -1,4 +1,6 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha-fm-rds: read the BCM4354 FM RDS FIFO and decode the station name (PS) and RadioText (RT).
 #   mocha-fm-rds [SECONDS] [--raw]   (root; normally run as "mocha-fm rds [SECONDS]")
 # Prints "PS=<name>" and "RT=<text>" (empty when nothing was received consistently) and caches them in

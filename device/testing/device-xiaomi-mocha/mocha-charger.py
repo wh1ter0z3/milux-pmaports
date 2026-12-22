@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
 # mocha-charger: the Mi Pad 1's charger mode, before the desktop starts (runs after mocha-power, before greetd).
 #
 #  - switched on by plugging in a charger (U-Boot passes the stock bootloader's androidboot.mode=charger on as
