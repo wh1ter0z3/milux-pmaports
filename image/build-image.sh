@@ -14,7 +14,9 @@
 #   PASSFILE   a file holding the first login password/PIN (required; change it on first login)
 #   PMB_MAIN   your main pmbootstrap work dir with the built packages (default ~/.local/var/pmbootstrap)
 #   W          the image work dir (default ~/pmb-image-work); C its config (default ~/pmb-image.cfg)
-#   ADD        extra packages, comma separated (default: milux-mocha)
+#   ADD        extra packages, comma separated (default: milux-mocha, PulseAudio as the audio server (what the
+#              MiLux audio, FM radio and camera recording are tested with), Smedio and a basic set of apps:
+#              browser, files, image and document viewers, calculator, text editor, clocks, music)
 #   TIMEZONE   (default UTC)   HOSTNAME (default mipad)   STAMP (default: today, YYYYMMDD)
 #   INPUTS     optional directory with firmware you extracted from your own tablet (docs/FIRMWARE.md);
 #              customize-rootfs.sh installs what it finds there. Never publish an image built with it.
@@ -31,7 +33,7 @@ PMB_MAIN=${PMB_MAIN:-$HOME/.local/var/pmbootstrap}
 W=${W:-$HOME/pmb-image-work}
 C=${C:-$HOME/pmb-image.cfg}
 O=${O:-$HOME/pmb-image-out}
-ADD=${ADD:-milux-mocha}
+ADD=${ADD:-milux-mocha,postmarketos-base-ui-audio-backend-pulseaudio,smedio,firefox-esr,mobile-config-firefox,nautilus,loupe,papers,gnome-calculator,gnome-text-editor,gnome-clocks,g4music}
 TRIM=${TRIM:-badwolf gnome-console fprintd fprintd-pam fprintd-systemd}
 TIMEZONE=${TIMEZONE:-UTC}
 HOSTNAME=${HOSTNAME:-mipad}
