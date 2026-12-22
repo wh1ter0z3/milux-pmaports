@@ -1,0 +1,24 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-venc
+pkgver=0.1
+pkgrel=0
+pkgdesc="H.264 encoder on the Tegra124 MSENC engine (raw I420 in, Annex-B out)"
+url="https://github.com/wh1ter0z3/milux-pmaports"
+arch="armv7"
+license="GPL-3.0-or-later"
+options="!check"
+source="milux-venc.c tegra-msenc-uapi.h Makefile"
+builddir="$srcdir"
+
+build() {
+	make CFLAGS="$CFLAGS"
+}
+
+package() {
+	make DESTDIR="$pkgdir" PREFIX=/usr install
+}
+sha512sums="
+dc5aac21213a51fd1ce3a75b2a80aec69a24c6654a4f117c2bb8778e938ab2197eec0752d3d28dca2c2cccf99d9385a4d95553c52d0ebf92b00798d043b8aa79  milux-venc.c
+79c6fc45f486974e3b5f5b81e9d7faac448003efb7215b028553ccf38e9215154f6f6201e3d09a44fb005188ccf08b5637fd45ee405e21490c1d9d2b193a8f22  tegra-msenc-uapi.h
+5c16b04a6ac83dbeee77d653cc0d4afb0dca046813b2d6bf7777483ab8c95fee9f43dd8935fa37f24a5c68b2e1f6c58d71753372379225f240ef5e151494b541  Makefile
+"

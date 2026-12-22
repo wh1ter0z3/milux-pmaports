@@ -15,11 +15,12 @@ device-independent repository, `milux-shell`.
 | Path | Package / content |
 |---|---|
 | `device/testing/device-xiaomi-mocha/` | device package: deviceinfo, power and charger services, FM radio (`mocha-fm`), automatic brightness, ALSA UCM2 and PulseAudio profile, tuned profiles, charger theme, MiLux branding, the Sxmo device profile and the MiLux shell's `device.conf` |
-| `device/testing/linux-postmarketos-grate/` | kernel: grate (libre-tegra) 7.3.1 at `eab1ff1e` + our series (r190) |
+| `device/testing/linux-postmarketos-grate/` | kernel: grate (libre-tegra) 7.3.1 at `eab1ff1e` + our series (r191) |
 | `temp/mesa/` | Mesa 26.3.1 + our Tegra/nouveau fixes (r70) |
 | `milux/milux-mocha/` | meta-package: device package, kernel, milux-shell and the MiLux apps |
 | `milux/mocha-radio/` | FM radio app (BCM4354 FM through `mocha-fm`) |
 | `milux/milux-video/` | hardware H.264 playback: the NB12 GStreamer GL converter and `vplay` |
+| `milux/milux-venc/` | hardware H.264 encoding on MSENC (`/dev/tegra-msenc`), used by milux-camera for recording |
 | `milux/gst-plugins-bad/` | gst-plugins-bad with the NB12 mapping in v4l2codecs |
 | `patches/` | the workbench kernel series, parked Mesa patches, U-Boot patches (see `patches/README.md`) |
 | `image/` | image build, flash, partition check and U-Boot build scripts |
@@ -68,7 +69,7 @@ the Nura pmaports at commit `6f09f17b585752ea23c602102df662f5067c0d18`; postmark
        pmbootstrap init    # device xiaomi-mocha, UI sxmo-de-sway, systemd
        pmbootstrap build linux-postmarketos-grate mesa device-xiaomi-mocha --arch armv7
        pmbootstrap build milux-shell milux-home milux-lock milux-settings milux-videos milux-camera wvkbd \
-           mocha-radio milux-video gst-plugins-bad milux-mocha --arch armv7
+           mocha-radio milux-video milux-venc gst-plugins-bad milux-mocha --arch armv7
 
 4. Image: `image/build-image.sh` (read its header: it needs `APORTS` and a `PASSFILE` with the first login PIN,
    which you change on first login). It installs `milux-mocha`, runs `image/customize-rootfs.sh` (MiLux shell setup
@@ -114,7 +115,7 @@ tablet: see `docs/FIRMWARE.md`. Without them the tablet still boots and runs; th
 
 ## Licence
 
-Our own code (device package scripts and configs, mocha-radio, the image scripts, vplay) is **GPL-3.0-or-later**,
+Our own code (device package scripts and configs, mocha-radio, milux-venc, the image scripts, vplay) is **GPL-3.0-or-later**,
 see [LICENSE](LICENSE) and the SPDX header in each file. Third-party code keeps its licence: the kernel and its
 patches GPL-2.0-only, Mesa and its patches MIT (Mesa's own terms), gst-plugins-bad GPL/LGPL, the NB12 GStreamer
 element LGPL-2.1-or-later (its header), U-Boot patches GPL-2.0+, and the postmarketOS parts of the device package MIT.

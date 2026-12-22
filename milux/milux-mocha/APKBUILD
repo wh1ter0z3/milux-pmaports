@@ -3,7 +3,7 @@
 # picked up from this repository by version.
 pkgname=milux-mocha
 pkgver=0.1
-pkgrel=1
+pkgrel=2
 pkgdesc="MiLux for the Xiaomi Mi Pad 1: device package, kernel, MiLux shell and apps"
 url="https://postmarketos.org"
 arch="armv7"
@@ -20,6 +20,7 @@ depends="
 	wvkbd-mobintl
 	mocha-radio
 	milux-video
+	milux-venc
 	"
 options="!check"
 
