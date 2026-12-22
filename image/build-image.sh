@@ -19,6 +19,8 @@
 #   INPUTS     optional directory with firmware you extracted from your own tablet (docs/FIRMWARE.md);
 #              customize-rootfs.sh installs what it finds there. Never publish an image built with it.
 #   SSH_KEYS   optional glob of ssh public keys for the user (pmbootstrap ssh_key_glob)
+#   TRIM       packages removed after the install (default: apps a Wi-Fi tablet doesn't need that the Sxmo UI
+#              brings along: a second browser and terminal, the fingerprint service)
 # Output: $O (default ~/pmb-image-out) with milux-{boot,root}-STAMP.{img,simg} and their sha256 lists; then run
 # finish-image.sh on your computer, and flash.sh.
 set -eu
@@ -30,6 +32,7 @@ W=${W:-$HOME/pmb-image-work}
 C=${C:-$HOME/pmb-image.cfg}
 O=${O:-$HOME/pmb-image-out}
 ADD=${ADD:-milux-mocha}
+TRIM=${TRIM:-badwolf gnome-console fprintd fprintd-pam fprintd-systemd}
 TIMEZONE=${TIMEZONE:-UTC}
 HOSTNAME=${HOSTNAME:-mipad}
 STAMP=${STAMP:-$(date +%Y%m%d)}
@@ -76,6 +79,10 @@ $PMB index
 
 # rootfs first, MiLux customisation, then the image (pmbootstrap leaves /home out of it: copied below)
 $PMB install --no-image --no-recommends --password "$PW" --add "$ADD"
+# drop what the Sxmo UI brings along that the tablet doesn't need (only the packages that are installed)
+del=""
+for p in $TRIM; do $PMB chroot -r -- apk info -e "$p" >/dev/null 2>&1 && del="$del $p"; done
+[ -z "$del" ] || $PMB chroot -r -- apk del $del
 sudo sh "$HERE/customize-rootfs.sh" "$W/chroot_rootfs_xiaomi-mocha" "$USERNAME" "${INPUTS:-}"
 $PMB install --split --no-sparse --no-recommends --password "$PW" --add "$ADD"
 P=$W/chroot_native/home/pmos/rootfs
