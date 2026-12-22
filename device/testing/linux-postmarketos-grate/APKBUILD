@@ -1,5 +1,5 @@
-# Contributor: Svyatoslav Ryhel (postmarketOS linux-postmarketos-grate co-maintainer)
-# Contributor: Robert Eckelmann (postmarketOS linux-postmarketos-grate maintainer)
+# Co-Maintainer: Svyatoslav Ryhel <clamor95@gmail.com>
+# Contributor: Robert Eckelmann (@longnoserob) <longnoserob@nura.eco>
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=linux-postmarketos-grate
 pkgver=7.3.1
@@ -330,7 +330,7 @@ d053c66f8fd405b8e05f6a24fba13b851354c2c1bcaf9370aec032a8f5c5568d8dd040e4d7584b07
 b13dbc6aaa6f95e231502c16258b451f9fd247131591f43e5ce717d490ca8105def3decce3dfcc03ef782f76156b3cad28867fe0303c1f12b9a8335fc1a6ef4d  0053-ARM-tegra-mocha-UART-baud-skew-only-above-3.5-Mbaud.patch
 3222eaf38a49645105ea32f5ed8effbc8830e6ac5b47ec6fc63cdc836c4188ce6ec34a4b23ca83ea930a00858b549e442616a30a2751587928017ba594b38417  0054-ASoC-tegra-machine-RT5671-speaker-amplifiers-on-a-co.patch
 115e2e2d0f77428ffa748a48d470dd6191ba8a9f4948ac5e79fc1f4da29f7119a174f18e28a81b4f82677d34fd7ed93d7ce98b7974d72c4f1c64a74728cf843b  0055-ARM-tegra-mocha-speakers-through-the-TFA9890s.patch
-dedf74ec520e67b68e296a3cb0ce739636523dd9f4f51e241d2b27e5d02b223fc9196d812ebef301bb46da30fea0ccafdec437510d3eefad737b4f49fbbe7554  0056-ASoC-codecs-tfa9890-dsp-TFA9890-through-its-CoolFlux.patch
+99fef4db4bad091b694010571edb4b1ffe7669760972b02c85c9589c7ed1dfc016acf0497b634c05337872b9e9708950634393c2e66c149eceb1ceedf8fa874d  0056-ASoC-codecs-tfa9890-dsp-TFA9890-through-its-CoolFlux.patch
 9834939072c5f7172e8368b6cd7317632ebf18360c8302dd72b357c13914fb78de4c10bd44f24a1ec753a3016133f59109c110fc7766ae8aa234feb04f45d125  0057-ASoC-codecs-tfa9890-dsp-fall-back-to-DSP-bypass-with.patch
 e33d82de93d5e650fbdb90e320a19cf6a6556f7de684d898f67b94623cb658333fc2202bfd69c9da02b70ac9bd96c71b01af8456102a83fcf3a70bace5241686  0058-drm-nouveau-gk20a-report-the-GPU-load-in-sysfs.patch
 1e3af0a18174652a1dc2ee102748af4b6b7bfeb66fa441aee036338c5ed8d9d08ca786965196d2faf602be8181629e943196e4c9728335dab6b8dcc64593cd7a  0059-ASoC-rt5670-RT5671-analog-inputs-and-jack-detection.patch

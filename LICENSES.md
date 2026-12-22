@@ -28,7 +28,3 @@ guessed.
 3. **`milux/milux-video/vplay`, `vbench.sh`, `Makefile`**: no header; covered by the package's LGPL-2.1-or-later?
 4. **`image/` scripts and `docs/`**: no licence stated.
 5. **`milux/milux-mocha`** (new meta-package, no content): the APKBUILD says MIT like the device package; confirm.
-6. **Third-party author lines**: by the rule "no email addresses", the Armbian Mesa patch (`temp/mesa/0001`, Igor
-   Pecovnik) and the TFA9890 driver's author line (Xiaomi, patch `0056`) keep the authors' names without their
-   email addresses, and the APKBUILDs name their upstream maintainers without addresses. If upstream submission or
-   GPL notice-keeping needs the original lines back, restore them from the upstream sources.

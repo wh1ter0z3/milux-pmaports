@@ -161,7 +161,7 @@ index 000000000..ae2e2f3ac
 + * A port of Xiaomi's tfa98xx driver for the Mi Pad (mocha):
 + * Copyright (C) 2014 Xiaomi Corporation
 + * Copyright (C) 2016 XiaoMi, Inc.
-+ * Author: Xiang Xiao (Xiaomi)
++ * Author: Xiang Xiao <xiaoxiang@xiaomi.com>
 + * (GPL-2.0, Xiaomi's Mi Pad kernel release, sound/soc/codecs/tfa98xx.c).
 + *
 + * The DSP runs NXP's speaker protection ("SpeakerBoost") from a ROM, patched
@@ -1716,7 +1716,7 @@ index 000000000..ae2e2f3ac
 +module_i2c_driver(tfa_i2c_driver);
 +
 +MODULE_DESCRIPTION("ASoC NXP TFA9890 amplifier with CoolFlux DSP");
-+MODULE_AUTHOR("Xiang Xiao (Xiaomi)");
++MODULE_AUTHOR("Xiang Xiao <xiaoxiang@xiaomi.com>");
 +MODULE_LICENSE("GPL");
 diff --git a/sound/soc/codecs/tfa989x.c b/sound/soc/codecs/tfa989x.c
 index 7204be155..878e8c0d1 100644

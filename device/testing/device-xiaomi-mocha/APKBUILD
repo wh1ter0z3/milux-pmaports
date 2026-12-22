@@ -1,5 +1,5 @@
 # Reference: <https://postmarketos.org/devicepkg>
-# Contributor: Lycheer Gu (postmarketOS device-xiaomi-mocha maintainer)
+# Contributor: Lycheer Gu <christine.ellenvia@mail.ru>
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"

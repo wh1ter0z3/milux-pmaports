@@ -1,5 +1,5 @@
 From 8528ea66a620bc0462867c461324ca138ae2392b Mon Sep 17 00:00:00 2001
-From: Igor Pecovnik (Armbian)
+From: Igor Pecovnik <igor@armbian.com>
 Date: Sun, 18 Oct 2026 20:21:20 +0200
 Subject: [PATCH] tegra: unwrap framebuffer and clear surfaces
 
@@ -13,7 +13,7 @@ on the first clear.
 
 Unwrap the resource of each surface before calling into the GPU driver.
 
-Signed-off-by: Igor Pecovnik (Armbian)
+Signed-off-by: Igor Pecovnik <igor@armbian.com>
 Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45355>
 ---
  src/gallium/drivers/tegra/tegra_context.c  | 22 ++++++++++++++++++----

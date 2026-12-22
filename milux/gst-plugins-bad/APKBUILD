@@ -1,4 +1,4 @@
-# Contributor: Alpine team/alpine-desktop (gst-plugins-bad aport maintainers)
+# Contributor: team/alpine-desktop <achill@achill.org>
 # Maintainer: psigod <@psigod:tchncs.de>
 # MiLux fork: + 0100 (Tegra VDE NB12 frames as DMA_DRM YUV420 + NVIDIA block-linear modifier)
 pkgname=gst-plugins-bad
