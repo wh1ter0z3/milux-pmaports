@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=95
+pkgrel=96
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -90,6 +90,7 @@ source="
 	milux-backlight-floor-mocha.conf
 	90-mocha-msenc.rules
 	90-mocha-msenc.conf
+	90-mocha-camera.conf
 "
 
 build() {
@@ -181,6 +182,8 @@ package() {
 	# hardware H.264 encoder: enabled, /dev/tegra-msenc for the video group (camera recording)
 	install -Dm644 "$srcdir"/90-mocha-msenc.conf -t "$pkgdir"/usr/lib/modprobe.d/
 	install -Dm644 "$srcdir"/90-mocha-msenc.rules -t "$pkgdir"/usr/lib/udev/rules.d/
+	# cameras: ISP on, 30 fps auto exposure floor, colour matrices off while untuned
+	install -Dm644 "$srcdir"/90-mocha-camera.conf -t "$pkgdir"/usr/lib/modprobe.d/
 	# tuned: balanced (and balanced-battery, which includes it) with ondemand ignoring I/O wait
 	install -Dm644 "$srcdir"/tuned-balanced.conf "$pkgdir"/etc/tuned/profiles/balanced/tuned.conf
 	# Performance / Power saver: ondemand too (stock Performance pins the CPU at its top clock)
@@ -252,4 +255,5 @@ dd61783dccdad8b3f082826f84a242d970202d52dc785adb35b062d2b8c5ccafbc02046c58aafca4
 88d1e70b048fb50ed8bd953ab1aec9ec9335b56cd1ccf7617c2c2ef6e385f6f36d1a48973ddcae43d344db5cf53d3dd3cb3e79dbb81339b4582e855b181c25a3  milux-backlight-floor-mocha.conf
 cc87d64d96f47407c1fa17784de1de8b45ff51c362eb4c5568568080e9f2686bbd8503ebc3a2eee78d7ba7c2ef3e37486d64b05a88fcc17d4589046c261dfe77  90-mocha-msenc.rules
 bcf64dc7e475eac21ccf82e2c10a8caf111aad9f30fd12d5708e9c6e8a608fd450acbb1d88013e9bf8034d9d896fa82d25bd5519603dec1b01314754ca7c1352  90-mocha-msenc.conf
+8661382e48abd0bc932a3212b87368facd0fb2d511f0e7cabb5d48b7c8ef2c8f7bd5d835deda4bb33c0a61dd8aa0088cdf6b799278a25a01fdcea1ebde0f59c4  90-mocha-camera.conf
 "
