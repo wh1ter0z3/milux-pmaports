@@ -3,7 +3,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=linux-postmarketos-grate
 pkgver=7.3.1
-pkgrel=191
+pkgrel=193
 _commit="eab1ff1e1eefc77e0adb3384f45dc3aadd9f5714"
 pkgdesc="Linux kernel with experimental patches for Tegra"
 url="https://codeberg.org/libre-tegra/linux"
@@ -229,6 +229,7 @@ source="$pkgname-$_tag.tar.gz::https://codeberg.org/libre-tegra/linux/archive/$_
 	0213-media-i2c-imx179-full-field-of-view-at-1280x720.patch
 	0216-media-tegra-msenc-v2-job-path-and-dev-tegra-msenc.patch
 	0217-media-tegra-video-tegra124-AE-exposure-time-limit.patch
+	0218-drm-tegra-dc-gamma-LUT-and-colour-matrix-through-the.patch
 "
 builddir="$srcdir/linux"
 options="
@@ -476,4 +477,5 @@ a0342f92672b758be5b2a4cbfc0c4196ae4a08df760856a129b263cbcca04eea8dce83b0b3f918d6
 7a91ca69fb1cae188d97b807574ef00692b2695b9ffefb694c5b6411011ad8051eab6f5cefb91354fe4a8e601b931e4bd81ca2351c460c2c06aca12750643fdd  0213-media-i2c-imx179-full-field-of-view-at-1280x720.patch
 9ca3008c4fda0b0b15605310fedbe1ebac3c0d1855b98b9b97080e9536af9a18ac640747da6217fd11c917ba0368b68b3565639ee4e7783a1dc05116b9d9031c  0216-media-tegra-msenc-v2-job-path-and-dev-tegra-msenc.patch
 1435a0874c1153736f90df9938d9c3f921f2d31ea44c4618222ab250f577ed32c8e9c08b695d8046feb21155108e2487ae689b0918c75b06d18ddce3c2e563af  0217-media-tegra-video-tegra124-AE-exposure-time-limit.patch
+defb310a519663f6494014ab2cbd793735b9027bca5d264f74bbca8811ffd60743aaeba8cc51d094e5b2a231df3d53fb3e578f98244bc26677bf9285b687bbda  0218-drm-tegra-dc-gamma-LUT-and-colour-matrix-through-the.patch
 "
