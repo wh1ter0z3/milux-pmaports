@@ -1,0 +1,109 @@
+From 75f62027f7724f842938c270a30614f7e8c96a0d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 14:18:01 +0000
+Subject: [PATCH 77/78] ARM: tegra: add the video decoder and enable it on
+ mocha
+
+Describe the Tegra124 VDE at 0x60030000 (the vendor kernel's
+TEGRA_VDE_BASE for Tegra12x; Tegra114 has it at 0x6001a000) with its
+VDE and BSEV clocks and resets, the MC hot reset, the SMMU group and an
+IRAM pool for its reference lists (above the 1 KiB CPU reset handler;
+the LP1 code that mainline copies to IRAM saves and restores what it
+overwrites).
+
+Mocha: enable it from PLL_P at 272 MHz rather than the 600 MHz from
+PLL_C3 that the clock driver programs, as there is no core DVFS and the
+vendor DVFS table allows 276-288 MHz at 900 mV.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 12 ++++++
+ arch/arm/boot/dts/nvidia/tegra124.dtsi        | 43 +++++++++++++++++++
+ 2 files changed, 55 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 639db9151..9ccc91461 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3063,6 +3063,18 @@ map-soc-hot {
+ };
+ #include "tegra124-xiaomi-mocha-emc-ram3.dtsi"
+ 
++/*
++ * H.264 decoder. Mainline has no core DVFS on Tegra124 and vdd_core stays where the
++ * bootloader left it, so run the VDE from PLL_P at 272 MHz (the vendor table allows
++ * 276-288 MHz at 900 mV) instead of the 600 MHz from PLL_C3 the clock driver sets.
++ */
++&vde {
++	assigned-clocks = <&tegra_car TEGRA124_CLK_VDE>;
++	assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
++	assigned-clock-rates = <272000000>;
++	status = "okay";
++};
++
+ /* throttle (SoC "heavy" hardware throttle) at 90 C instead of 99/100 C; shutdown trips unchanged. Set here because
+  * writing trip_point_*_temp at runtime hangs inside soctherm. */
+ &cpu_throttle_trip {
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index aae299362..a3a991078 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -86,6 +86,20 @@ pci@2,0 {
+ 		};
+ 	};
+ 
++	sram@40000000 {
++		compatible = "mmio-sram";
++		reg = <0x0 0x40000000 0x0 0x40000>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges = <0 0x0 0x40000000 0x40000>;
++
++		/* the first 1 KiB holds the CPU reset handler */
++		vde_pool: sram@400 {
++			reg = <0x400 0x3fc00>;
++			pool;
++		};
++	};
++
+ 	host1x@50000000 {
+ 		compatible = "nvidia,tegra124-host1x";
+ 		reg = <0x0 0x50000000 0x0 0x00034000>;
+@@ -411,6 +425,35 @@ gpio: gpio@6000d000 {
+ 		gpio-ranges = <&pinmux 0 0 251>;
+ 	};
+ 
++	vde: vde@60030000 {
++		compatible = "nvidia,tegra124-vde";
++		reg = <0x0 0x60030000 0x0 0x1000>, /* Syntax Engine */
++		      <0x0 0x60031000 0x0 0x1000>, /* Video Bitstream Engine */
++		      <0x0 0x60032000 0x0 0x0100>, /* Macroblock Engine */
++		      <0x0 0x60032200 0x0 0x0100>, /* Post-processing Engine */
++		      <0x0 0x60032400 0x0 0x0100>, /* Motion Compensation Engine */
++		      <0x0 0x60032600 0x0 0x0100>, /* Transform Engine */
++		      <0x0 0x60032800 0x0 0x0100>, /* Pixel prediction block */
++		      <0x0 0x60032a00 0x0 0x0100>, /* Video DMA */
++		      <0x0 0x60033800 0x0 0x0400>; /* Video frame controls */
++		reg-names = "sxe", "bsev", "mbe", "ppe", "mce",
++			    "tfe", "ppb", "vdma", "frameid";
++		iram = <&vde_pool>; /* IRAM region */
++		interrupts = <GIC_SPI  9 IRQ_TYPE_LEVEL_HIGH>, /* Sync token interrupt */
++			     <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH>, /* BSE-V interrupt */
++			     <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>; /* SXE interrupt */
++		interrupt-names = "sync-token", "bsev", "sxe";
++		clocks = <&tegra_car TEGRA124_CLK_VDE>,
++			 <&tegra_car TEGRA124_CLK_BSEV>;
++		clock-names = "vde", "bsev";
++		resets = <&tegra_car 61>,
++			 <&mc TEGRA124_MC_RESET_VDE>,
++			 <&tegra_car 63>;
++		reset-names = "vde", "mc", "bsev";
++		iommus = <&mc TEGRA_SWGROUP_VDE>;
++		status = "disabled";
++	};
++
+ 	apbdma: dma@60020000 {
+ 		compatible = "nvidia,tegra124-apbdma", "nvidia,tegra148-apbdma";
+ 		reg = <0x0 0x60020000 0x0 0x1400>;
+-- 
+2.34.1
+

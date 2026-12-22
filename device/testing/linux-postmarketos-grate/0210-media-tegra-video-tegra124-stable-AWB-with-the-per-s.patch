@@ -1,0 +1,272 @@
+From 1f24ef631a715e8a083d8dddbe228ba8ae384f18 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 22 Dec 2026 06:46:00 +0000
+Subject: [PATCH] media: tegra-video: tegra124: stable AWB with the per-sensor
+ colour matrix
+
+With the per-sensor CCM (0209) the AWB measured the output after the
+matrix while the matrix itself was chosen from the AWB gains, so every
+AWB step changed the next measurement. The loop swung between the gain
+limits and ended at the 0.5x floor, where red and blue read 0, every
+pixel was rejected and the AWB never moved again: green pictures. The
+gains also survived from one session, and one camera, to the next.
+
+- 3A: undo the matrix in effect (its s4.12 inverse) on the statistics,
+  so the AWB sees white-balanced sensor colour.
+- 3A: skip isp_awb_settle analysed frames after a step while the new
+  gains reach the output (pipelined jobs), instead of re-correcting
+  frames made with the old gains.
+- 3A: when no pixel is usable in a frame that is neither dark nor blown
+  out, return to the stock gains instead of staying stuck.
+- ISP: every open starts from the stock gains of its configuration.
+- ISP: change the matrix only when the colour temperature moves by
+  isp_ccm_hyst_k (300 K) or more, so preview and video do not flicker.
+- ISP: a matrix left in the hardware by an earlier session is replaced
+  by the identity when the new session has none.
+---
+ .../staging/media/tegra-video/tegra124-isp.c  | 53 ++++++++++++++++++-
+ .../staging/media/tegra-video/tegra124-isp.h  |  6 +++
+ drivers/staging/media/tegra-video/tegra124.c  | 44 ++++++++++++++-
+ 3 files changed, 101 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index 27039606d..5e9d3b057 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -347,6 +347,11 @@ module_param(isp_wb_swap, bool, 0644);
+ MODULE_PARM_DESC(isp_wb_swap,
+ 		 "Tegra124 ISP: the red gain is 0x705 and the blue gain 0x70b (default: blue 0x705, red 0x70b)");
+ 
++static uint isp_ccm_hyst_k = 300;
++module_param(isp_ccm_hyst_k, uint, 0644);
++MODULE_PARM_DESC(isp_ccm_hyst_k,
++		 "Tegra124 ISP: change the CCM only when the AWB colour temperature moves this far, K (default 300)");
++
+ static bool isp_ccm = true;
+ module_param(isp_ccm, bool, 0644);
+ MODULE_PARM_DESC(isp_ccm,
+@@ -465,6 +470,10 @@ struct tegra_isp {
+ 	int cur_tone_cal, cur_bl_cal, cur_ccm_on;
+ 	bool cur_lsc_done;
+ 	u32 cur_ccm_cct;
++	/* inverse of the CCM in effect (s4.12), for the 3A statistics */
++	s32 ccm_inv[9];
++	/* CCM left in the hardware by the last session: 1 matrix, 0 identity */
++	int hw_ccm_on;
+ 	/* output code -> linear light (0..4096) under cur_gamma */
+ 	u16 lin[256];
+ 	u32 lin_gamma;
+@@ -1028,6 +1037,31 @@ static void isp_ccm_interp(const struct tegra_isp *isp, u32 cct, s32 out[9])
+ 	memcpy(out, isp->cal_ccms[isp->cal_nccms - 1].m, sizeof(s32) * 9);
+ }
+ 
++static void isp_ccm_invert(const s32 m[9], s32 inv[9])
++{
++	s64 c[9], det;
++	unsigned int i;
++
++	c[0] = (s64)m[4] * m[8] - (s64)m[5] * m[7];
++	c[1] = (s64)m[2] * m[7] - (s64)m[1] * m[8];
++	c[2] = (s64)m[1] * m[5] - (s64)m[2] * m[4];
++	c[3] = (s64)m[5] * m[6] - (s64)m[3] * m[8];
++	c[4] = (s64)m[0] * m[8] - (s64)m[2] * m[6];
++	c[5] = (s64)m[2] * m[3] - (s64)m[0] * m[5];
++	c[6] = (s64)m[3] * m[7] - (s64)m[4] * m[6];
++	c[7] = (s64)m[1] * m[6] - (s64)m[0] * m[7];
++	c[8] = (s64)m[0] * m[4] - (s64)m[1] * m[3];
++	/* det in s.36, cofactors in s.24: inv = c * 2^24 / det is s.12 */
++	det = (s64)m[0] * c[0] + (s64)m[1] * c[3] + (s64)m[2] * c[6];
++	if (abs(det >> 24) < 64) {	/* |det| < 1/64: treat as singular */
++		for (i = 0; i < 9; i++)
++			inv[i] = (i % 4) ? 0 : 4096;
++		return;
++	}
++	for (i = 0; i < 9; i++)
++		inv[i] = clamp_t(s64, div64_s64(c[i] << 24, det), -65536, 65535);
++}
++
+ static u32 isp_s16(s32 v)
+ {
+ 	return (u32)v & 0xffff;
+@@ -1054,6 +1088,10 @@ static int isp_emit_params(struct tegra_isp *isp)
+ 	want_tone_cal = gamma && isp_tone_cal && isp->cal_has_tone;
+ 	want_ccm = isp_ccm && isp->cal_nccms > 0;
+ 	cct = want_ccm ? isp_ccm_cct(isp, r, b) : 0;
++	/* only follow a real change of light; small AWB steps keep the matrix */
++	if (want_ccm && isp->cur_ccm_on == 1 &&
++	    abs((int)cct - (int)isp->cur_ccm_cct) < isp_ccm_hyst_k)
++		cct = isp->cur_ccm_cct;
+ 
+ 	if (!err && isp_lsc_cal && isp->cal_has_lsc && !isp->cur_lsc_done) {
+ 		err = isp_put(isp, OP_INCR(ISP_LS_BANK, 2));
+@@ -1159,7 +1197,8 @@ static int isp_emit_params(struct tegra_isp *isp)
+ 
+ 	if (!err && ((int)want_ccm != isp->cur_ccm_on ||
+ 		     (want_ccm && cct != isp->cur_ccm_cct)) &&
+-	    (want_ccm || isp->cur_ccm_on == 1)) {
++	    (want_ccm || isp->cur_ccm_on == 1 ||
++	     (isp->cur_ccm_on == -1 && isp->hw_ccm_on != 0))) {
+ 		s32 m[9] = { 4096, 0, 0, 0, 4096, 0, 0, 0, 4096 };
+ 		u32 w[9];
+ 
+@@ -1179,6 +1218,8 @@ static int isp_emit_params(struct tegra_isp *isp)
+ 		if (!err) {
+ 			isp->cur_ccm_on = want_ccm;
+ 			isp->cur_ccm_cct = cct;
++			isp->hw_ccm_on = want_ccm;
++			isp_ccm_invert(m, isp->ccm_inv);
+ 		}
+ 	}
+ 
+@@ -1213,6 +1254,12 @@ void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b)
+ 	isp_wb_wanted(isp, r, b);
+ }
+ 
++/* inverse of the colour matrix in effect (s4.12, identity when off) */
++void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9])
++{
++	memcpy(inv, isp->ccm_inv, sizeof(isp->ccm_inv));
++}
++
+ /* output code -> linear light (0..4096) of the frames written now */
+ const u16 *tegra124_isp_lin(struct tegra_isp *isp)
+ {
+@@ -1804,6 +1851,8 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 	isp->frames = 0;
+ 	isp->quiet = false;
+ 	isp->wb_rec_r = isp->wb_rec_b = 0;
++	WRITE_ONCE(isp->wb_r, 0);
++	WRITE_ONCE(isp->wb_b, 0);
+ 	isp->cur_gamma = isp->cur_sat = ~0u;
+ 	isp->cur_wb_r = isp->cur_wb_b = ~0u;
+ 	isp->cur_tone_cal = isp->cur_bl_cal = isp->cur_ccm_on = -1;
+@@ -2384,6 +2433,8 @@ static int tegra124_isp_probe(struct platform_device *pdev)
+ 	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
+ 	if (!isp)
+ 		return -ENOMEM;
++	isp->hw_ccm_on = -1;	/* unknown until the first session programs it */
++	isp->ccm_inv[0] = isp->ccm_inv[4] = isp->ccm_inv[8] = 4096;
+ 
+ 	isp->dev = dev;
+ 	mutex_init(&isp->lock);
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.h b/drivers/staging/media/tegra-video/tegra124-isp.h
+index c0bf74714..952976559 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.h
++++ b/drivers/staging/media/tegra-video/tegra124-isp.h
+@@ -77,6 +77,7 @@ void tegra124_isp_set_wb(struct tegra_isp *isp, u32 r, u32 b);
+ void tegra124_isp_set_sensor(struct tegra_isp *isp, const char *name);
+ void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b);
+ const u16 *tegra124_isp_lin(struct tegra_isp *isp);
++void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9]);
+ unsigned int tegra124_isp_saturation(struct tegra_isp *isp);
+ u32 tegra124_isp_px_offset(const struct tegra_isp_layout *lay,
+ 			   unsigned int plane, unsigned int x, unsigned int y);
+@@ -145,6 +146,11 @@ static inline const u16 *tegra124_isp_lin(struct tegra_isp *isp)
+ {
+ 	return NULL;
+ }
++static inline void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9])
++{
++	memset(inv, 0, 9 * sizeof(*inv));
++	inv[0] = inv[4] = inv[8] = 4096;
++}
+ static inline unsigned int tegra124_isp_saturation(struct tegra_isp *isp)
+ {
+ 	return 100;
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index e9f7a0e1c..bfb49e184 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -749,6 +749,11 @@ static bool isp_awb = true;
+ module_param(isp_awb, bool, 0644);
+ MODULE_PARM_DESC(isp_awb, "Tegra124 ISP: auto white balance (default on)");
+ 
++static uint isp_awb_settle = 2;
++module_param(isp_awb_settle, uint, 0644);
++MODULE_PARM_DESC(isp_awb_settle,
++		 "Tegra124 ISP: analysed frames to skip after an AWB step while the new gains reach the output (default 2)");
++
+ static uint isp_ae_target = 110;
+ module_param(isp_ae_target, uint, 0644);
+ MODULE_PARM_DESC(isp_ae_target, "Tegra124 ISP: AE target, mean output luma 0-255 (default 110)");
+@@ -775,6 +780,7 @@ struct tegra124_3a {
+ 	unsigned int ae_wait;
+ 	unsigned int ae_updates;
+ 	unsigned int awb_updates;
++	unsigned int awb_wait;
+ 	s32 vblank_floor;
+ };
+ 
+@@ -943,6 +949,7 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
+ 	struct tegra_isp_layout lay;
+ 	const u16 *lin;
+ 	const u8 *p;
++	s32 ci[9];
+ 
+ 	if (!a || (!isp_ae && !isp_awb))
+ 		return;
+@@ -957,6 +964,7 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
+ 
+ 	tegra124_isp_layout(w, h, &lay);
+ 	sat = tegra124_isp_saturation(isp) ?: 100;
++	tegra124_isp_ccm_inv(isp, ci);
+ 
+ 	for (j = 0; j < T124_3A_NY; j++) {
+ 		unsigned int y = ((2 * j + 1) * h / (2 * T124_3A_NY)) & ~1u;
+@@ -991,6 +999,21 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
+ 			rl = lin[r];
+ 			gl = lin[g];
+ 			bl = lin[b];
++			/*
++			 * The ISP applies the colour matrix after the white
++			 * balance; undo it so the AWB sees white-balanced sensor
++			 * colour and the matrix (chosen from the AWB gains) can't
++			 * feed back into the AWB.
++			 */
++			{
++				s64 r0 = ((s64)ci[0] * rl + (s64)ci[1] * gl + (s64)ci[2] * bl) >> 12;
++				s64 g0 = ((s64)ci[3] * rl + (s64)ci[4] * gl + (s64)ci[5] * bl) >> 12;
++				s64 b0 = ((s64)ci[6] * rl + (s64)ci[7] * gl + (s64)ci[8] * bl) >> 12;
++
++				rl = clamp_t(s64, r0, 1, 8191);
++				gl = clamp_t(s64, g0, 1, 8191);
++				bl = clamp_t(s64, b0, 1, 8191);
++			}
+ 			ra += rl;
+ 			ga += gl;
+ 			ba += bl;
+@@ -1005,7 +1028,25 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
+ 		}
+ 	}
+ 
+-	if (isp_awb) {
++	if (isp_awb && a->awb_wait) {
++		/* the new gains reach the output a few frames later */
++		a->awb_wait--;
++	} else if (isp_awb && nall < n / 32 && n && (n - nsat) > n / 2) {
++		/*
++		 * Nothing usable although the frame isn't dark or blown out:
++		 * the gains have collapsed (a channel reads 0 everywhere).
++		 * Start again from the stock gains instead of staying stuck.
++		 */
++		u32 r, b;
++
++		tegra124_isp_get_wb(isp, &r, &b);
++		tegra124_isp_set_wb(isp, 0, 0);
++		a->awb_updates = 0;
++		a->awb_wait = 2;
++		dev_info_ratelimited(&chan->video.dev,
++			 "AWB: no usable pixels (%u/%u), back to the stock gains (were 0x%04x 0x%04x)\n",
++			 nall, n, r, b);
++	} else if (isp_awb) {
+ 		if (ngrey < n / 16) {
+ 			rg = ra;
+ 			gg = ga;
+@@ -1029,6 +1070,7 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
+ 
+ 				tegra124_isp_set_wb(isp, nr, nb);
+ 				a->awb_updates++;
++				a->awb_wait = isp_awb_settle;
+ 				if (isp_3a_log)
+ 					dev_info(&chan->video.dev,
+ 						 "AWB: %s %u/%u px, R:G:B %llu:%llu:%llu, red 0x%04x -> 0x%04x, blue 0x%04x -> 0x%04x\n",

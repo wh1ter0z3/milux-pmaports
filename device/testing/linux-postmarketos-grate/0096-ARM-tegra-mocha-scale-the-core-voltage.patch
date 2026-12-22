@@ -1,0 +1,53 @@
+From f6e4cbff9b435c827cca278d631381d19dc0ac04 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 19:04:32 +0000
+Subject: [PATCH 96/97] ARM: tegra: mocha: scale the core voltage
+
+Include the Tegra124 core DVFS tables. vdd_core (Palmas SMPS7) had sat at
+1.15 V; it now follows the votes of the EMC, display, host1x, VDE and
+SDMMC. Without the next patch the eMMC host keeps its HS200 vote, so this
+alone still holds 1.15 V while the eMMC host is active (always).
+
+- vdd_core: cap at the nominal 1.15 V. SMPS7 has no slew-rate control
+  that the driver knows of, so wait 100 us after raising it.
+- Update the VDE note: it now votes for 900 mV while it runs at 272 MHz.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index bb23523dc..d4b064e79 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1495,7 +1495,10 @@ vddio_ddr: smps6 {
+ 					vdd_core: smps7 {
+ 						regulator-name = "vdd_core";
+ 						regulator-min-microvolt = <700000>;
+-						regulator-max-microvolt = <1400000>;
++						/* nominal core voltage, never above it */
++						regulator-max-microvolt = <1150000>;
++						/* SMPS7 has no slew control, wait for the output on the way up */
++						regulator-settling-time-up-us = <100>;
+ 						regulator-always-on;
+ 						regulator-boot-on;
+ 						ti,roof-floor = <3>;
+@@ -3062,11 +3065,12 @@ map-soc-hot {
+ 	};
+ };
+ #include "tegra124-xiaomi-mocha-emc-ram3.dtsi"
++#include "tegra124-core-dvfs.dtsi"
+ 
+ /*
+- * H.264 decoder. Mainline has no core DVFS on Tegra124 and vdd_core stays where the
+- * bootloader left it, so run the VDE from PLL_P at 272 MHz (the vendor table allows
+- * 276-288 MHz at 900 mV) instead of the 600 MHz from PLL_C3 the clock driver sets.
++ * H.264 decoder. Run the VDE from PLL_P at 272 MHz (the vendor table allows
++ * 276-288 MHz at 900 mV) instead of the 600 MHz from PLL_C3 the clock driver sets,
++ * which no core voltage allows. With core DVFS it votes for 900 mV while it runs.
+  */
+ &vde {
+ 	assigned-clocks = <&tegra_car TEGRA124_CLK_VDE>;
+-- 
+2.34.1
+

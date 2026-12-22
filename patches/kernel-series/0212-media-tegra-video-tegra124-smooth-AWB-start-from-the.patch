@@ -1,0 +1,119 @@
+From 12e7b58548e90d4df7b065f4fa1bd0521cb325a8 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 22 Dec 2026 10:44:03 +0000
+Subject: [PATCH] media: tegra-video: tegra124: smooth AWB, start from the last
+ settled gains
+
+The AWB applied full corrections while new gains reach the output only a
+few frames later, so the picture flashed pink/green after opening the
+camera before it settled.
+
+- Each AWB step moves a quarter of the way to the target and at most
+  ~10% (0.9x..1.1x).
+- Once settled (step within 0.5%), the gains are kept per sensor and the
+  next session of that sensor starts from them instead of the recorded
+  configuration gains (sane range 0.75x..3x only).
+---
+ .../staging/media/tegra-video/tegra124-isp.c  | 22 +++++++++++++++++--
+ .../staging/media/tegra-video/tegra124-isp.h  |  2 ++
+ drivers/staging/media/tegra-video/tegra124.c  | 18 ++++++++++-----
+ 3 files changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index 8893c8cfe..a86d0953a 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -485,6 +485,8 @@ struct tegra_isp {
+ 	/* CCM left in the hardware by the last session: 1 matrix, 0 identity */
+ 	int hw_ccm_on;
+ 	u32 cur_ccm_pct;
++	/* last settled AWB gains per sensor (0: none yet): 0 ov5693, 1 imx179 */
++	u32 good_wb_r[2], good_wb_b[2];
+ 	/* output code -> linear light (0..4096) under cur_gamma */
+ 	u16 lin[256];
+ 	u32 lin_gamma;
+@@ -1276,6 +1278,17 @@ void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b)
+ 	isp_wb_wanted(isp, r, b);
+ }
+ 
++/* the AWB has settled: keep the gains (sane range only) for the next open */
++void tegra124_isp_awb_settled(struct tegra_isp *isp, u32 r, u32 b)
++{
++	int si = !strcmp(isp->sensor, "imx179");
++
++	if (r < 0xc00 || r > 0x3000 || b < 0xc00 || b > 0x3000)
++		return;
++	isp->good_wb_r[si] = r;
++	isp->good_wb_b[si] = b;
++}
++
+ /* inverse of the colour matrix in effect (s4.12, identity when off) */
+ void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9])
+ {
+@@ -1873,8 +1886,13 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 	isp->frames = 0;
+ 	isp->quiet = false;
+ 	isp->wb_rec_r = isp->wb_rec_b = 0;
+-	WRITE_ONCE(isp->wb_r, 0);
+-	WRITE_ONCE(isp->wb_b, 0);
++	/* start from the last settled gains of this sensor, else the recorded ones */
++	{
++		int si = !strcmp(isp->sensor, "imx179");
++
++		WRITE_ONCE(isp->wb_r, isp->good_wb_r[si]);
++		WRITE_ONCE(isp->wb_b, isp->good_wb_b[si]);
++	}
+ 	isp->cur_gamma = isp->cur_sat = ~0u;
+ 	isp->cur_wb_r = isp->cur_wb_b = ~0u;
+ 	isp->cur_tone_cal = isp->cur_bl_cal = isp->cur_ccm_on = -1;
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.h b/drivers/staging/media/tegra-video/tegra124-isp.h
+index 952976559..34bea3df0 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.h
++++ b/drivers/staging/media/tegra-video/tegra124-isp.h
+@@ -78,6 +78,7 @@ void tegra124_isp_set_sensor(struct tegra_isp *isp, const char *name);
+ void tegra124_isp_get_wb(struct tegra_isp *isp, u32 *r, u32 *b);
+ const u16 *tegra124_isp_lin(struct tegra_isp *isp);
+ void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9]);
++void tegra124_isp_awb_settled(struct tegra_isp *isp, u32 r, u32 b);
+ unsigned int tegra124_isp_saturation(struct tegra_isp *isp);
+ u32 tegra124_isp_px_offset(const struct tegra_isp_layout *lay,
+ 			   unsigned int plane, unsigned int x, unsigned int y);
+@@ -146,6 +147,7 @@ static inline const u16 *tegra124_isp_lin(struct tegra_isp *isp)
+ {
+ 	return NULL;
+ }
++static inline void tegra124_isp_awb_settled(struct tegra_isp *isp, u32 r, u32 b) { }
+ static inline void tegra124_isp_ccm_inv(struct tegra_isp *isp, s32 inv[9])
+ {
+ 	memset(inv, 0, 9 * sizeof(*inv));
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index d7be84aaf..c1d9651c1 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -1068,14 +1068,20 @@ static void tegra124_3a_frame(struct tegra_vi_channel *chan,
+ 			u64 kr = div64_u64(gg << 16, rg), kb = div64_u64(gg << 16, bg);
+ 			u32 r, b;
+ 
+-			if (a->awb_updates >= 3) {
+-				kr = int_sqrt64(kr << 16);
+-				kb = int_sqrt64(kb << 16);
+-			}
++			/*
++			 * Move a quarter of the way, and at most ~10% per step:
++			 * the gains reach the output a few frames late, and full
++			 * steps overshoot into a pink/green flicker.
++			 */
++			kr = clamp_t(u64, (kr + 3 * 65536) / 4, 58982, 72090);
++			kb = clamp_t(u64, (kb + 3 * 65536) / 4, 58982, 72090);
+ 
+ 			tegra124_isp_get_wb(isp, &r, &b);
+-			if (r && b && (abs((s64)kr - 65536) > 655 ||
+-				       abs((s64)kb - 65536) > 655)) {
++			/* settled: remember these gains for the next session of this sensor */
++			if (r && b && abs((s64)kr - 65536) <= 328 && abs((s64)kb - 65536) <= 328)
++				tegra124_isp_awb_settled(isp, r, b);
++			if (r && b && (abs((s64)kr - 65536) > 328 ||
++				       abs((s64)kb - 65536) > 328)) {
+ 				u32 nr = clamp_t(u64, (r * kr) >> 16, 0x800, 0x4000);
+ 				u32 nb = clamp_t(u64, (b * kb) >> 16, 0x800, 0x4000);
+ 

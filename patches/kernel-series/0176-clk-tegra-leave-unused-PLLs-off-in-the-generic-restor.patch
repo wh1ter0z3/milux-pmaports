@@ -1,0 +1,52 @@
+From 93f7e4504ca1762d99726d4c573048fd09158017 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 17 Dec 2026 05:00:44 +0000
+Subject: [PATCH] clk: tegra: leave unused PLLs off in the generic
+ restore_context
+
+After a Tegra124 LP0 on the Mi Pad, clk_restore_context() warned three times. Its PLL restore
+(tegra_clk_pll_restore_context(), from tegra124_clk_lp0_resume()) re-programmed pll_d2, pll_dp
+and pll_c4 to their cached 18.75 MHz, a rate clk_pll_set_rate() rejects with a WARN. None of them
+was in use.
+
+A PLL with no enable count does not need its rate restored: its users program it when they enable
+it. Keep it disabled and return. PLLs in use are restored as before.
+
+---
+ drivers/clk/tegra/clk-pll.c | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index 9025a3368..c14b04d35 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -1047,15 +1047,21 @@ static void tegra_clk_pll_restore_context(struct clk_hw *hw)
+ 	if (clk_pll_is_enabled(hw))
+ 		return;
+ 
++	/*
++	 * A PLL nobody uses is left off: its cached rate may not be programmable (pll_d2, pll_dp and
++	 * pll_c4 report 18.75 MHz after a Tegra124 LP0 on the Mi Pad, which clk_pll_set_rate() rejects
++	 * with a WARN); its users set it up when they enable it.
++	 */
++	if (!__clk_get_enable_count(hw->clk)) {
++		clk_pll_disable(hw);
++		return;
++	}
++
+ 	if (pll->params->set_defaults)
+ 		pll->params->set_defaults(pll);
+ 
+ 	clk_pll_set_rate(hw, rate, parent_rate);
+-
+-	if (!__clk_get_enable_count(hw->clk))
+-		clk_pll_disable(hw);
+-	else
+-		clk_pll_enable(hw);
++	clk_pll_enable(hw);
+ }
+ 
+ const struct clk_ops tegra_clk_pll_ops = {
+-- 
+2.34.1
+

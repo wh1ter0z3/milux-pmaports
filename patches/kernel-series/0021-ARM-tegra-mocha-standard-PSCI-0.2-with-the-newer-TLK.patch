@@ -1,0 +1,186 @@
+From c31ede85ccf8d1e48618e386a6d012c6e1f21ad0 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 12:00:45 +0000
+Subject: [PATCH 21/22] ARM: tegra: mocha: standard PSCI 0.2 with the newer
+ TLK, firmware-owned top of RAM
+
+The trusted OS that MIUI's last bootloader set installs (it comes with LineageOS 19.1; the vendor kernel
+probes "PSCIv0.2 detected in firmware") refuses the 2015 TLK's SIP reset-vector call, so every core but
+CPU0 stayed off. It implements standard PSCI 0.2 instead:
+
+- psci node (arm,psci-0.2, smc): the cores start through CPU_ON.
+- cpu-idle-states: core power-down (power_state 0x00010005, the vendor kernel's C7) through cpuidle-psci.
+  The vendor kernel idles ~99 % of the time in it with all four cores online.
+- no nvidia,suspend-mode: the Tegra LP1/LP2 paths need the locked reset vector; suspend is s2idle.
+- reset.c: when the SIP call works (2015 TLK), drop PSCI and keep the Tegra SMP and cpuidle paths as
+  before, whatever that TLK answers to PSCI_VERSION.
+
+Also describe the top of RAM the way the stock bootloader does (it passes mem=2006M@2048M):
+- ramoops at 0xfd400000 (the vendor kernel's persistent_ram), a crash log across warm resets;
+- no-map from 0xfd600000: nvdumper, TLK RAM (0xfda00000), the LP0 vector and the TSEC carveout
+  (0xfe000000, 32 MiB, MC_SEC_CARVEOUT), so a boot that gets the whole 2 GiB stays out of them.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 59 ++++++++++++++++++-
+ arch/arm/mach-tegra/reset.c                   | 17 +++++-
+ 2 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index f0299655d..b96f1f4d6 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -14,7 +14,11 @@ / {
+ 	compatible = "xiaomi,mocha", "nvidia,tegra124";
+ 	chassis-type = "tablet";
+ 
+-	/* TLK locks the CPU reset vector: install it via TLK's SIP call (arch/arm/mach-tegra/reset.c) */
++	/*
++	 * The trusted OS (NVIDIA TLK) locks the CPU reset vector. The 2015 TLK takes it through a SIP call
++	 * (arch/arm/mach-tegra/reset.c); the newer TLK installed with MIUI's last bootloader set (and by
++	 * LineageOS 19.1) refuses that call but implements standard PSCI 0.2, which reset.c then leaves in charge.
++	 */
+ 	nvidia,mocha-secure-reset-vector;
+ 
+ 	aliases {
+@@ -33,10 +37,40 @@ chosen {
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	/* standard PSCI 0.2 of the newer TLK: CPU on/off, core power-down in idle (as the vendor kernel uses it) */
++	psci {
++		compatible = "arm,psci-0.2";
++		method = "smc";
++	};
++
+ 	memory@80000000 {
+ 		reg = <0 0x80000000 0 0x80000000>;
+ 	};
+ 
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* crash log kept across warm resets (the vendor kernel's persistent_ram range) */
++		ramoops@fd400000 {
++			compatible = "ramoops";
++			reg = <0x0 0xfd400000 0x0 0x200000>;
++			record-size = <0x20000>;
++			console-size = <0x80000>;
++		};
++
++		/*
++		 * Firmware owned top of RAM: nvdumper (0xfd700000), TLK RAM (0xfda00000), LP0 vector and the TSEC
++		 * carveout (0xfe000000). The stock bootloader keeps Linux below it (mem=2006M@2048M); this guards
++		 * a boot that passes the whole 2 GiB.
++		 */
++		firmware@fd600000 {
++			reg = <0x0 0xfd600000 0x0 0x2a00000>;
++			no-map;
++		};
++	};
++
+ 	host1x@50000000 {
+ 		dsia: dsi@54300000 {
+ 			status = "okay";
+@@ -1491,7 +1525,6 @@ rtc {
+ 	};
+ 
+ 	pmc@7000e400 {
+-		nvidia,suspend-mode = <1>;
+ 		nvidia,cpu-pwr-good-time = <500>;
+ 		nvidia,cpu-pwr-off-time = <300>;
+ 		nvidia,core-pwr-good-time = <3845 3845>;
+@@ -2535,21 +2568,43 @@ connector_out: endpoint {
+ 
+ 	cpus {
+ 		cpu0: cpu@0 {
++			enable-method = "psci";
++			cpu-idle-states = <&cpu_power_down>;
+ 			vdd-cpu-supply = <&vdd_cpu>;
+ 			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu1: cpu@1 {
++			enable-method = "psci";
++			cpu-idle-states = <&cpu_power_down>;
+ 			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu2: cpu@2 {
++			enable-method = "psci";
++			cpu-idle-states = <&cpu_power_down>;
+ 			#cooling-cells = <2>;
+ 		};
+ 
+ 		cpu3: cpu@3 {
++			enable-method = "psci";
++			cpu-idle-states = <&cpu_power_down>;
+ 			#cooling-cells = <2>;
+ 		};
++
++		idle-states {
++			entry-method = "psci";
++
++			/* C7: core power-gated, L2 and the cluster stay on (TLK power_state 0x00010005) */
++			cpu_power_down: cpu-power-down {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010005>;
++				local-timer-stop;
++				entry-latency-us = <10>;
++				exit-latency-us = <40>;
++				min-residency-us = <1000>;
++			};
++		};
+ 	};
+ 
+ 	extcon-keys {
+diff --git a/arch/arm/mach-tegra/reset.c b/arch/arm/mach-tegra/reset.c
+index 81bc5b6fe..43d1d8343 100644
+--- a/arch/arm/mach-tegra/reset.c
++++ b/arch/arm/mach-tegra/reset.c
+@@ -11,6 +11,7 @@
+ #include <linux/cpumask.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/psci.h>
+ 
+ #include <linux/firmware/trusted_foundations.h>
+ 
+@@ -18,8 +19,11 @@
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/firmware.h>
++#include <asm/psci.h>
++#include <asm/smp.h>
+ #include <asm/hardware/cache-l2x0.h>
+ 
++#include "common.h"
+ #include "iomap.h"
+ #include "irammap.h"
+ #include "reset.h"
+@@ -80,9 +84,20 @@ static void __init tegra_cpu_reset_handler_enable(void)
+ 		err = (s32)res.a0;
+ 		pr_info("mocha: TLK reset vector %#x -> %d\n", reset_address, err);
+ 		if (err) {
+-			pr_err("mocha: TLK refused the reset vector, secondary CPUs stay off\n");
++			/* newer TLK: no SIP call, the cores start and idle through standard PSCI 0.2 */
++			if (!psci_smp_available())
++				pr_err("mocha: TLK refused the reset vector and has no PSCI, secondary CPUs stay off\n");
+ 			return;
+ 		}
++		/*
++		 * 2015 TLK: the SIP call works and PSCI does not (whatever it answered to PSCI_VERSION), so
++		 * keep the Tegra SMP and cpuidle paths.
++		 */
++		if (psci_smp_available()) {
++			pr_info("mocha: TLK took the reset vector, not using PSCI\n");
++			memset(&psci_ops, 0, sizeof(psci_ops));
++			smp_set_ops(&tegra_smp_ops);
++		}
+ 	} else {
+ 		err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
+ 	}
+-- 
+2.34.1
+

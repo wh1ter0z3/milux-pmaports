@@ -1,0 +1,32 @@
+From a366a7e38cc3e5fcfee439c33c43f685c76fe7d6 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 8 Dec 2026 15:19:00 +0530
+Subject: [PATCH 4/8] ARM: tegra: mocha: PSCI 0.1 via TLK for secondary CPUs
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 0fd2acd76..ba9eb38de 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -30,6 +30,15 @@ chosen {
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	/* the stock bootloader leaves the CPU non-secure under NVIDIA's TLK: secondary cores can only be started
++	 * through its PSCI 0.1 calls (same IDs as mocha's Android 3.10 device tree) */
++	psci {
++		compatible = "arm,psci";
++		method = "smc";
++		cpu_suspend = <0x84000001>;
++		cpu_on = <0x84000003>;
++	};
++
+ 	memory@80000000 {
+ 		reg = <0 0x80000000 0 0x80000000>;
+ 	};
+-- 
+2.53.0
+

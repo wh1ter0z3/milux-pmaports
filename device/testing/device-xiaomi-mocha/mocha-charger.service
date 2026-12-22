@@ -1,0 +1,15 @@
+[Unit]
+Description=Mi Pad charger mode (charge before the desktop, like stock Android)
+After=mocha-power.service systemd-logind.service plymouth-start.service
+Wants=mocha-power.service
+Before=greetd.service display-manager.service plymouth-quit.service plymouth-quit-wait.service
+
+[Service]
+Type=oneshot
+# the power key belongs to mocha-charger while it runs (logind would power off on a short press)
+ExecStart=/usr/bin/systemd-inhibit --what=handle-power-key:handle-suspend-key --who=mocha-charger --why="charger mode" --mode=block /usr/sbin/mocha-charger
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

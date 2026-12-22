@@ -1,0 +1,55 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau/codegen: schedule NIR for texture latency on GK20A
+
+The register allocator keeps the source order, so chains like "c += texture(...)" compile to fetches that each
+wait for the one before (texbar 0 between fetches): a 4-tap shader keeps at most two fetches in flight per warp.
+On GK20A (Tegra K1), where texture misses go to LPDDR3, 4-tap sampling of a 2048x2048 texture ran ~30 % below
+NVIDIA's driver. Run nir_schedule() on fragment shaders after leaving SSA so texture fetches are hoisted while
+register pressure allows (threshold 32 live channels): 2613 -> 3845 Mtexel/s on a Mi Pad 1. Geometry shaders are
+left alone (scheduling them broke gl_Layer and viewport-array output in piglit). The register allocator does
+not keep exported registers live, so output stores go back to the end of the shader afterwards (otherwise a
+fragment shader with an atomic overwrote its colour outputs with the atomic's address: piglit
+arb_shader_atomic_counters-unused-result). NV50_NIR_SCHEDULE=<threshold> overrides the threshold, 0 disables
+(compile-time: disable the shader cache, MESA_SHADER_CACHE_DISABLE=true, when comparing).
+
+---
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp	2026-12-10 02:17:14.773940181 +0000
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp	2026-12-10 15:47:40.232884875 +0000
+@@ -24,6 +24,7 @@
+ 
+ #include "compiler/nir/nir.h"
+ #include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_schedule.h"
+ 
+ #include "util/u_debug.h"
+ #include "util/u_prim.h"
+@@ -3458,6 +3459,29 @@
+    nir_divergence_analysis(nir);
+    NIR_PASS(_, nir, nir_convert_from_ssa, true, true);
+ 
++   /* The register allocator keeps the source order, so "c += texture(...)" chains end up with each fetch waiting
++    * for the previous one (texbar 0 between fetches) and little memory-level parallelism per warp. On GK20A
++    * (Tegra K1), where every texture miss goes to LPDDR3, a 4-tap 2048x2048 texture ran ~30 % below NVIDIA's
++    * driver. Let nir_schedule() hoist texture fetches in fragment shaders while register pressure allows it
++    * (geometry shaders are left alone: scheduling them broke gl_Layer / viewport-array output).
++    * NV50_NIR_SCHEDULE=<threshold> sets the pressure threshold in live scalar channels, 0 disables it.
++    */
++   if (info->target == 0xea && nir->info.stage == MESA_SHADER_FRAGMENT) {
++      static int threshold = -1;
++      if (threshold < 0)
++         threshold = debug_get_num_option("NV50_NIR_SCHEDULE", 32);
++      if (threshold > 0) {
++         const nir_schedule_options sched_opts = {
++            .threshold = threshold,
++         };
++         NIR_PASS(_, nir, nir_schedule, &sched_opts);
++         /* it moves output stores up between other instructions: the allocator does not keep exported registers
++          * live, so put them back at the end (see nv_nir_move_stores_to_end())
++          */
++         NIR_PASS(_, nir, nv_nir_move_stores_to_end);
++      }
++   }
++
+    // Garbage collect dead instructions
+    nir_sweep(nir);
+ 

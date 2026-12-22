@@ -1,0 +1,47 @@
+From 68811b79c6cd1bd453d145befd859f0e5486a13b Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 22 Dec 2026 05:19:49 +0000
+Subject: [PATCH] media: ad5823: retry VCM position write once on -EREMOTEIO
+
+The first AD5823 VCM write right after power-on can return -EREMOTEIO
+before the internal VCM logic settles. Retry once after 2-3 ms.
+---
+ drivers/media/i2c/ad5823.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/i2c/ad5823.c b/drivers/media/i2c/ad5823.c
+index 007dfb394..56f720b51 100644
+--- a/drivers/media/i2c/ad5823.c
++++ b/drivers/media/i2c/ad5823.c
+@@ -57,12 +57,23 @@ static inline struct ad5823 *to_ad5823(struct v4l2_subdev *sd)
+ 
+ static int ad5823_set_position(struct ad5823 *ad5823, u32 pos)
+ {
+-	int ret = 0;
++	int i, ret = 0;
+ 
+-	/* two single-byte writes, MSB first, as the vendor driver */
+-	cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_MSB,
+-		  AD5823_RING_CTRL | (pos >> 8), &ret);
+-	cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_LSB, pos & 0xff, &ret);
++	/*
++	 * Two single-byte writes, MSB first, as the vendor driver. Retry once
++	 * on -EREMOTEIO because the first write right after power-on can be
++	 * NACKed before the internal VCM logic settles.
++	 */
++	for (i = 0; i < 2; i++) {
++		ret = 0;
++		cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_MSB,
++			  AD5823_RING_CTRL | (pos >> 8), &ret);
++		cci_write(ad5823->regmap, AD5823_REG_VCM_CODE_LSB, pos & 0xff,
++			  &ret);
++		if (ret != -EREMOTEIO)
++			break;
++		usleep_range(2000, 3000);
++	}
+ 
+ 	return ret;
+ }
+-- 
+2.34.1
+

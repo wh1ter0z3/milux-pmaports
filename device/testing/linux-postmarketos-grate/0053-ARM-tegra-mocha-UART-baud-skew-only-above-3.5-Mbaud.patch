@@ -1,0 +1,37 @@
+From 4a4ca2aa693bda6e7c0c34a8dfb6de45071b4d7c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 06:32:34 +0000
+Subject: [PATCH] ARM: tegra: mocha: UART baud skew only above 3.5 Mbaud
+
+The +1.36 % baud adjustment on UARTC was meant for 4 Mbaud. At the 3 Mbaud
+the BCM4354 now runs at, it moves the UART clock off the exact PLL_P / 8.5
+divider: the controller loads its patchram, then misses the HCI Reset that
+follows (-110) and never registers. Limit the skew to 3.5-4 Mbaud. Tested:
+patchram BCM4354_003.001.012.0387.0801 runs, scan finds devices.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index dc4c9e35b..ed49c76ab 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -969,9 +969,13 @@ uartc: serial@70006200 {
+ 		/delete-property/ reg-shift;
+ 		status = "okay";
+ 
++		/*
++		 * The +1.36 % skew suits 4 Mbaud only: at the 3 Mbaud the BCM4354 runs at, it moves the UART off
++		 * the exact PLL_P / 8.5 divider and the link breaks right after the patchram download.
++		 */
+ 		nvidia,adjust-baud-rates = <0 9600 100>,
+ 					   <9600 115200 200>,
+-					   <1000000 4000000 136>;
++					   <3500000 4000000 136>;
+ 
+ 		bluetooth {
+ 			compatible = "brcm,bcm43540-bt";
+-- 
+2.34.1
+

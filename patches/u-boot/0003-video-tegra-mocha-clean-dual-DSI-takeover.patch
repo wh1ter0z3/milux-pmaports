@@ -1,0 +1,208 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] video: tegra: mocha: clean dual-DSI takeover from the stock bootloader
+
+The stock bootloader hands over with the display controller and both DSI
+links still streaming its logo. Upstream probe then changes the DSI clocks
+and resets the panel under the live stream, and one half of the ganged
+LQ079L1SX01 shows flat red or coloured garbage until Linux reinitialises it.
+
+- tegra dsi: on xiaomi,mocha, stop the inherited DC stream and disable both
+  DSI links (ganged mode, power, interrupts, triggers) before the bridge
+  probes (vendor tegra_dsi_stop_dc_stream() order). Clock gates only.
+- lq079l1sx01: send the init sequence to both halves in lockstep (sleep out
+  on both, one 120 ms wait, then each command on both, display on, 150 ms),
+  return errors instead of ignoring them, and hold the reset pulses for
+  2 ms instead of 3 us.
+
+Taken from the Pisces-Moze mocha-moze-boot overlay (GPL-2.0), without its
+console/branding changes.
+---
+diff --git a/drivers/video/sharp-lq079l1sx01.c b/drivers/video/sharp-lq079l1sx01.c
+index a8197f40..b44d8637 100644
+--- a/drivers/video/sharp-lq079l1sx01.c
++++ b/drivers/video/sharp-lq079l1sx01.c
+@@ -38,59 +38,61 @@ static struct display_timing default_timing = {
+ 	.vsync_len.typ		= 2,
+ };
+ 
+-static int dcs_write_one(struct mipi_dsi_device *dsi, u8 cmd, u8 data)
++/* The Mocha vendor sequence applies each command to both DSI halves. */
++static int sharp_lq079l1sx01_write_both(struct mipi_dsi_device **links,
++				     u8 cmd, const u8 *value)
+ {
+-	return mipi_dsi_dcs_write(dsi, cmd, &data, 1);
+-}
+-
+-static int sharp_lq079l1sx01_configure_link(struct udevice *dev)
+-{
+-	struct mipi_dsi_panel_plat *plat = dev_get_plat(dev);
+-	struct mipi_dsi_device *dsi = plat->device;
+-	int ret;
+-
+-	ret = mipi_dsi_dcs_exit_sleep_mode(dsi);
+-	if (ret < 0) {
+-		log_debug("%s: failed to exit sleep mode %s: %d\n",
+-			  __func__, dev->parent->name, ret);
+-	}
+-	mdelay(120);
+-
+-	ret = dcs_write_one(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0xff);
+-	if (ret < 0) {
+-		log_debug("%s: failed to SET_DISPLAY_BRIGHTNESS %s: %d\n",
+-			  __func__, dev->parent->name, ret);
+-	}
+-	ret = dcs_write_one(dsi, MIPI_DCS_WRITE_POWER_SAVE, 0x01);
+-	if (ret < 0) {
+-		log_debug("%s: failed to WRITE_POWER_SAVE %s: %d\n",
+-			  __func__, dev->parent->name, ret);
+-	}
+-	ret = dcs_write_one(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x2c);
+-	if (ret < 0) {
+-		log_debug("%s: failed to WRITE_CONTROL_DISPLAY %s: %d\n",
+-			  __func__, dev->parent->name, ret);
+-	}
+-
+-	ret = mipi_dsi_dcs_set_display_on(dsi);
+-	if (ret < 0) {
+-		log_debug("%s: failed to set panel on %s: %d\n",
+-			  __func__, dev->parent->name, ret);
++	int i, ret;
++
++	for (i = 0; i < 2; i++) {
++		ret = mipi_dsi_dcs_write(links[i], cmd, value, value ? 1 : 0);
++		if (ret < 0) {
++			log_err("Mocha panel: DSI%d command %#x failed: %d\n",
++				i, cmd, ret);
++			return ret;
++		}
+ 	}
+-
+ 	return 0;
+ }
+ 
+ static int sharp_lq079l1sx01_enable_backlight(struct udevice *dev)
+ {
+ 	struct sharp_lq079l1sx01_priv *priv = dev_get_priv(dev);
++	struct mipi_dsi_panel_plat *plat;
++	struct mipi_dsi_device *links[2];
++	u8 value;
++	int ret;
+ 
+ 	if (!priv->panel_sec)
+ 		return 0;
+ 
+-	sharp_lq079l1sx01_configure_link(dev);
+-	sharp_lq079l1sx01_configure_link(priv->panel_sec);
++	plat = dev_get_plat(dev);
++	links[0] = plat->device;
++	plat = dev_get_plat(priv->panel_sec);
++	links[1] = plat->device;
++	ret = sharp_lq079l1sx01_write_both(links, MIPI_DCS_EXIT_SLEEP_MODE, NULL);
++	if (ret)
++		return ret;
++	mdelay(120);
+ 
++	value = 0xff;
++	ret = sharp_lq079l1sx01_write_both(links, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, &value);
++	if (ret)
++		return ret;
++	value = 0x01;
++	ret = sharp_lq079l1sx01_write_both(links, MIPI_DCS_WRITE_POWER_SAVE, &value);
++	if (ret)
++		return ret;
++	value = 0x2c;
++	ret = sharp_lq079l1sx01_write_both(links, MIPI_DCS_WRITE_CONTROL_DISPLAY, &value);
++	if (ret)
++		return ret;
++	ret = sharp_lq079l1sx01_write_both(links, MIPI_DCS_SET_DISPLAY_ON, NULL);
++	if (ret)
++		return ret;
++	/* The original Ubuntu panel DT waits 150 ms after display-on. */
++	mdelay(150);
++	log_info("Mocha panel: vendor paired dual-DSI sequence complete\n");
+ 	return 0;
+ }
+ 
+@@ -232,7 +234,7 @@ static int sharp_lq079l1sx01_hw_init(struct udevice *dev)
+ 			  __func__, ret);
+ 		return ret;
+ 	}
+-	udelay(3);
++	udelay(2000);
+ 
+ 	ret = dm_gpio_set_value(&priv->reset_gpio, 1);
+ 	if (ret) {
+@@ -240,7 +242,7 @@ static int sharp_lq079l1sx01_hw_init(struct udevice *dev)
+ 			  __func__, ret);
+ 		return ret;
+ 	}
+-	udelay(3);
++	udelay(2000);
+ 
+ 	ret = dm_gpio_set_value(&priv->reset_gpio, 0);
+ 	if (ret) {
+diff --git a/drivers/video/tegra/dsi.c b/drivers/video/tegra/dsi.c
+index bc308869..985ca836 100644
+--- a/drivers/video/tegra/dsi.c
++++ b/drivers/video/tegra/dsi.c
+@@ -1008,6 +1008,51 @@ static int tegra_dsi_ganged_probe(struct udevice *dev)
+ 	return 0;
+ }
+ 
++/* Mocha stock normal boot can leave both halves streaming. Stop the
++ * inherited DC stream before either bridge changes clocks or resets the panel.
++ * Mirrors the vendor tegra_dsi_stop_dc_stream() and native ganged disable.
++ * This board-only path changes clock gates, never PLL rates or rail voltages.
++ */
++static void mocha_dsi_quiesce_inherited(struct udevice *dev)
++{
++	struct tegra_dsi_priv *priv = dev_get_priv(dev);
++	struct dc_ctlr *dc = (struct dc_ctlr *)0x54200000;
++	struct dsi_ctlr *links[] = {
++		(struct dsi_ctlr *)0x54300000,
++		(struct dsi_ctlr *)0x54400000,
++	};
++	u32 value;
++	int i;
++
++	if (!of_machine_is_compatible("xiaomi,mocha") ||
++	    priv->dsi != links[0])
++		return;
++
++	clock_enable(PERIPH_ID_DISP1);
++	clock_enable(PERIPH_ID_DSI);
++	clock_enable(PERIPH_ID_DSIB);
++	udelay(2);
++
++	value = readl(&dc->cmd.disp_cmd);
++	writel(value & ~CTRL_MODE_MASK, &dc->cmd.disp_cmd);
++	writel(0, &dc->disp.disp_win_opt);
++	writel(GENERAL_UPDATE, &dc->cmd.state_ctrl);
++	writel(GENERAL_ACT_REQ, &dc->cmd.state_ctrl);
++	/* Allow two 60 Hz frames for an inherited stream to stop. */
++	mdelay(34);
++
++	for (i = 0; i < ARRAY_SIZE(links); i++) {
++		writel(0, &links[i]->ganged.ganged_mode_ctrl);
++		value = readl(&links[i]->misc.dsi_pwr_ctrl);
++		writel(value & ~DSI_POWER_CONTROL_ENABLE,
++		       &links[i]->misc.dsi_pwr_ctrl);
++		writel(0, &links[i]->misc.int_enable);
++		writel(0, &links[i]->misc.dsi_trigger);
++	}
++	mdelay(5);
++	log_info("MOCHA_DSI: inherited DC and both DSI links stopped before probe\n");
++}
++
+ static int tegra_dsi_bridge_probe(struct udevice *dev)
+ {
+ 	struct tegra_dsi_priv *priv = dev_get_priv(dev);
+@@ -1038,6 +1083,8 @@ static int tegra_dsi_bridge_probe(struct udevice *dev)
+ 		return PTR_ERR(priv->clk_parent);
+ 	}
+ 
++	mocha_dsi_quiesce_inherited(dev);
++
+ 	priv->video_fifo_depth = 1920;
+ 	priv->host_fifo_depth = 64;
+ 

@@ -1,0 +1,40 @@
+From 7138716b0bd5ce06fda5c05ad72da1f087b00cc4 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 19:01:27 +0000
+Subject: [PATCH 118/118] ARM: tegra: mocha: add the Security Engine for the
+ LP0 context save
+
+Describe the Tegra124 Security Engine (0x70012000, SE and entropy
+clocks) so that tegra124-se-lp0 can save its context for the boot ROM
+before LP0. Nothing uses the SE otherwise; LP0 stays opt-in
+(tegra_pm.lp0=1).
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 633ff26e3..d0e88e4d9 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1670,6 +1670,17 @@ i2c-thermtrip {
+ 		};
+ 	};
+ 
++	/*
++	 * Security Engine: only used to save its context for the boot ROM before LP0
++	 * (tegra124-se-lp0; PMC_SCRATCH43 points at it, the SRK goes to the PMC secure scratch).
++	 */
++	crypto@70012000 {
++		compatible = "nvidia,tegra124-se";
++		reg = <0x0 0x70012000 0x0 0x2000>;
++		clocks = <&tegra_car TEGRA124_CLK_SE>, <&tegra_car TEGRA124_CLK_ENTROPY>;
++		clock-names = "se", "entropy";
++	};
++
+ 	memory-controller@70019000 {
+ 		emc-timings-0 {
+ 			/* Hynix H9CKNNNBKTMTDR DDR3 924MHz */
+-- 
+2.34.1
+

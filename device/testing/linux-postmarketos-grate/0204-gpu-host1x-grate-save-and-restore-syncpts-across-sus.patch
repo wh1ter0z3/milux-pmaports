@@ -1,0 +1,297 @@
+From 99e2a19c537140f711a341bfb342942762f53a24 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 22 Dec 2026 04:20:51 +0000
+Subject: [PATCH] gpu: host1x-grate: save and restore syncpts across
+ suspend/LP0
+
+Live r180 and r181 testing showed host1x-grate loses sync point values
+and thresholds across LP0 (syncpt 0/1 jumped from 15014/0 to
+51419373/2147483647 on r181), causing tegra-video (whose host1x-compat
+layer caches the initial hardware counter in tegra_video_syncpt_max[])
+to time out until tegra_video was reloaded.
+
+The earlier r181 patch mistakenly modified upstream drivers/gpu/host1x/
+dev.c, which is not built on this grate kernel. Save all allocated sync
+point values and thresholds in host1x_runtime_suspend() before reset is
+asserted, and restore them in host1x_runtime_resume() after
+host1x_reinit_syncpts().
+---
+ drivers/gpu/host1x-grate/host1x.c         | 12 ++++++
+ drivers/gpu/host1x-grate/host1x.h         | 14 +++++++
+ drivers/gpu/host1x-grate/soc/host1x01.c   |  2 +
+ drivers/gpu/host1x-grate/soc/host1x02.c   |  2 +
+ drivers/gpu/host1x-grate/soc/host1x04.c   |  2 +
+ drivers/gpu/host1x-grate/soc/host1x05.c   |  2 +
+ drivers/gpu/host1x-grate/soc/host1x06.c   |  2 +
+ drivers/gpu/host1x-grate/soc/host1x07.c   |  2 +
+ drivers/gpu/host1x-grate/soc/syncpoints.c | 48 ++++++++++++++++++++++-
+ include/linux/host1x-grate.h              | 19 +++++++++
+ 10 files changed, 104 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/host1x-grate/host1x.c b/drivers/gpu/host1x-grate/host1x.c
+index 9289c1d80..22538651a 100644
+--- a/drivers/gpu/host1x-grate/host1x.c
++++ b/drivers/gpu/host1x-grate/host1x.c
+@@ -9,6 +9,7 @@
+ #include <linux/pm_runtime.h>
+ 
+ #include <soc/tegra/common.h>
++#include <soc/tegra/pmc.h>
+ 
+ #include "bus.h"
+ #include "host1x.h"
+@@ -330,6 +331,12 @@ static int __maybe_unused host1x_runtime_suspend(struct device *dev)
+ 	struct host1x *host = dev_get_drvdata(dev);
+ 	int err;
+ 
++	host1x_save_syncpts(host);
++	if (tegra_pmc_lp0_armed())
++		dev_info(dev, "LP0: host1x-grate syncpts saved (sp0=%u/%u)\n",
++			 host->saved_syncpt_val ? host->saved_syncpt_val[0] : 0,
++			 host->saved_syncpt_thresh ? host->saved_syncpt_thresh[0] : 0);
++
+ 	err = reset_control_bulk_assert(host->nresets, host->resets);
+ 	if (err) {
+ 		dev_err(dev, "failed to assert reset: %d\n", err);
+@@ -375,6 +382,11 @@ static int __maybe_unused host1x_runtime_resume(struct device *dev)
+ 
+ 	host1x_setup_sid_table(host);
+ 	host1x_reinit_syncpts(host);
++	host1x_restore_syncpts(host);
++	if (tegra_pmc_lp0_entered())
++		dev_info(dev, "LP0: host1x-grate syncpts restored (sp0=%u/%u)\n",
++			 host->saved_syncpt_val ? host->saved_syncpt_val[0] : 0,
++			 host->saved_syncpt_thresh ? host->saved_syncpt_thresh[0] : 0);
+ 
+ 	return 0;
+ 
+diff --git a/drivers/gpu/host1x-grate/host1x.h b/drivers/gpu/host1x-grate/host1x.h
+index fc6f1240b..f0be7a949 100644
+--- a/drivers/gpu/host1x-grate/host1x.h
++++ b/drivers/gpu/host1x-grate/host1x.h
+@@ -49,6 +49,20 @@ host1x_reinit_syncpts(struct host1x *host)
+ 	host->syncpt_ops.reinit(host);
+ }
+ 
++static inline void
++host1x_save_syncpts(struct host1x *host)
++{
++	if (host->syncpt_ops.save)
++		host->syncpt_ops.save(host);
++}
++
++static inline void
++host1x_restore_syncpts(struct host1x *host)
++{
++	if (host->syncpt_ops.restore)
++		host->syncpt_ops.restore(host);
++}
++
+ static inline int
+ host1x_init_channels(struct host1x *host)
+ {
+diff --git a/drivers/gpu/host1x-grate/soc/host1x01.c b/drivers/gpu/host1x-grate/soc/host1x01.c
+index ab127c761..b89e1df1a 100644
+--- a/drivers/gpu/host1x-grate/soc/host1x01.c
++++ b/drivers/gpu/host1x-grate/soc/host1x01.c
+@@ -54,6 +54,8 @@ int host1x01_init(struct host1x *host)
+ 	host->syncpt_ops.init		= host1x_soc_init_syncpts;
+ 	host->syncpt_ops.deinit		= host1x_soc_deinit_syncpts;
+ 	host->syncpt_ops.reinit		= host1x_soc_reinit_syncpts;
++	host->syncpt_ops.save		= host1x_soc_save_syncpts;
++	host->syncpt_ops.restore	= host1x_soc_restore_syncpts;
+ 	host->syncpt_ops.request	= host1x_soc_syncpt_request;
+ 	host->syncpt_ops.release	= host1x_soc_syncpt_release;
+ 	host->syncpt_ops.reset		= host1x_soc_syncpt_reset;
+diff --git a/drivers/gpu/host1x-grate/soc/host1x02.c b/drivers/gpu/host1x-grate/soc/host1x02.c
+index f03d10e86..6083e8ad3 100644
+--- a/drivers/gpu/host1x-grate/soc/host1x02.c
++++ b/drivers/gpu/host1x-grate/soc/host1x02.c
+@@ -54,6 +54,8 @@ int host1x02_init(struct host1x *host)
+ 	host->syncpt_ops.init		= host1x_soc_init_syncpts;
+ 	host->syncpt_ops.deinit		= host1x_soc_deinit_syncpts;
+ 	host->syncpt_ops.reinit		= host1x_soc_reinit_syncpts;
++	host->syncpt_ops.save		= host1x_soc_save_syncpts;
++	host->syncpt_ops.restore	= host1x_soc_restore_syncpts;
+ 	host->syncpt_ops.request	= host1x_soc_syncpt_request;
+ 	host->syncpt_ops.release	= host1x_soc_syncpt_release;
+ 	host->syncpt_ops.reset		= host1x_soc_syncpt_reset;
+diff --git a/drivers/gpu/host1x-grate/soc/host1x04.c b/drivers/gpu/host1x-grate/soc/host1x04.c
+index fc4469427..706ffd449 100644
+--- a/drivers/gpu/host1x-grate/soc/host1x04.c
++++ b/drivers/gpu/host1x-grate/soc/host1x04.c
+@@ -54,6 +54,8 @@ int host1x04_init(struct host1x *host)
+ 	host->syncpt_ops.init		= host1x_soc_init_syncpts;
+ 	host->syncpt_ops.deinit		= host1x_soc_deinit_syncpts;
+ 	host->syncpt_ops.reinit		= host1x_soc_reinit_syncpts;
++	host->syncpt_ops.save		= host1x_soc_save_syncpts;
++	host->syncpt_ops.restore	= host1x_soc_restore_syncpts;
+ 	host->syncpt_ops.request	= host1x_soc_syncpt_request;
+ 	host->syncpt_ops.release	= host1x_soc_syncpt_release;
+ 	host->syncpt_ops.reset		= host1x_soc_syncpt_reset;
+diff --git a/drivers/gpu/host1x-grate/soc/host1x05.c b/drivers/gpu/host1x-grate/soc/host1x05.c
+index 800249e65..dbedd4b58 100644
+--- a/drivers/gpu/host1x-grate/soc/host1x05.c
++++ b/drivers/gpu/host1x-grate/soc/host1x05.c
+@@ -54,6 +54,8 @@ int host1x05_init(struct host1x *host)
+ 	host->syncpt_ops.init		= host1x_soc_init_syncpts;
+ 	host->syncpt_ops.deinit		= host1x_soc_deinit_syncpts;
+ 	host->syncpt_ops.reinit		= host1x_soc_reinit_syncpts;
++	host->syncpt_ops.save		= host1x_soc_save_syncpts;
++	host->syncpt_ops.restore	= host1x_soc_restore_syncpts;
+ 	host->syncpt_ops.request	= host1x_soc_syncpt_request;
+ 	host->syncpt_ops.release	= host1x_soc_syncpt_release;
+ 	host->syncpt_ops.reset		= host1x_soc_syncpt_reset;
+diff --git a/drivers/gpu/host1x-grate/soc/host1x06.c b/drivers/gpu/host1x-grate/soc/host1x06.c
+index 14483a7e7..84472e57e 100644
+--- a/drivers/gpu/host1x-grate/soc/host1x06.c
++++ b/drivers/gpu/host1x-grate/soc/host1x06.c
+@@ -54,6 +54,8 @@ int host1x06_init(struct host1x *host)
+ 	host->syncpt_ops.init		= host1x_soc_init_syncpts;
+ 	host->syncpt_ops.deinit		= host1x_soc_deinit_syncpts;
+ 	host->syncpt_ops.reinit		= host1x_soc_reinit_syncpts;
++	host->syncpt_ops.save		= host1x_soc_save_syncpts;
++	host->syncpt_ops.restore	= host1x_soc_restore_syncpts;
+ 	host->syncpt_ops.request	= host1x_soc_syncpt_request;
+ 	host->syncpt_ops.release	= host1x_soc_syncpt_release;
+ 	host->syncpt_ops.reset		= host1x_soc_syncpt_reset;
+diff --git a/drivers/gpu/host1x-grate/soc/host1x07.c b/drivers/gpu/host1x-grate/soc/host1x07.c
+index fa4ec1d5c..d5ca2c610 100644
+--- a/drivers/gpu/host1x-grate/soc/host1x07.c
++++ b/drivers/gpu/host1x-grate/soc/host1x07.c
+@@ -54,6 +54,8 @@ int host1x07_init(struct host1x *host)
+ 	host->syncpt_ops.init		= host1x_soc_init_syncpts;
+ 	host->syncpt_ops.deinit		= host1x_soc_deinit_syncpts;
+ 	host->syncpt_ops.reinit		= host1x_soc_reinit_syncpts;
++	host->syncpt_ops.save		= host1x_soc_save_syncpts;
++	host->syncpt_ops.restore	= host1x_soc_restore_syncpts;
+ 	host->syncpt_ops.request	= host1x_soc_syncpt_request;
+ 	host->syncpt_ops.release	= host1x_soc_syncpt_release;
+ 	host->syncpt_ops.reset		= host1x_soc_syncpt_reset;
+diff --git a/drivers/gpu/host1x-grate/soc/syncpoints.c b/drivers/gpu/host1x-grate/soc/syncpoints.c
+index 928e9e14a..b742c31b8 100644
+--- a/drivers/gpu/host1x-grate/soc/syncpoints.c
++++ b/drivers/gpu/host1x-grate/soc/syncpoints.c
+@@ -20,6 +20,15 @@ static int host1x_soc_init_syncpts(struct host1x *host)
+ 		goto err_destroy_idr;
+ 	}
+ 
++	host->saved_syncpt_val = kcalloc(HOST1X_SYNCPTS_NUM, sizeof(u32),
++					 GFP_KERNEL);
++	host->saved_syncpt_thresh = kcalloc(HOST1X_SYNCPTS_NUM, sizeof(u32),
++					    GFP_KERNEL);
++	if (!host->saved_syncpt_val || !host->saved_syncpt_thresh) {
++		err = -ENOMEM;
++		goto err_free_saved;
++	}
++
+ 	/*
+ 	 * Create cache for sync points to avoid stalls during allocations
+ 	 * and to increase locality of the data.
+@@ -27,7 +36,7 @@ static int host1x_soc_init_syncpts(struct host1x *host)
+ 	host->syncpts_slab = KMEM_CACHE(host1x_syncpt, 0);
+ 	if (!host->syncpts_slab) {
+ 		err = -ENOMEM;
+-		goto err_free_bitmap;
++		goto err_free_saved;
+ 	}
+ 
+ 	host1x_hw_init_syncpts(host);
+@@ -42,6 +51,9 @@ static int host1x_soc_init_syncpts(struct host1x *host)
+ 
+ err_destroy_slab:
+ 	kmem_cache_destroy(host->syncpts_slab);
++err_free_saved:
++	kfree(host->saved_syncpt_thresh);
++	kfree(host->saved_syncpt_val);
+ err_free_bitmap:
+ 	bitmap_free(host->active_syncpts);
+ err_destroy_idr:
+@@ -62,6 +74,8 @@ static void host1x_soc_deinit_syncpts(struct host1x *host)
+ 		host1x_hw_syncpt_set_interrupt(host, i, false);
+ 
+ 	kmem_cache_destroy(host->syncpts_slab);
++	kfree(host->saved_syncpt_thresh);
++	kfree(host->saved_syncpt_val);
+ 	bitmap_free(host->active_syncpts);
+ 	idr_destroy(&host->syncpts);
+ }
+@@ -71,6 +85,38 @@ static void host1x_soc_reinit_syncpts(struct host1x *host)
+ 	host1x_hw_init_syncpts(host);
+ }
+ 
++static void host1x_soc_save_syncpts(struct host1x *host)
++{
++	struct host1x_syncpt *syncpt;
++	unsigned long flags;
++	int id;
++
++	spin_lock_irqsave(&host1x_syncpts_lock, flags);
++	idr_for_each_entry(&host->syncpts, syncpt, id) {
++		host->saved_syncpt_val[id] = host1x_hw_syncpt_value(host, id);
++		host->saved_syncpt_thresh[id] = host1x_hw_syncpt_thresh(host, id);
++	}
++	host->syncpts_saved = true;
++	spin_unlock_irqrestore(&host1x_syncpts_lock, flags);
++}
++
++static void host1x_soc_restore_syncpts(struct host1x *host)
++{
++	struct host1x_syncpt *syncpt;
++	unsigned long flags;
++	int id;
++
++	if (!host->syncpts_saved)
++		return;
++
++	spin_lock_irqsave(&host1x_syncpts_lock, flags);
++	idr_for_each_entry(&host->syncpts, syncpt, id) {
++		host1x_hw_syncpt_set_value(host, id, host->saved_syncpt_val[id]);
++		host1x_hw_syncpt_set_threshold(host, id, host->saved_syncpt_thresh[id]);
++	}
++	spin_unlock_irqrestore(&host1x_syncpts_lock, flags);
++}
++
+ static struct host1x_syncpt *
+ host1x_soc_syncpt_request(struct host1x *host)
+ {
+diff --git a/include/linux/host1x-grate.h b/include/linux/host1x-grate.h
+index 83ebae69f..415aee986 100644
+--- a/include/linux/host1x-grate.h
++++ b/include/linux/host1x-grate.h
+@@ -218,6 +218,22 @@ struct host1x_soc_syncpt_ops {
+ 	 */
+ 	void (*reinit)(struct host1x *host);
+ 
++	/**
++	 * @save:
++	 *
++	 * Hook for saving sync point hardware counters and thresholds before
++	 * suspend or reset.
++	 */
++	void (*save)(struct host1x *host);
++
++	/**
++	 * @restore:
++	 *
++	 * Hook for restoring sync point hardware counters and thresholds after
++	 * resume from suspend or reset.
++	 */
++	void (*restore)(struct host1x *host);
++
+ 	/**
+ 	 * @request:
+ 	 *
+@@ -403,6 +419,9 @@ struct host1x {
+ 	void __iomem *hv_regs;
+ 	void __iomem *base_regs;
+ 	unsigned long *active_syncpts;
++	u32 *saved_syncpt_val;
++	u32 *saved_syncpt_thresh;
++	bool syncpts_saved;
+ 	struct idr syncpts;
+ 	struct kmem_cache *syncpts_slab;
+ 	struct completion syncpt_release_complete;
+-- 
+2.34.1
+

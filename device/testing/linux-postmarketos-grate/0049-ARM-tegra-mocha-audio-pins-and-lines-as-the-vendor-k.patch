@@ -1,0 +1,83 @@
+From b2065366b91cc6318a2e1fab55b587c6d9cefa8a Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 06:03:04 +0000
+Subject: [PATCH 49/50] ARM: tegra: mocha: audio pins and lines as the vendor
+ kernel sets them
+
+- DAP_MCLK1 (PW4) is the codec MCLK: function extperiph1 (clk_out_1), not
+  rsvd3, or no master clock reaches the ALC5671.
+- DAP1 (I2S0) data/clock pins were tristated: the vendor kernel only drove
+  them while a stream ran; mainline has no such code, so drive them.
+- Hold the lines the vendor kernel sets at boot: TFA9890 shared reset (PA4)
+  low, CDC_RESET (PX5) high, MAX97220 3.3 V LDO enable (PR2) high.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 34 +++++++++++++++++--
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 98db7cfcd..a3788bf1f 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -666,7 +666,7 @@ imu-sync {
+ 
+ 			cdc-mclk1 {
+ 				nvidia,pins = "dap_mclk1_pw4";
+-				nvidia,function = "rsvd3";
++				nvidia,function = "extperiph1";
+ 				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
+ 				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+ 				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
+@@ -678,7 +678,7 @@ cdc-din {
+ 					      "dap1_sclk_pn3";
+ 				nvidia,function = "i2s0";
+ 				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
+-				nvidia,tristate = <TEGRA_PIN_ENABLE>;
++				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+ 				nvidia,enable-input = <TEGRA_PIN_ENABLE>;
+ 			};
+ 
+@@ -686,7 +686,7 @@ cdc-dout {
+ 				nvidia,pins = "dap1_dout_pn2";
+ 				nvidia,function = "i2s0";
+ 				nvidia,pull = <TEGRA_PIN_PULL_NONE>;
+-				nvidia,tristate = <TEGRA_PIN_ENABLE>;
++				nvidia,tristate = <TEGRA_PIN_DISABLE>;
+ 				nvidia,enable-input = <TEGRA_PIN_DISABLE>;
+ 			};
+ 
+@@ -3023,3 +3023,31 @@ map-gpu-balanced {
+ 		};
+ 	};
+ };
++
++&gpio {
++	/*
++	 * Audio lines the stock kernel drives at boot (Xiaomi gpio tables, P2B schematic): the TFA9890 amplifiers'
++	 * shared reset (SPKR_LR_RST, active high) held low so they run, the codec reset line (CDC_RESET) high, and
++	 * the MAX97220 headphone amplifier's 3.3 V LDO enable (HPH_3V3_EN) high.
++	 */
++	spkr-lr-rst-hog {
++		gpio-hog;
++		gpios = <TEGRA_GPIO(A, 4) GPIO_ACTIVE_HIGH>;
++		output-low;
++		line-name = "spkr-lr-rst";
++	};
++
++	cdc-reset-hog {
++		gpio-hog;
++		gpios = <TEGRA_GPIO(X, 5) GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "cdc-reset";
++	};
++
++	hph-3v3-en-hog {
++		gpio-hog;
++		gpios = <TEGRA_GPIO(R, 2) GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "hph-3v3-en";
++	};
++};
+-- 
+2.34.1
+

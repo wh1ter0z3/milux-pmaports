@@ -1,0 +1,36 @@
+From 87e8b0698fc7457b6973ad96a5622c3fccf4a595 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 05:30:02 +0000
+Subject: [PATCH 142/142] ARM: tegra: mocha: Enable the MSENC video encoder
+
+Enable the MSENC encoder and give it its memory client reset, so that
+the driver can flush the engine's memory traffic before the MPE
+partition is powered down. The driver only powers the engine when its
+"enable" module parameter is set, so this does not change a normal
+boot.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 6152facd4..6c949eafe 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -132,6 +132,13 @@ dsib_out: endpoint {
+ 				};
+ 			};
+ 		};
++
++		msenc@544c0000 {
++			resets = <&tegra_car TEGRA124_CLK_MSENC>,
++				 <&mc TEGRA124_MC_RESET_MSENC>;
++			reset-names = "mpe", "mc";
++			status = "okay";
++		};
+ 	};
+ 
+ 	gpu: gpu@57000000 {
+-- 
+2.34.1
+

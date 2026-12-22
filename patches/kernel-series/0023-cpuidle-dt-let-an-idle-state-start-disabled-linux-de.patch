@@ -1,0 +1,48 @@
+From 971d694fb3e71c77cbb7542a800987ad235a4add Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 12:18:17 +0000
+Subject: [PATCH] cpuidle: dt: let an idle state start disabled
+ (linux,default-off), mocha C7 off at boot
+
+r65 enabled the PSCI core power-down state on the Mi Pad and did not come back from a reboot (no USB, no
+Wi-Fi). The vendor kernel arms a per-CPU Tegra timer before it powers a core down; with only the hrtimer
+broadcast, a powered-down core may never see its wake-up.
+
+Add a bring-up property that sets CPUIDLE_FLAG_OFF, so the state exists but starts disabled and can be
+enabled per CPU through cpuidle sysfs, and use it for mocha's cpu-power-down state.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 ++
+ drivers/cpuidle/dt_idle_states.c                   | 3 +++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index b96f1f4d6..2523df8f2 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2600,6 +2600,8 @@ cpu_power_down: cpu-power-down {
+ 				compatible = "arm,idle-state";
+ 				arm,psci-suspend-param = <0x00010005>;
+ 				local-timer-stop;
++				/* the first boot with it enabled hung: enable from sysfs until the wake-up is understood */
++				linux,default-off;
+ 				entry-latency-us = <10>;
+ 				exit-latency-us = <40>;
+ 				min-residency-us = <1000>;
+diff --git a/drivers/cpuidle/dt_idle_states.c b/drivers/cpuidle/dt_idle_states.c
+index 558d49838..7f7853618 100644
+--- a/drivers/cpuidle/dt_idle_states.c
++++ b/drivers/cpuidle/dt_idle_states.c
+@@ -79,6 +79,9 @@ static int init_state_node(struct cpuidle_state *idle_state,
+ 	idle_state->flags = CPUIDLE_FLAG_RCU_IDLE;
+ 	if (of_property_read_bool(state_node, "local-timer-stop"))
+ 		idle_state->flags |= CPUIDLE_FLAG_TIMER_STOP;
++	/* bring-up: the state starts disabled and is enabled per CPU from sysfs (state<n>/disable) */
++	if (of_property_read_bool(state_node, "linux,default-off"))
++		idle_state->flags |= CPUIDLE_FLAG_OFF;
+ 	/*
+ 	 * TODO:
+ 	 *	replace with kstrdup and pointer assignment when name
+-- 
+2.34.1
+

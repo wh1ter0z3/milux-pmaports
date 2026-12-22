@@ -1,0 +1,32 @@
+From 7f875b1ce9fcc0c1e7de70fc6f238fa6aad27203 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 04:54:41 +0000
+Subject: [PATCH] ARM: tegra: mocha: power the front camera VCM rail with the
+ sensor
+
+The front OV5693 only answers on I2C while avdd_2v7_vcm (Palmas LDO7)
+is on: after the regulator core switches the unused rail off, both a
+runtime resume and a re-probe fail with -EREMOTEIO. Hand the rail to
+the sensor as its afvdd supply so it is on exactly while the sensor is
+powered, as in the vendor power-on sequence.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 6ef2312a7..21be00583 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1350,6 +1350,8 @@ front_camera: camera@36 {
+ 			avdd-supply = <&avdd_2v7_cam>;
+ 			dovdd-supply = <&iovdd_1v8_cam>;
+ 			dvdd-supply = <&dvdd_1v2_cam>;
++			/* the module does not answer on I2C without the VCM rail */
++			afvdd-supply = <&avdd_2v7_vcm>;
+ 
+ 			reset-gpios = <&gpio TEGRA_GPIO(CC, 1) GPIO_ACTIVE_LOW>;
+ 			powerdown-gpios = <&gpio TEGRA_GPIO(BB, 6) GPIO_ACTIVE_LOW>;
+-- 
+2.34.1
+

@@ -1,0 +1,350 @@
+From 00170ff54926f41e633fdb2bb1936748ff9abdfc Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 05:02:24 +0000
+Subject: [PATCH 137/138] WIP: media: tegra-video: build on the grate host1x
+ driver
+
+Not for upstream (upstream has no grate host1x). tegra-video needs only
+the host1x bus/client API, which grate has in the same shape, plus a
+few sync point calls grate lacks. host1x-compat.h maps them:
+
+- host1x_syncpt_request(client, flags): grate request on the client host,
+  remembering the current counter as the expected maximum
+- host1x_syncpt_incr_max(): software maximum per sync point id
+- host1x_syncpt_incr(): no CPU increment in grate; only used to account
+  for a timed-out capture, so take the expected maximum back by one
+- host1x_syncpt_wait(): polls the counter every 200 us (one capture in
+  flight; an interrupt-driven wait needs a grate export)
+- the grate host1x_driver .remove still returns int
+
+Kconfig: depend on TEGRA_HOST1X || GRATE_HOST1X_DRV.
+Compile-tested (W=1) with the mocha config; no Tegra124 support yet.
+
+---
+ drivers/staging/media/tegra-video/Kconfig     |  2 +-
+ drivers/staging/media/tegra-video/Makefile    |  2 +
+ drivers/staging/media/tegra-video/csi.c       |  2 +-
+ .../staging/media/tegra-video/host1x-compat.c | 95 +++++++++++++++++++
+ .../staging/media/tegra-video/host1x-compat.h | 45 +++++++++
+ drivers/staging/media/tegra-video/tegra20.c   |  2 +-
+ drivers/staging/media/tegra-video/tegra210.c  |  2 +-
+ drivers/staging/media/tegra-video/vi.c        |  2 +-
+ drivers/staging/media/tegra-video/vi.h        |  2 +-
+ drivers/staging/media/tegra-video/video.c     | 16 +++-
+ drivers/staging/media/tegra-video/video.h     |  2 +-
+ drivers/staging/media/tegra-video/vip.c       |  2 +-
+ 12 files changed, 164 insertions(+), 10 deletions(-)
+ create mode 100644 drivers/staging/media/tegra-video/host1x-compat.c
+ create mode 100644 drivers/staging/media/tegra-video/host1x-compat.h
+
+diff --git a/drivers/staging/media/tegra-video/Kconfig b/drivers/staging/media/tegra-video/Kconfig
+index c53441822..5f7a70dcc 100644
+--- a/drivers/staging/media/tegra-video/Kconfig
++++ b/drivers/staging/media/tegra-video/Kconfig
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config VIDEO_TEGRA
+ 	tristate "NVIDIA Tegra VI driver"
+-	depends on TEGRA_HOST1X
++	depends on TEGRA_HOST1X || GRATE_HOST1X_DRV
+ 	depends on VIDEO_DEV
+ 	select MEDIA_CONTROLLER
+ 	select VIDEOBUF2_DMA_CONTIG
+diff --git a/drivers/staging/media/tegra-video/Makefile b/drivers/staging/media/tegra-video/Makefile
+index 96380b5db..a43c8a496 100644
+--- a/drivers/staging/media/tegra-video/Makefile
++++ b/drivers/staging/media/tegra-video/Makefile
+@@ -5,6 +5,8 @@ tegra-video-objs := \
+ 		vip.o \
+ 		csi.o
+ 
++tegra-video-$(CONFIG_GRATE_HOST1X) += host1x-compat.o
++
+ tegra-video-$(CONFIG_ARCH_TEGRA_2x_SOC)  += tegra20.o
+ tegra-video-$(CONFIG_ARCH_TEGRA_3x_SOC)  += tegra20.o
+ tegra-video-$(CONFIG_ARCH_TEGRA_210_SOC) += tegra210.o
+diff --git a/drivers/staging/media/tegra-video/csi.c b/drivers/staging/media/tegra-video/csi.c
+index 41d57dac6..597f0fd1d 100644
+--- a/drivers/staging/media/tegra-video/csi.c
++++ b/drivers/staging/media/tegra-video/csi.c
+@@ -6,7 +6,7 @@
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
+ #include <linux/device.h>
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+diff --git a/drivers/staging/media/tegra-video/host1x-compat.c b/drivers/staging/media/tegra-video/host1x-compat.c
+new file mode 100644
+index 000000000..d18f6022b
+--- /dev/null
++++ b/drivers/staging/media/tegra-video/host1x-compat.c
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Sync point helpers for tegra-video on the grate host1x driver.
++ *
++ * The VI increments its sync points from hardware conditions (frame start,
++ * memory write ack) and the driver only needs "next threshold" bookkeeping
++ * and a wait. The expected maximum is kept here per sync point id; waits
++ * poll the counter (one capture is in flight at a time, so this is cheap).
++ */
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <linux/jiffies.h>
++#include <linux/xarray.h>
++
++#include "host1x-compat.h"
++
++static DEFINE_XARRAY(tegra_video_syncpt_max);
++
++static bool tegra_video_syncpt_expired(u32 value, u32 thresh)
++{
++	return (s32)(value - thresh) >= 0;
++}
++
++struct host1x_syncpt *tegra_video_syncpt_request(struct host1x_client *client,
++						 unsigned long flags)
++{
++	struct host1x *host;
++	struct host1x_syncpt *sp;
++
++	if (!client->host || !client->host->parent)
++		return NULL;
++
++	host = dev_get_drvdata(client->host->parent);
++	if (!host)
++		return NULL;
++
++	sp = (host1x_syncpt_request)(host);	/* grate API, not the macro */
++	if (IS_ERR_OR_NULL(sp))
++		return NULL;
++
++	host1x_syncpt_associate_device(sp, client->dev);
++
++	/* the hardware counter starts where the last user left it */
++	if (xa_err(xa_store(&tegra_video_syncpt_max, sp->id,
++			    xa_mk_value(host1x_syncpt_read(sp)), GFP_KERNEL))) {
++		host1x_syncpt_put(sp);
++		return NULL;
++	}
++
++	return sp;
++}
++
++u32 tegra_video_syncpt_incr_max(struct host1x_syncpt *sp, u32 incrs)
++{
++	u32 max;
++
++	xa_lock(&tegra_video_syncpt_max);
++	max = xa_to_value(xa_load(&tegra_video_syncpt_max, sp->id)) + incrs;
++	__xa_store(&tegra_video_syncpt_max, sp->id, xa_mk_value(max), GFP_ATOMIC);
++	xa_unlock(&tegra_video_syncpt_max);
++
++	return max;
++}
++
++/*
++ * grate has no CPU increment. tegra-video only uses it to account for a
++ * hardware event that did not happen (capture timeout), so take the
++ * expected value back by one instead.
++ */
++int tegra_video_syncpt_incr(struct host1x_syncpt *sp)
++{
++	u32 max;
++
++	xa_lock(&tegra_video_syncpt_max);
++	max = xa_to_value(xa_load(&tegra_video_syncpt_max, sp->id)) - 1;
++	__xa_store(&tegra_video_syncpt_max, sp->id, xa_mk_value(max), GFP_ATOMIC);
++	xa_unlock(&tegra_video_syncpt_max);
++
++	return 0;
++}
++
++int tegra_video_syncpt_wait(struct host1x_syncpt *sp, u32 thresh,
++			    long timeout, u32 *value)
++{
++	u32 val;
++	int ret;
++
++	ret = read_poll_timeout(host1x_syncpt_read, val,
++				tegra_video_syncpt_expired(val, thresh),
++				200, jiffies_to_usecs(timeout), false, sp);
++	if (value)
++		*value = val;
++
++	return ret ? -EAGAIN : 0;
++}
+diff --git a/drivers/staging/media/tegra-video/host1x-compat.h b/drivers/staging/media/tegra-video/host1x-compat.h
+new file mode 100644
+index 000000000..0416ecc9f
+--- /dev/null
++++ b/drivers/staging/media/tegra-video/host1x-compat.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * host1x API used by tegra-video, on top of either the upstream host1x
++ * driver or the grate host1x driver (CONFIG_GRATE_HOST1X).
++ *
++ * The grate driver has the same bus/client API but a smaller sync point API:
++ * no client-managed flag, no software "max" value, no CPU increment and no
++ * blocking wait. The few calls tegra-video needs are provided here.
++ */
++#ifndef __TEGRA_VIDEO_HOST1X_COMPAT_H__
++#define __TEGRA_VIDEO_HOST1X_COMPAT_H__
++
++#if IS_ENABLED(CONFIG_GRATE_HOST1X)
++
++#include <linux/host1x-grate.h>
++
++#define HOST1X_SYNCPT_CLIENT_MANAGED	BIT(0)
++
++struct host1x_syncpt *tegra_video_syncpt_request(struct host1x_client *client,
++						 unsigned long flags);
++u32 tegra_video_syncpt_incr_max(struct host1x_syncpt *sp, u32 incrs);
++int tegra_video_syncpt_incr(struct host1x_syncpt *sp);
++int tegra_video_syncpt_wait(struct host1x_syncpt *sp, u32 thresh,
++			    long timeout, u32 *value);
++
++static inline u32 host1x_syncpt_id(struct host1x_syncpt *sp)
++{
++	return sp->id;
++}
++
++/* grate's own host1x_syncpt_request() takes the host1x instance */
++#define host1x_syncpt_request(client, flags) \
++	tegra_video_syncpt_request(client, flags)
++#define host1x_syncpt_incr_max(sp, incrs)	tegra_video_syncpt_incr_max(sp, incrs)
++#define host1x_syncpt_incr(sp)			tegra_video_syncpt_incr(sp)
++#define host1x_syncpt_wait(sp, thresh, timeout, value) \
++	tegra_video_syncpt_wait(sp, thresh, timeout, value)
++
++#else
++
++#include "host1x-compat.h"
++
++#endif
++
++#endif /* __TEGRA_VIDEO_HOST1X_COMPAT_H__ */
+diff --git a/drivers/staging/media/tegra-video/tegra20.c b/drivers/staging/media/tegra-video/tegra20.c
+index eb1fc5b7e..8da911cdf 100644
+--- a/drivers/staging/media/tegra-video/tegra20.c
++++ b/drivers/staging/media/tegra-video/tegra20.c
+@@ -18,7 +18,7 @@
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
+ #include <linux/delay.h>
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/kthread.h>
+diff --git a/drivers/staging/media/tegra-video/tegra210.c b/drivers/staging/media/tegra-video/tegra210.c
+index a6606768f..0224100dc 100644
+--- a/drivers/staging/media/tegra-video/tegra210.c
++++ b/drivers/staging/media/tegra-video/tegra210.c
+@@ -11,7 +11,7 @@
+ #include <linux/clk.h>
+ #include <linux/clk/tegra.h>
+ #include <linux/delay.h>
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ #include <linux/kthread.h>
+ 
+ #include "csi.h"
+diff --git a/drivers/staging/media/tegra-video/vi.c b/drivers/staging/media/tegra-video/vi.c
+index 01622013c..75dc662ca 100644
+--- a/drivers/staging/media/tegra-video/vi.c
++++ b/drivers/staging/media/tegra-video/vi.c
+@@ -6,7 +6,7 @@
+ #include <linux/bitmap.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ #include <linux/lcm.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
+diff --git a/drivers/staging/media/tegra-video/vi.h b/drivers/staging/media/tegra-video/vi.h
+index 46328e488..836b7f4f6 100644
+--- a/drivers/staging/media/tegra-video/vi.h
++++ b/drivers/staging/media/tegra-video/vi.h
+@@ -6,7 +6,7 @@
+ #ifndef __TEGRA_VI_H__
+ #define __TEGRA_VI_H__
+ 
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ #include <linux/list.h>
+ 
+ #include <linux/mutex.h>
+diff --git a/drivers/staging/media/tegra-video/video.c b/drivers/staging/media/tegra-video/video.c
+index 2e8438570..627bb6e56 100644
+--- a/drivers/staging/media/tegra-video/video.c
++++ b/drivers/staging/media/tegra-video/video.c
+@@ -3,7 +3,7 @@
+  * Copyright (C) 2020 NVIDIA CORPORATION.  All rights reserved.
+  */
+ 
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ 
+@@ -138,12 +138,24 @@ static const struct of_device_id host1x_video_subdevs[] = {
+ 	{ }
+ };
+ 
++#if IS_ENABLED(CONFIG_GRATE_HOST1X)
++/* the grate host1x bus still has an int-returning remove callback */
++static int host1x_video_remove_grate(struct host1x_device *dev)
++{
++	host1x_video_remove(dev);
++	return 0;
++}
++#define host1x_video_driver_remove host1x_video_remove_grate
++#else
++#define host1x_video_driver_remove host1x_video_remove
++#endif
++
+ static struct host1x_driver host1x_video_driver = {
+ 	.driver = {
+ 		.name = "tegra-video",
+ 	},
+ 	.probe = host1x_video_probe,
+-	.remove = host1x_video_remove,
++	.remove = host1x_video_driver_remove,
+ 	.subdevs = host1x_video_subdevs,
+ };
+ 
+diff --git a/drivers/staging/media/tegra-video/video.h b/drivers/staging/media/tegra-video/video.h
+index 7275affa6..28791668c 100644
+--- a/drivers/staging/media/tegra-video/video.h
++++ b/drivers/staging/media/tegra-video/video.h
+@@ -6,7 +6,7 @@
+ #ifndef __TEGRA_VIDEO_H__
+ #define __TEGRA_VIDEO_H__
+ 
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ 
+ #include <media/media-device.h>
+ #include <media/v4l2-device.h>
+diff --git a/drivers/staging/media/tegra-video/vip.c b/drivers/staging/media/tegra-video/vip.c
+index 5fba11e31..43173d8bd 100644
+--- a/drivers/staging/media/tegra-video/vip.c
++++ b/drivers/staging/media/tegra-video/vip.c
+@@ -9,7 +9,7 @@
+  */
+ 
+ #include <linux/device.h>
+-#include <linux/host1x.h>
++#include "host1x-compat.h"
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+-- 
+2.34.1
+

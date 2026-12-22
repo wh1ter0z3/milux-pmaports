@@ -1,0 +1,29 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau/winsys: account VRAM references to GART on devices without VRAM
+
+pushbuf_kref_fits() accepts a VRAM-only reference only while it fits under the VRAM limit, which is 0 on
+shared-memory GPUs (Tegra). With the Tegra kernels that keep "VRAM" buffers in GART as GPU-private memory
+(static vertex/index/constant buffers since "nouveau: GPU-private static buffers on Tegra"), every reference to
+such a buffer was dropped: the kernel never saw them in a submission, so they were neither fenced nor got the
+CPU cache maintenance their uploads need. Uploads came out with 64-byte runs of zeros whenever CPU cache lines
+were still dirty when the copy ran.
+
+On devices without VRAM, turn VRAM domains into GART before accounting; the kernel places these buffers in GART
+anyway.
+
+---
+--- a/src/gallium/winsys/nouveau/drm/nouveau.c	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/winsys/nouveau/drm/nouveau.c	2026-12-09 19:59:25.973670249 +0000
+@@ -1343,6 +1343,12 @@
+       domains |= NOUVEAU_GEM_DOMAIN_VRAM;
+    if (flags & NOUVEAU_BO_GART)
+       domains |= NOUVEAU_GEM_DOMAIN_GART;
++   /* Shared-memory GPUs (Tegra) have no VRAM: the kernel keeps "VRAM" buffers in GART. Account them there, or
++    * pushbuf_kref_fits() rejects every one against a zero VRAM limit and they never reach the kernel's buffer
++    * list (no fencing, no CPU cache maintenance for their uploads).
++    */
++   if (!dev->vram_size && (domains & NOUVEAU_GEM_DOMAIN_VRAM))
++      domains = (domains & ~NOUVEAU_GEM_DOMAIN_VRAM) | NOUVEAU_GEM_DOMAIN_GART;
+    domains_wr = domains * !!(flags & NOUVEAU_BO_WR);
+    domains_rd = domains * !!(flags & NOUVEAU_BO_RD);
+ 

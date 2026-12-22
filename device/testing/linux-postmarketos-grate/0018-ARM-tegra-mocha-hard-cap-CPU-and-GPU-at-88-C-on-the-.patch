@@ -1,0 +1,56 @@
+From 02f6ce0b124f1ad3c4f5adb960e7afb83d9eae78 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 07:16:02 +0000
+Subject: [PATCH 18/18] ARM: tegra: mocha: hard-cap CPU and GPU at 88 C on the
+ TMP451
+
+On the charger, after long GPU load, normal use with the CPU at 1.73 GHz and GPU bursts to 852 MHz reached the
+95 C critical trip (orderly HARDWARE PROTECTION shutdown): the stepwise GPU trips and the CPU trip at 85 C did not
+throttle fast enough. Add a passive trip at 88 C that clamps the CPU to <= 1.02 GHz and the GPU to <= 252 MHz until
+it drops 3 C, leaving 7 C to the shutdown.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 3126a4d4b..f0299655d 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2829,6 +2829,16 @@ cpu_alert_trip: cpu-alert {
+ 					type = "passive";
+ 				};
+ 
++				soc_hot_trip: soc-hot {
++					/*
++					 * hard cap 7C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
++					 * (on the charger) heat faster than the stepwise trips above throttle
++					 */
++					temperature = <88000>;
++					hysteresis = <3000>;
++					type = "passive";
++				};
++
+ 				cpu-crit {
+ 					/* shut down at 95C */
+ 					temperature = <95000>;
+@@ -2855,6 +2865,16 @@ map-cpu {
+ 							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+ 							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
++
++				/* CPU <= 1.02 GHz (state 11 of 19), GPU <= 252 MHz (state 11 of 14) */
++				map-soc-hot {
++					trip = <&soc_hot_trip>;
++					cooling-device = <&cpu0 11 THERMAL_NO_LIMIT>,
++							 <&cpu1 11 THERMAL_NO_LIMIT>,
++							 <&cpu2 11 THERMAL_NO_LIMIT>,
++							 <&cpu3 11 THERMAL_NO_LIMIT>,
++							 <&gpu 11 THERMAL_NO_LIMIT>;
++				};
+ 			};
+ 		};
+ 	};
+-- 
+2.34.1
+

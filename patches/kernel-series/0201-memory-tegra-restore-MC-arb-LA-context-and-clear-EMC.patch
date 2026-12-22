@@ -1,0 +1,180 @@
+From ad0372092cb9558f6328724ebb2d4281196b5319 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 21 Dec 2026 18:38:07 +0000
+Subject: [PATCH 201/202] memory: tegra: restore MC arb/LA context and clear
+ EMC DYN_SREF after LP0
+
+Across Tegra124 LP0, 0103 only saved and restored the SMMU while
+leaving the MC arbitration and latency-allowance registers untouched,
+and 0104 did not quiesce dynamic self-refresh (EMC_CFG_DYN_SREF) after
+warm boot (TRM 16.4.10).
+
+Pre-allocate MC LP0 context arrays at probe, save/restore the
+MC_EMEM_ARB_* (0x90..0xe8, excl. 0xcc) and client latency-allowance
+registers around LP0 before restoring the SMMU, pulse MC_TIMING_CONTROL,
+and log changed counts. In tegra124-emc resume, clear EMC_CFG_DYN_SREF
+if set, wait for the timing update to complete, and log EMC_CFG and
+EMC_STATUS before and after.
+
+Reference: SmokeMainline lp0-memory/0002
+---
+ drivers/memory/tegra/mc.c           | 72 ++++++++++++++++++++++++++++-
+ drivers/memory/tegra/tegra124-emc.c | 19 ++++++++
+ include/soc/tegra/mc.h              |  2 +
+ 3 files changed, 91 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/memory/tegra/mc.c b/drivers/memory/tegra/mc.c
+index 0423cce4b..e16c6c271 100644
+--- a/drivers/memory/tegra/mc.c
++++ b/drivers/memory/tegra/mc.c
+@@ -1001,6 +1001,12 @@ static void tegra_mc_setup_intmask(struct tegra_mc *mc)
+ 	}
+ }
+ 
++static const u16 tegra_mc_lp0_arb_regs[] = {
++	0x90, 0x94, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xac,
++	0xb0, 0xb4, 0xb8, 0xbc, 0xc0, 0xc4, 0xc8, 0xd0,
++	0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xe8,
++};
++
+ static int tegra_mc_probe(struct platform_device *pdev)
+ {
+ 	struct tegra_mc *mc;
+@@ -1084,6 +1090,13 @@ static int tegra_mc_probe(struct platform_device *pdev)
+ 		dev_err(&pdev->dev, "failed to initialize interconnect: %d\n",
+ 			err);
+ 
++	if (IS_ENABLED(CONFIG_ARCH_TEGRA_124_SOC) && IS_ENABLED(CONFIG_PM_SLEEP) && mc->soc->num_clients) {
++		mc->lp0_arb_ctx = devm_kcalloc(&pdev->dev, ARRAY_SIZE(tegra_mc_lp0_arb_regs),
++					       sizeof(u32), GFP_KERNEL);
++		mc->lp0_la_ctx = devm_kcalloc(&pdev->dev, mc->soc->num_clients,
++					      sizeof(u32), GFP_KERNEL);
++	}
++
+ 	if (IS_ENABLED(CONFIG_TEGRA_IOMMU_SMMU) && mc->soc->smmu) {
+ 		mc->smmu = tegra_smmu_probe(&pdev->dev, mc->soc->smmu, mc);
+ 		if (IS_ERR(mc->smmu)) {
+@@ -1113,13 +1126,67 @@ static void tegra_mc_sync_state(struct device *dev)
+ 		icc_sync_state(dev);
+ }
+ 
++static void tegra_mc_lp0_save(struct tegra_mc *mc)
++{
++	unsigned int i;
++
++	if (!mc->lp0_arb_ctx && mc->soc->clients)
++		mc->lp0_arb_ctx = devm_kcalloc(mc->dev, ARRAY_SIZE(tegra_mc_lp0_arb_regs),
++					       sizeof(u32), GFP_ATOMIC);
++	if (!mc->lp0_la_ctx && mc->soc->num_clients)
++		mc->lp0_la_ctx = devm_kcalloc(mc->dev, mc->soc->num_clients,
++					      sizeof(u32), GFP_ATOMIC);
++	if (!mc->lp0_arb_ctx || !mc->lp0_la_ctx)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(tegra_mc_lp0_arb_regs); i++)
++		mc->lp0_arb_ctx[i] = mc_readl(mc, tegra_mc_lp0_arb_regs[i]);
++	for (i = 0; i < mc->soc->num_clients; i++) {
++		u16 reg = mc->soc->clients[i].regs.la.reg;
++
++		mc->lp0_la_ctx[i] = reg ? mc_readl(mc, reg) : 0;
++	}
++}
++
++static void tegra_mc_lp0_restore(struct tegra_mc *mc)
++{
++	unsigned int i, arb_chg = 0, la_chg = 0;
++
++	if (!mc->lp0_arb_ctx || !mc->lp0_la_ctx)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(tegra_mc_lp0_arb_regs); i++) {
++		u32 cur = mc_readl(mc, tegra_mc_lp0_arb_regs[i]);
++
++		if (cur != mc->lp0_arb_ctx[i]) {
++			mc_writel(mc, mc->lp0_arb_ctx[i], tegra_mc_lp0_arb_regs[i]);
++			arb_chg++;
++		}
++	}
++	for (i = 0; i < mc->soc->num_clients; i++) {
++		u16 reg = mc->soc->clients[i].regs.la.reg;
++
++		if (!reg)
++			continue;
++		if (mc_readl(mc, reg) != mc->lp0_la_ctx[i]) {
++			mc_writel(mc, mc->lp0_la_ctx[i], reg);
++			la_chg++;
++		}
++	}
++	mc_writel(mc, MC_TIMING_UPDATE, MC_TIMING_CONTROL);
++	mc_readl(mc, MC_INTSTATUS);
++	dev_info(mc->dev, "LP0: MC restored (%u arb, %u LA changed)\n", arb_chg, la_chg);
++}
++
+ static int tegra_mc_suspend(struct device *dev)
+ {
+ 	struct tegra_mc *mc = dev_get_drvdata(dev);
+ 
+-	/* Tegra124 LP0 (tegra_pm.lp0): the SMMU loses its state */
+-	if (mc->smmu && tegra_pmc_lp0_armed())
++	/* Tegra124 LP0 (tegra_pm.lp0): the MC and SMMU lose their state */
++	if (mc->smmu && tegra_pmc_lp0_armed()) {
++		tegra_mc_lp0_save(mc);
+ 		tegra_smmu_lp0_suspend(mc->smmu);
++	}
+ 
+ 	if (mc->soc->ops && mc->soc->ops->suspend)
+ 		return mc->soc->ops->suspend(mc);
+@@ -1135,6 +1202,7 @@ static int tegra_mc_resume(struct device *dev)
+ 		mc->soc->ops->resume(mc);
+ 
+ 	if (mc->smmu && tegra_pmc_lp0_entered()) {
++		tegra_mc_lp0_restore(mc);
+ 		tegra_smmu_lp0_resume(mc->smmu);
+ 		dev_info(dev, "LP0: SMMU restored\n");
+ 	}
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 8792bac20..61352261d 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -1470,6 +1470,25 @@ static int tegra124_emc_resume(struct device *dev)
+ 		return 0;
+ 
+ 	if (tegra_pmc_lp0_entered()) {
++		u32 cfg = readl(emc->regs + EMC_CFG);
++		u32 st = readl(emc->regs + EMC_STATUS);
++
++		if (cfg & EMC_CFG_DYN_SREF) {
++			unsigned int i;
++
++			writel(cfg & ~EMC_CFG_DYN_SREF, emc->regs + EMC_CFG);
++			writel(1, emc->regs + EMC_TIMING_CONTROL);
++			readl(emc->regs + EMC_STATUS);
++			udelay(5);
++			for (i = 0; i < EMC_STATUS_UPDATE_TIMEOUT; i++) {
++				if (!(readl(emc->regs + EMC_STATUS) & EMC_STATUS_TIMING_UPDATE_STALLED))
++					break;
++				udelay(1);
++			}
++		}
++		dev_info(dev, "LP0: EMC_CFG %#x -> %#x, EMC_STATUS %#x -> %#x\n",
++			 cfg, readl(emc->regs + EMC_CFG), st, readl(emc->regs + EMC_STATUS));
++
+ 		if (!tegra_pmc_lp0_emc_ok()) {
+ 			dev_warn(dev, "LP0: EMC clock changed, keeping it at %lu Hz\n", emc->lp0_rate);
+ 			return 0;
+diff --git a/include/soc/tegra/mc.h b/include/soc/tegra/mc.h
+index 21464d7d9..c6b470958 100644
+--- a/include/soc/tegra/mc.h
++++ b/include/soc/tegra/mc.h
+@@ -268,6 +268,8 @@ struct tegra_mc {
+ 	struct tegra_bpmp *bpmp;
+ 	struct device *dev;
+ 	struct tegra_smmu *smmu;
++	u32 *lp0_arb_ctx;
++	u32 *lp0_la_ctx;
+ 	struct gart_device *gart;
+ 	void __iomem *regs;
+ 	void __iomem *bcast_ch_regs;
+-- 
+2.34.1
+

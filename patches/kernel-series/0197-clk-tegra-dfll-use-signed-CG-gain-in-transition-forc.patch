@@ -1,0 +1,36 @@
+From efe4c87b678c8b6456cc534ca5bc171b65b3d73d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 21 Dec 2026 17:48:52 +0000
+Subject: [PATCH 197/199] clk: tegra: dfll: use signed CG gain in transition
+ force offset
+
+td->cg is stored as u32 (DT value 2 on Tegra124), so dividing the
+signed (req->lut_index - td->lut_safe) * coef offset by td->cg promotes
+negative offsets to unsigned and clamps them to FORCE_MAX (+2047)
+instead of a negative force (e.g. -64 when index 0 < safe index 1).
+
+Treat the 8-bit CG field as signed and guard against zero.
+
+Reference: SmokeMainline cpu-dfll/0002
+---
+ drivers/clk/tegra/clk-dfll.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/tegra/clk-dfll.c b/drivers/clk/tegra/clk-dfll.c
+index 22dc29432..ea1065f23 100644
+--- a/drivers/clk/tegra/clk-dfll.c
++++ b/drivers/clk/tegra/clk-dfll.c
+@@ -883,8 +883,9 @@ static void dfll_set_frequency_request(struct tegra_dfll *td,
+ 	u32 val = 0;
+ 	int force_val;
+ 	int coef = 128; /* FIXME: td->cg_scale? */
++	int cg = (s8)td->cg;
+ 
+-	force_val = (req->lut_index - td->lut_safe) * coef / td->cg;
++	force_val = cg ? (req->lut_index - td->lut_safe) * coef / cg : 0;
+ 	force_val = clamp(force_val, FORCE_MIN, FORCE_MAX);
+ 
+ 	val |= req->mult_bits << DFLL_FREQ_REQ_MULT_SHIFT;
+-- 
+2.34.1
+

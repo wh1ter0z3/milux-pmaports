@@ -1,0 +1,8 @@
+NAME="MiLux"
+PRETTY_NAME="MiLux"
+ID=milux
+ID_LIKE="postmarketos alpine"
+VERSION_ID=edge
+VERSION="edge"
+ANSI_COLOR="1;37"
+LOGO="milux"

@@ -1,0 +1,106 @@
+From 651dc43aa26cd5715ec8c9cf4afffce97865b6cc Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 06:22:01 +0000
+Subject: [PATCH 145/147] media: i2c: ov5693: read an ISP margin around the
+ output window
+
+The driver programs the array window (0x3800-0x3807) to exactly the crop
+rectangle and the ISP offset (0x3810/0x3812) to zero. With that the
+first output line is garbage (all pixels saturated at 1023 in the 2x2
+binned mode on a Xiaomi Mi Pad 1) and the last line is about 25% too
+dark: the sensor ISP needs neighbouring array pixels for its first and
+last lines. The vendor mode tables read the whole array and select the
+output with the ISP offset instead.
+
+Read a margin of two output pixels around the crop rectangle (limited by
+the array) and skip it with the ISP offset. The offset is in output
+pixels and kept even, so the Bayer order does not change. Tested live
+on the binned 1296x972 mode: first and last lines are normal image rows
+and the Bayer phase is unchanged.
+
+---
+ drivers/media/i2c/ov5693.c | 34 ++++++++++++++++++++++++++--------
+ 1 file changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/i2c/ov5693.c b/drivers/media/i2c/ov5693.c
+index dc414bbef..fe2df2b47 100644
+--- a/drivers/media/i2c/ov5693.c
++++ b/drivers/media/i2c/ov5693.c
+@@ -111,6 +111,9 @@
+ #define OV5693_MIN_CROP_WIDTH			2
+ #define OV5693_MIN_CROP_HEIGHT			2
+ 
++/* ISP margin around the output window, in output pixels */
++#define OV5693_ISP_MARGIN			2U
++
+ /* Test Pattern */
+ #define OV5693_TEST_PATTERN_REG			CCI_REG8(0x5e00)
+ #define OV5693_TEST_PATTERN_ENABLE		BIT(7)
+@@ -585,14 +588,27 @@ static const struct v4l2_ctrl_ops ov5693_ctrl_ops = {
+ static int ov5693_mode_configure(struct ov5693_device *ov5693)
+ {
+ 	const struct ov5693_mode *mode = &ov5693->mode;
++	unsigned int xr = mode->binning_x ? 2 : 1;
++	unsigned int yr = mode->binning_y ? 2 : 1;
++	unsigned int off_x, off_y;
+ 	int ret = 0;
+ 
++	/*
++	 * The sensor ISP needs a few array pixels around the output window:
++	 * with the array window equal to the output size the first output line
++	 * is garbage (saturated) and the last one is too dark. Read a margin
++	 * around the crop rectangle, as the vendor mode tables do, and skip it
++	 * with the ISP offset (in output pixels; even to keep the Bayer order).
++	 */
++	off_x = min_t(unsigned int, OV5693_ISP_MARGIN, mode->crop.left / xr) & ~1U;
++	off_y = min_t(unsigned int, OV5693_ISP_MARGIN, mode->crop.top / yr) & ~1U;
++
+ 	/* Crop Start X */
+-	cci_write(ov5693->regmap, OV5693_CROP_START_X_REG, mode->crop.left,
+-		  &ret);
++	cci_write(ov5693->regmap, OV5693_CROP_START_X_REG,
++		  mode->crop.left - off_x * xr, &ret);
+ 
+ 	/* Offset X */
+-	cci_write(ov5693->regmap, OV5693_OFFSET_START_X_REG, 0, &ret);
++	cci_write(ov5693->regmap, OV5693_OFFSET_START_X_REG, off_x, &ret);
+ 
+ 	/* Output Size X */
+ 	cci_write(ov5693->regmap, OV5693_OUTPUT_SIZE_X_REG, mode->format.width,
+@@ -600,18 +616,19 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
+ 
+ 	/* Crop End X */
+ 	cci_write(ov5693->regmap, OV5693_CROP_END_X_REG,
+-		  mode->crop.left + mode->crop.width, &ret);
++		  min_t(unsigned int, mode->crop.left + mode->crop.width - 1 +
++		      OV5693_ISP_MARGIN * xr, OV5693_NATIVE_WIDTH - 1), &ret);
+ 
+ 	/* Horizontal Total Size */
+ 	cci_write(ov5693->regmap, OV5693_TIMING_HTS_REG, ov5693->ppl,
+ 		  &ret);
+ 
+ 	/* Crop Start Y */
+-	cci_write(ov5693->regmap, OV5693_CROP_START_Y_REG, mode->crop.top,
+-		  &ret);
++	cci_write(ov5693->regmap, OV5693_CROP_START_Y_REG,
++		  mode->crop.top - off_y * yr, &ret);
+ 
+ 	/* Offset Y */
+-	cci_write(ov5693->regmap, OV5693_OFFSET_START_Y_REG, 0, &ret);
++	cci_write(ov5693->regmap, OV5693_OFFSET_START_Y_REG, off_y, &ret);
+ 
+ 	/* Output Size Y */
+ 	cci_write(ov5693->regmap, OV5693_OUTPUT_SIZE_Y_REG, mode->format.height,
+@@ -619,7 +636,8 @@ static int ov5693_mode_configure(struct ov5693_device *ov5693)
+ 
+ 	/* Crop End Y */
+ 	cci_write(ov5693->regmap, OV5693_CROP_END_Y_REG,
+-		  mode->crop.top + mode->crop.height, &ret);
++		  min_t(unsigned int, mode->crop.top + mode->crop.height - 1 +
++		      OV5693_ISP_MARGIN * yr, OV5693_NATIVE_HEIGHT - 1), &ret);
+ 
+ 	/* Subsample X increase */
+ 	cci_write(ov5693->regmap, OV5693_SUB_INC_X_REG,
+-- 
+2.34.1
+

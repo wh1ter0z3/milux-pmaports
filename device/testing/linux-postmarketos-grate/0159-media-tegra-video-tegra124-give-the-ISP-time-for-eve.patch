@@ -1,0 +1,299 @@
+From c486bde2a39c29f8ccb8a3c52f49a204ffc3d5e2 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 10:21:51 +0000
+Subject: [PATCH] media: tegra-video: tegra124: give the ISP time for every
+ line
+
+Behind the VI the ISP takes each line as it arrives and has no frame
+buffer. Measured on a Mi Pad 1 (front OV5693, one lane, 166.4 MHz pixel
+rate, 5376-pixel lines): at 204 MHz the ISP finished about one line in
+six, at 408 MHz one in three; the lines in between were dropped. The
+picture came out vertically squashed with alternating colour bands
+(Bayer row parity lost), the CSI pixel parser reported overflow (status
+0xb4/0x1b5) and, with the default parser setup (no frame padding), the
+VI never saw the end of the frame, so the very first warm-up job of a
+session never got its OP_DONE/STATS_DONE: the r150 "warm-up: timeout,
+sync point 6 at 4 of 6" (3 of 5 increments: "loaded", RD_DONE and the
+VI frame start). Doubling the sensor line length doubled the lines the
+ISP kept; the threshold at 1280 wide is between 31 and 32 ISP clocks per
+pixel of a line.
+
+- Run the ISP at 408 MHz (PLL_P / 1; tegra_video.isp_clk_hz) by
+  default: the lowest core voltage level of the NVIDIA Tegra124 DVFS
+  table covers it.
+- Before the sensor streams through the ISP, raise the source's HBLANK
+  so that a line lasts width x isp_clk_per_px (default 36) ISP clocks,
+  and restore it at stream stop. At 1280x720 this gives 18793-pixel
+  lines (about 10.7 fps from the sensor); isp_clk_per_px=0 leaves the
+  sensor timing alone.
+- tegra_video.isp_frame_timeout_ms (default 2500, was a fixed 1000):
+  with long lines a capture job waits up to two slow frames.
+- Diagnostics (default off): pp_stock (bitmask, the stock camera's pixel
+  parser words), isp_work (where method 0x054 gets the work buffer;
+  default = working configuration only; the stock opening and warm-up
+  streams carry 0 there), isp_cg, isp_vi_clk_hz.
+
+---
+ .../staging/media/tegra-video/tegra124-isp.c  | 24 ++++-
+ .../staging/media/tegra-video/tegra124-isp.h  |  5 +
+ drivers/staging/media/tegra-video/tegra124.c  | 94 +++++++++++++++++--
+ drivers/staging/media/tegra-video/vi.h        |  1 +
+ 4 files changed, 111 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index 0e8e37ec4..c0b76f6a9 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -114,7 +114,6 @@ static const char * const isp_ev_names[ISP_EV_NUM] = {
+ #define ISP_CMD_WORDS		8192
+ 
+ #define ISP_JOB_TIMEOUT_MS	500
+-#define ISP_FRAME_TIMEOUT_MS	1000
+ 
+ #define OP_SETCLASS(c)		((c) << 6)
+ #define OP_INCR(m, n)		((1u << 28) | ((m) << 16) | (n))
+@@ -157,9 +156,14 @@ module_param(isp_split, bool, 0644);
+ MODULE_PARM_DESC(isp_split,
+ 		 "Tegra124 ISP: diagnostics, one sync point per ISP/VI event, report which arrive");
+ 
+-static uint isp_clk_hz;
++/*
++ * 408 MHz (PLL_P / 1) is the fastest rate on PLL_P and, per NVIDIA's Tegra124
++ * core DVFS table (L4T R21 tegra12_dvfs.c, "isp"), needs only the lowest core
++ * voltage level. The ISP is slow per pixel (see tegra124.c, isp_clk_per_px).
++ */
++static uint isp_clk_hz = 408000000;
+ module_param(isp_clk_hz, uint, 0644);
+-MODULE_PARM_DESC(isp_clk_hz, "Tegra124 ISP: clock rate at session start (Hz, 0 = keep)");
++MODULE_PARM_DESC(isp_clk_hz, "Tegra124 ISP: clock rate at session start (Hz, default 408 MHz, 0 = keep)");
+ 
+ static bool isp_shot_full = true;
+ module_param(isp_shot_full, bool, 0644);
+@@ -183,6 +187,11 @@ static bool isp_cg = true;
+ module_param(isp_cg, bool, 0644);
+ MODULE_PARM_DESC(isp_cg, "Tegra124 ISP: second-level clock gating (ISP_CG_CTRL, default on)");
+ 
++/* a capture job waits for the next frame start and a whole (slow) frame */
++static uint isp_frame_timeout_ms = 2500;
++module_param(isp_frame_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(isp_frame_timeout_ms, "Tegra124 ISP: timeout of a capture job (ms, default 2500)");
++
+ static uint isp_wb_r, isp_wb_b;
+ module_param(isp_wb_r, uint, 0644);
+ MODULE_PARM_DESC(isp_wb_r, "Tegra124 ISP: red gain, 4.12 (0 = keep)");
+@@ -820,7 +829,7 @@ static int isp_run_record(struct tegra_isp *isp, const struct isp_rec *r,
+ 			err = isp_emit_vi_shot(isp, shot);
+ 		if (err)
+ 			return err;
+-		timeout = ISP_FRAME_TIMEOUT_MS;
++		timeout = isp_frame_timeout_ms;
+ 	} else {
+ 		shot = NULL;
+ 	}
+@@ -865,6 +874,11 @@ struct device *tegra124_isp_dev(struct tegra_isp *isp)
+ 	return isp->dev;
+ }
+ 
++unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
++{
++	return clk_get_rate(isp->clk);
++}
++
+ /* VI_CSI_n IMAGE_DEF destination bit of this ISP */
+ u32 tegra124_isp_vi_dest(struct tegra_isp *isp)
+ {
+@@ -1180,7 +1194,7 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+ 		err = isp_emit_vi_shot(isp, shot);
+ 	if (!err) {
+ 		isp_step(isp, "frame %u", isp->frames);
+-		err = isp_run(isp, shot, ISP_FRAME_TIMEOUT_MS, "frame");
++		err = isp_run(isp, shot, isp_frame_timeout_ms, "frame");
+ 		/* markers for the first frames only */
+ 		isp->quiet = ++isp->frames >= 3;
+ 	}
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.h b/drivers/staging/media/tegra-video/tegra124-isp.h
+index 29b67cf53..da2ad1ec4 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.h
++++ b/drivers/staging/media/tegra-video/tegra124-isp.h
+@@ -54,6 +54,7 @@ struct tegra_isp *tegra124_isp_get(struct device_node *np);
+ void tegra124_isp_put(struct tegra_isp *isp);
+ struct device *tegra124_isp_dev(struct tegra_isp *isp);
+ u32 tegra124_isp_vi_dest(struct tegra_isp *isp);
++unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp);
+ void tegra124_isp_layout(unsigned int width, unsigned int height,
+ 			 struct tegra_isp_layout *lay);
+ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+@@ -75,6 +76,10 @@ static inline struct device *tegra124_isp_dev(struct tegra_isp *isp)
+ 	return NULL;
+ }
+ static inline u32 tegra124_isp_vi_dest(struct tegra_isp *isp) { return 0; }
++static inline unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
++{
++	return 0;
++}
+ static inline void tegra124_isp_layout(unsigned int width, unsigned int height,
+ 				       struct tegra_isp_layout *lay) { }
+ static inline int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index c82b6e133..c06c48fbb 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -166,10 +166,26 @@ module_param(isp_vi_clk_hz, uint, 0644);
+ MODULE_PARM_DESC(isp_vi_clk_hz,
+ 		 "Tegra124 ISP: VI clock while streaming through the ISP (Hz, 0 = from the pixel rate)");
+ 
+-static bool pp_stock;
+-module_param(pp_stock, bool, 0644);
++/*
++ * Pixel parser words as the stock camera writes them (bit 0 CONTROL0 with
++ * frame padding, bit 1 CONTROL1 = 0, bit 2 INPUT_STREAM_CONTROL 0x007f0014).
++ */
++static uint pp_stock;
++module_param(pp_stock, uint, 0644);
+ MODULE_PARM_DESC(pp_stock,
+-		 "Tegra124: pixel parser CONTROL0/CONTROL1/INPUT_STREAM_CONTROL as the stock camera writes them (frame padding on, no field mask, packet-skip 0x7f)");
++		 "Tegra124: stock pixel parser words, bitmask: 1 CONTROL0, 2 CONTROL1, 4 INPUT_STREAM_CONTROL");
++
++/*
++ * The ISP takes each line from the VI as it arrives and drops the lines that
++ * come in while it is still busy with the previous one (a squashed picture,
++ * parser status 0xbc). Measured on a Mi Pad 1 at 1280 wide: the ISP needs
++ * about 33 of its clocks per pixel of a line. Before streaming through the
++ * ISP, stretch the sensor's line (HBLANK) to fit.
++ */
++static uint isp_clk_per_px = 36;
++module_param(isp_clk_per_px, uint, 0644);
++MODULE_PARM_DESC(isp_clk_per_px,
++		 "Tegra124 ISP: ISP clocks per pixel to leave in each sensor line (0 = leave HBLANK alone)");
+ 
+ static bool isp_pp_rearm;
+ module_param(isp_pp_rearm, bool, 0644);
+@@ -481,6 +497,60 @@ static void tegra124_isp_shot(struct tegra_vi_channel *chan,
+ 	shot->priv = chan;
+ }
+ 
++static s64 tegra124_source_pixel_rate(struct tegra_vi_channel *chan);
++
++/*
++ * Give the ISP time for every line: HBLANK of the source so that a line
++ * lasts at least width x isp_clk_per_px ISP clocks. Returns the previous
++ * HBLANK (to restore at stream stop), or -1 if nothing was changed.
++ */
++static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
++{
++	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
++	unsigned long isp_rate = tegra124_isp_clk_rate(chan->vi->isp);
++	u32 width = chan->format.width;
++	struct v4l2_ctrl *ctrl;
++	s64 pixel_rate, old, hblank;
++	u64 ppl;
++
++	if (!isp_clk_per_px || !src || !src->ctrl_handler || !isp_rate)
++		return -1;
++
++	pixel_rate = tegra124_source_pixel_rate(chan);
++	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_HBLANK);
++	if (pixel_rate <= 0 || !ctrl || (ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY))
++		return -1;
++
++	ppl = div_u64((u64)width * isp_clk_per_px * pixel_rate, isp_rate);
++	old = v4l2_ctrl_g_ctrl(ctrl);
++	hblank = clamp_t(s64, (s64)ppl - width, ctrl->minimum, ctrl->maximum);
++	if (hblank <= old)
++		return -1;
++
++	if (v4l2_ctrl_s_ctrl(ctrl, hblank))
++		return -1;
++
++	dev_info(&chan->video.dev,
++		 "ISP at %lu Hz: sensor line %u -> %lld pixels (HBLANK %lld)\n",
++		 isp_rate, width + (u32)old, width + hblank, hblank);
++
++	return old;
++}
++
++static void tegra124_isp_unpace_source(struct tegra_vi_channel *chan)
++{
++	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
++	struct v4l2_ctrl *ctrl;
++
++	if (chan->isp_hblank < 0 || !src || !src->ctrl_handler)
++		return;
++
++	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_HBLANK);
++	if (ctrl)
++		v4l2_ctrl_s_ctrl(ctrl, chan->isp_hblank);
++	chan->isp_hblank = -1;
++}
++
+ /* one frame through the ISP: the ISP job carries the VI shot */
+ static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
+ 					      struct tegra_channel_buffer *buf)
+@@ -769,6 +839,10 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+ 			goto error_set_stream;
+ 	}
+ 
++	chan->isp_hblank = -1;
++	if (chan->vi->isp)
++		chan->isp_hblank = tegra124_isp_pace_source(chan);
++
+ 	vi_step(chan, "sensor on");
+ 	ret = tegra_channel_set_stream(chan, true);
+ 	if (ret < 0)
+@@ -822,8 +896,10 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+ error_kthread_start:
+ 	tegra_channel_set_stream(chan, false);
+ error_isp:
+-	if (chan->vi->isp)
++	if (chan->vi->isp) {
+ 		tegra124_isp_close(chan->vi->isp);
++		tegra124_isp_unpace_source(chan);
++	}
+ error_set_stream:
+ 	video_device_pipeline_stop(&chan->video);
+ 	tegra124_vi_update_clock(chan, false);
+@@ -848,8 +924,10 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
+ 
+ 	vi_step(chan, "stop: capture threads stopped, sensor off");
+ 	tegra_channel_set_stream(chan, false);
+-	if (chan->vi->isp)
++	if (chan->vi->isp) {
+ 		tegra124_isp_close(chan->vi->isp);
++		tegra124_isp_unpace_source(chan);
++	}
+ 
+ 	/*
+ 	 * Leave the channel idle, as the vendor driver does after a capture,
+@@ -1161,14 +1239,14 @@ static int tegra124_csi_start_streaming(struct tegra_csi_channel *csi_chan)
+ 		 CSI_PP_SINGLE_SHOT_ENABLE | CSI_PP_RST);
+ 	pp_write(csi, portno, TEGRA_CSI_PIXEL_PARSER_INTERRUPT_MASK, 0);
+ 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL0,
+-		 (pp_stock ? 0x080301f0 : T124_PP_CONTROL0) |
++		 ((pp_stock & 1) ? 0x080301f0 : T124_PP_CONTROL0) |
+ 		 tegra124_csi_ports[portno].source);
+ 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_CONTROL1,
+-		 pp_stock ? 0 : T124_PP_CONTROL1);
++		 (pp_stock & 2) ? 0 : T124_PP_CONTROL1);
+ 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_GAP, PP_FRAME_MIN_GAP(0x14));
+ 	pp_write(csi, portno, TEGRA_CSI_PIXEL_STREAM_EXPECTED_FRAME, 0);
+ 	pp_write(csi, portno, TEGRA_CSI_INPUT_STREAM_CONTROL,
+-		 pp_stock ? 0x007f0014 | (lanes - 1) :
++		 (pp_stock & 4) ? 0x007f0014 | (lanes - 1) :
+ 			    CSI_SKIP_PACKET_THRESHOLD(0x3f) | (lanes - 1));
+ 
+ 	tegra124_csi_phy_command(csi, portno, lanes, true);
+diff --git a/drivers/staging/media/tegra-video/vi.h b/drivers/staging/media/tegra-video/vi.h
+index f39c60adb..b0f5a68e0 100644
+--- a/drivers/staging/media/tegra-video/vi.h
++++ b/drivers/staging/media/tegra-video/vi.h
+@@ -191,6 +191,7 @@ struct tegra_vi_channel {
+ 	struct media_pad pad;
+ 
+ 	struct tegra_vi *vi;
++	s64 isp_hblank;
+ 	struct host1x_syncpt *frame_start_sp[GANG_PORTS_MAX];
+ 	struct host1x_syncpt *mw_ack_sp[GANG_PORTS_MAX];
+ 	/* protects the cpu syncpoint increment */
+-- 
+2.34.1
+

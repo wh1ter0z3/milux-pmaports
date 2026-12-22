@@ -1,0 +1,238 @@
+From e2fdac53b3aa3a7466ee79656caf9e59a4b3f8b3 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 19:01:05 +0000
+Subject: [PATCH] media: tegra-video: tegra124: per-mode ISP clock when the
+ warm-up line doesn't fit
+
+Before the warm-up frames the sensor's line is stretched to
+width x isp_clk_per_px (33) ISP clocks. With the ISP at 420 MHz (the stock
+rate, r159 default) that line is longer than the OV5693 can make at
+2592 wide: HBLANK is clamped at the HTS limit (32767 pixels), the warm-up
+lines arrive faster than the ISP takes them and the warm-up times out, so
+5 MP through the ISP failed at 420 MHz while 600 MHz gave 14.99 fps
+(r159 test T4).
+
+Choose the ISP clock per mode: when the warm-up line does not fit the
+source's HBLANK range at isp_pllc4_hz, the session runs PLL_C4 at
+isp_pllc4_fast_hz (default 600 MHz) instead; other modes keep 420 MHz.
+The VI joins PLL_C4 only up to isp_vi_pllc4_max_hz (default 480 MHz, what
+the PMC core floor covers for the VI, which has no core vote); above it
+the VI stays on PLL_P as in r156/r157, which ran 5 MP that way. A clamped
+warm-up line is now reported.
+
+tegra124_isp_open() takes the PLL_C4 rate for the session (0 = default).
+
+---
+ .../staging/media/tegra-video/tegra124-isp.c  | 17 +++-
+ .../staging/media/tegra-video/tegra124-isp.h  | 10 ++-
+ drivers/staging/media/tegra-video/tegra124.c  | 80 ++++++++++++++++++-
+ 3 files changed, 100 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index 616fa880d..4edae1c69 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -224,6 +224,12 @@ static uint isp_pllc4_hz = 420000000;
+ module_param(isp_pllc4_hz, uint, 0644);
+ MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
+ 
++/* the PLL_C4 rate a session runs at unless the VI side asks for another */
++unsigned long tegra124_isp_pllc4_rate(void)
++{
++	return isp_clk_src == 1 ? isp_pllc4_hz : 0;
++}
++
+ /*
+  * Which event of a queued frame releases the next frame job: 5 STATS_DONE
+  * (as the stock camera's tick), 4 OP_DONE (output written).
+@@ -1065,7 +1071,8 @@ static void isp_free_session(struct tegra_isp *isp)
+  * it. Called before the sensor starts streaming.
+  */
+ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+-		      unsigned int height, const struct tegra_isp_vi_shot *shot)
++		      unsigned int height, unsigned long pllc4_hz,
++		      const struct tegra_isp_vi_shot *shot)
+ {
+ 	unsigned int i;
+ 	int err;
+@@ -1159,6 +1166,8 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 
+ 	isp->clk_parent_saved = NULL;
+ 	err = -ENOENT;
++	if (!pllc4_hz)
++		pllc4_hz = isp_pllc4_hz;
+ 	if (isp_clk_src == 1) {
+ 		/* ISP-B is a gate below the "isp" mux/divider */
+ 		struct clk *mux = clk_get_parent(isp->clk);
+@@ -1169,7 +1178,7 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 
+ 			int e1, e2 = 0, e3 = 0;
+ 
+-			e1 = clk_set_rate(pllc4, isp_pllc4_hz);
++			e1 = clk_set_rate(pllc4, pllc4_hz);
+ 			if (!e1)
+ 				e2 = clk_set_parent(mux, pllc4);
+ 			if (!e1 && !e2)
+@@ -1178,8 +1187,8 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 			if (!e1 && !e2)
+ 				isp->clk_parent_saved = old;
+ 			if (err)
+-				dev_warn(isp->dev, "PLL_C4 %u Hz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
+-					 isp_pllc4_hz, e1, e2, e3, clk_get_rate(pllc4));
++				dev_warn(isp->dev, "PLL_C4 %lu Hz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
++					 pllc4_hz, e1, e2, e3, clk_get_rate(pllc4));
+ 			clk_put(pllc4);
+ 		}
+ 	}
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.h b/drivers/staging/media/tegra-video/tegra124-isp.h
+index 93f135ca3..27a77febe 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.h
++++ b/drivers/staging/media/tegra-video/tegra124-isp.h
+@@ -58,8 +58,10 @@ unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp);
+ bool tegra124_isp_on_pllc4(struct tegra_isp *isp);
+ void tegra124_isp_layout(unsigned int width, unsigned int height,
+ 			 struct tegra_isp_layout *lay);
++unsigned long tegra124_isp_pllc4_rate(void);
+ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+-		      unsigned int height, const struct tegra_isp_vi_shot *shot);
++		      unsigned int height, unsigned long pllc4_hz,
++		      const struct tegra_isp_vi_shot *shot);
+ int tegra124_isp_warmup(struct tegra_isp *isp,
+ 			const struct tegra_isp_vi_shot *shot);
+ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+@@ -90,8 +92,12 @@ static inline unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
+ }
+ static inline void tegra124_isp_layout(unsigned int width, unsigned int height,
+ 				       struct tegra_isp_layout *lay) { }
++static inline unsigned long tegra124_isp_pllc4_rate(void)
++{
++	return 0;
++}
+ static inline int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+-				    unsigned int height,
++				    unsigned int height, unsigned long pllc4_hz,
+ 				    const struct tegra_isp_vi_shot *shot)
+ {
+ 	return -ENODEV;
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index 571848bc5..4301de9ae 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -268,6 +268,32 @@ static bool isp_vi_pllc4 = true;
+ module_param(isp_vi_pllc4, bool, 0644);
+ MODULE_PARM_DESC(isp_vi_pllc4,
+ 		 "Tegra124 ISP: run the VI from PLL_C4 with the ISP while capturing through it (default on, as stock)");
++
++/*
++ * PLL_C4 is also the VI's clock while it joins the ISP: above this rate the
++ * VI stays on PLL_P (NVIDIA's Tegra124 core DVFS table allows the VI 480 MHz
++ * from 900 mV, the PMC core floor; 600 MHz needs 950 mV and the VI has no
++ * core vote of its own). r156/r157 ran 5 MP with the ISP at 600 MHz and the
++ * VI at 408 MHz from PLL_P.
++ */
++static uint isp_vi_pllc4_max_hz = 480000000;
++module_param(isp_vi_pllc4_max_hz, uint, 0644);
++MODULE_PARM_DESC(isp_vi_pllc4_max_hz,
++		 "Tegra124 ISP: highest PLL_C4 rate the VI joins (Hz, default 480 MHz; above it the VI stays on PLL_P)");
++
++/*
++ * The warm-up frames need isp_clk_per_px ISP clocks per pixel of a line, and
++ * the sensor's line can't be stretched beyond its HTS limit (OV5693: 32767
++ * pixels). At 2592 wide and 420 MHz that limit is too short (r159: warm-up
++ * timeout), so a mode whose warm-up line doesn't fit runs its session with
++ * PLL_C4 at this rate instead (r159: 2592x1944 at 600 MHz, 14.99 fps).
++ * 0 = never (the mode then fails as in r159).
++ */
++static uint isp_pllc4_fast_hz = 600000000;
++module_param(isp_pllc4_fast_hz, uint, 0644);
++MODULE_PARM_DESC(isp_pllc4_fast_hz,
++		 "Tegra124 ISP: PLL_C4 rate for modes whose warm-up line exceeds the sensor's HBLANK range at isp_pllc4_hz (Hz, default 600 MHz, 0 = off)");
++
+ static struct tegra_vi_channel *tegra124_vi_pllc4_chan;
+ static struct clk *tegra124_vi_pllc4_saved;
+ 
+@@ -542,6 +568,44 @@ static void tegra124_isp_shot(struct tegra_vi_channel *chan,
+ 
+ static s64 tegra124_source_pixel_rate(struct tegra_vi_channel *chan);
+ 
++/*
++ * The PLL_C4 rate for this mode's ISP session: the default one, unless the
++ * warm-up line (width x isp_clk_per_px ISP clocks) is longer than the
++ * source's HBLANK range allows at that rate; then isp_pllc4_fast_hz, if the
++ * line fits there. 0 = the ISP driver's default.
++ */
++static unsigned long tegra124_isp_session_rate(struct tegra_vi_channel *chan)
++{
++	struct v4l2_subdev *src = tegra_channel_get_remote_source_subdev(chan);
++	unsigned long rate = tegra124_isp_pllc4_rate();
++	u32 width = chan->format.width;
++	struct v4l2_ctrl *ctrl;
++	s64 pixel_rate;
++	u64 ppl, ppl_fast;
++
++	if (!rate || !isp_clk_per_px || !isp_pllc4_fast_hz ||
++	    isp_pllc4_fast_hz <= rate || !src || !src->ctrl_handler)
++		return 0;
++
++	pixel_rate = tegra124_source_pixel_rate(chan);
++	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_HBLANK);
++	if (pixel_rate <= 0 || !ctrl || (ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY))
++		return 0;
++
++	ppl = div_u64((u64)width * isp_clk_per_px * pixel_rate, rate);
++	if (ppl <= (u64)width + ctrl->maximum)
++		return 0;
++
++	ppl_fast = div_u64((u64)width * isp_clk_per_px * pixel_rate,
++			   isp_pllc4_fast_hz);
++	dev_info(&chan->video.dev,
++		 "%u wide: warm-up line %llu > %lld pixels at %lu Hz, ISP at %u Hz for this mode (line %llu)\n",
++		 width, ppl, width + ctrl->maximum, rate, isp_pllc4_fast_hz,
++		 ppl_fast);
++
++	return isp_pllc4_fast_hz;
++}
++
+ /*
+  * Give the ISP time for every line: HBLANK of the source so that a line
+  * lasts at least width x isp_clk_per_px ISP clocks. Returns the previous
+@@ -565,6 +629,10 @@ static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
+ 		return -1;
+ 
+ 	ppl = div_u64((u64)width * isp_clk_per_px * pixel_rate, isp_rate);
++	if ((s64)ppl - width > ctrl->maximum)
++		dev_warn(&chan->video.dev,
++			 "ISP at %lu Hz: warm-up line %llu pixels exceeds the source's range, clamped to %lld\n",
++			 isp_rate, ppl, width + ctrl->maximum);
+ 	old = v4l2_ctrl_g_ctrl(ctrl);
+ 	hblank = clamp_t(s64, (s64)ppl - width, ctrl->minimum, ctrl->maximum);
+ 	if (hblank <= old)
+@@ -988,6 +1056,15 @@ static void tegra124_vi_isp_clock(struct tegra_vi_channel *chan, bool on)
+ 		return;
+ 	}
+ 
++	if (isp_vi_pllc4_max_hz && clk_get_rate(pllc4) > isp_vi_pllc4_max_hz) {
++		dev_info(&chan->video.dev,
++			 "PLL_C4 at %lu Hz is above isp_vi_pllc4_max_hz: VI stays at %lu Hz\n",
++			 clk_get_rate(pllc4), clk_get_rate(vi->clk));
++		clk_put(pllc4);
++		mutex_unlock(&tegra124_vi_clk_lock);
++		return;
++	}
++
+ 	old = clk_get_parent(vi->clk);
+ 	err = clk_set_parent(vi->clk, pllc4);
+ 	if (!err) {
+@@ -1040,7 +1117,8 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+ 
+ 		tegra124_isp_shot(chan, &shot);
+ 		ret = tegra124_isp_open(chan->vi->isp, chan->format.width,
+-					chan->format.height, &shot);
++					chan->format.height,
++					tegra124_isp_session_rate(chan), &shot);
+ 		if (ret < 0)
+ 			goto error_set_stream;
+ 		tegra124_vi_isp_clock(chan, true);
+-- 
+2.34.1
+

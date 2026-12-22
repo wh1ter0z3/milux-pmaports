@@ -1,0 +1,475 @@
+# Contributor: Svyatoslav Ryhel (postmarketOS linux-postmarketos-grate co-maintainer)
+# Contributor: Robert Eckelmann (postmarketOS linux-postmarketos-grate maintainer)
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=linux-postmarketos-grate
+pkgver=7.3.1
+pkgrel=190
+_commit="eab1ff1e1eefc77e0adb3384f45dc3aadd9f5714"
+pkgdesc="Linux kernel with experimental patches for Tegra"
+url="https://codeberg.org/libre-tegra/linux"
+arch="armv7"
+license="GPL-2.0-only"
+makedepends="
+	bison
+	clang
+	elfutils-dev
+	findutils
+	flex
+	linux-headers
+	lld
+	llvm
+	openssl-dev
+	pahole
+	perl
+	postmarketos-installkernel
+	python3
+	zstd
+"
+# Source
+_tag="stable"
+_carch="arm"
+source="$pkgname-$_tag.tar.gz::https://codeberg.org/libre-tegra/linux/archive/$_commit.tar.gz
+	config-${pkgname#linux-}.$arch
+	0001-ARM-tegra-mocha-enable-GK20A-and-keep-vdd_gpu-on.patch
+	0002-usb-tegra-mocha-device-only-port-with-forced-B-sessi.patch
+	0003-ARM-tegra-mocha-disable-DFLL-CPU-overheating-on-main.patch
+	0004-ARM-tegra-mocha-PSCI-0.1-via-TLK-for-secondary-CPUs.patch
+	0005-ARM-tegra-mocha-start-secondary-CPUs-through-TLK-s-r.patch
+	0006-clk-tegra-dfll-derive-voltage-step-for-multi-range-P.patch
+	0007-ARM-tegra-mocha-EMC-timings-for-RAM-code-3-from-MiPa.patch
+	0008-ARM-tegra-mocha-hardware-throttle-at-90-C.patch
+	0009-drm-nouveau-gk20a-register-the-devfreq-device-as-a-c.patch
+	0010-ARM-tegra-mocha-throttle-the-GPU-before-the-TMP451-s.patch
+	0011-ARM-tegra-mocha-throttle-in-hardware-on-battery-volt.patch
+	0012-ARM-tegra-mocha-throttle-in-hardware-on-the-VDD_SYS-.patch
+	0013-ARM-tegra-tegra124-describe-the-GPU-s-memory-interco.patch
+	0014-drm-nouveau-gk20a-request-EMC-bandwidth-for-the-GPU-.patch
+	0015-drm-nouveau-gk20a-enable-GR-clock-gating-as-nvgpu-do.patch
+	0016-drm-nouveau-don-t-clean-CPU-caches-for-buffers-the-C.patch
+	0017-drm-nouveau-let-the-GPU-L2-cache-GPU-private-buffers.patch
+	0018-ARM-tegra-mocha-hard-cap-CPU-and-GPU-at-88-C-on-the-.patch
+	0019-drm-nouveau-Tegra-GPU-private-VRAM-in-system-memory-.patch
+	0020-drm-nouveau-gk20a-only-request-a-changed-clock-and-E.patch
+	0021-ARM-tegra-mocha-standard-PSCI-0.2-with-the-newer-TLK.patch
+	0022-clk-tegra-dfll-optional-CPU-rail-floor-clk_tegra124_.patch
+	0023-cpuidle-dt-let-an-idle-state-start-disabled-linux-de.patch
+	0024-ARM-tegra-mocha-register-suspend-vectors-so-the-newe.patch
+	0025-ARM-tegra-mocha-the-vendor-kernel-s-thermal-policy-f.patch
+	0026-drm-nouveau-map-the-channel-semaphore-uncached-on-no.patch
+	0027-drm-nouveau-maintain-the-whole-CPU-cache-for-large-b.patch
+	0028-ARM-tegra-mocha-leave-the-GPU-out-of-the-83-C-TMP451.patch
+	0029-drm-nouveau-flush-the-Tegra-GPU-L2-when-any-buffer-i.patch
+	0030-drm-nouveau-make-the-set-way-cache-maintenance-thres.patch
+	0031-drm-nouveau-gk20a-optionally-map-system-memory-throu.patch
+	0032-drm-nouveau-map-large-buffers-with-big-GPU-pages-on-.patch
+	0033-drm-nouveau-gk20a-compression-tags-in-system-memory.patch
+	0034-drm-nouveau-never-evict-or-swap-out-buffers-on-Tegra.patch
+	0035-drm-nouveau-wait-for-a-buffer-to-idle-before-unmappi.patch
+	0036-thermal-drivers-tegra-soctherm-throttle-at-the-hot-t.patch
+	0037-ARM-tegra-mocha-step-the-GPU-down-again-at-the-83-C-.patch
+	0038-drm-nouveau-write-CPU-caches-back-before-invalidatin.patch
+	0039-ARM-tegra-mocha-step-the-CPU-down-on-soctherm-s-CPU-.patch
+	0040-drm-nouveau-hold-TTM-s-page-limit-on-Tegra.patch
+	0041-ARM-tegra-mocha-cap-the-CPU-at-1.73-GHz-from-88-C-on.patch
+	0042-ARM-tegra-mocha-hard-thermal-cap-at-86-C-on-the-TMP4.patch
+	0043-ARM-tegra-mocha-charge-the-battery-to-its-4.35-V-des.patch
+	0044-power-supply-bq24190-hold-the-board-s-input-limits-a.patch
+	0045-ARM-tegra-mocha-hold-the-charger-input-at-3-A-3.96-V.patch
+	0046-Bluetooth-hci_bcm-drive-RTS-on-open-for-the-BCM4354.patch
+	0047-Bluetooth-btbcm-treat-the-BCM4354-default-address-as.patch
+	0048-ARM-tegra-mocha-Bluetooth-at-3-Mbaud-with-the-clk32k.patch
+	0049-ARM-tegra-mocha-audio-pins-and-lines-as-the-vendor-k.patch
+	0050-ARM-tegra-mocha-stock-VINDPM-4.28-V-for-the-charger-.patch
+	0051-ASoC-tegra-machine-add-an-RT5671-card.patch
+	0052-ARM-tegra-mocha-ALC5671-codec-and-headphone-sound-ca.patch
+	0053-ARM-tegra-mocha-UART-baud-skew-only-above-3.5-Mbaud.patch
+	0054-ASoC-tegra-machine-RT5671-speaker-amplifiers-on-a-co.patch
+	0055-ARM-tegra-mocha-speakers-through-the-TFA9890s.patch
+	0056-ASoC-codecs-tfa9890-dsp-TFA9890-through-its-CoolFlux.patch
+	0057-ASoC-codecs-tfa9890-dsp-fall-back-to-DSP-bypass-with.patch
+	0058-drm-nouveau-gk20a-report-the-GPU-load-in-sysfs.patch
+	0059-ASoC-rt5670-RT5671-analog-inputs-and-jack-detection.patch
+	0060-ASoC-tegra-machine-RT5671-headset-jack-from-the-code.patch
+	0061-ARM-tegra-mocha-internal-mics-and-headset-jack-detec.patch
+	0062-dt-bindings-iio-accel-add-STMicroelectronics-LSM6DB0.patch
+	0063-iio-accel-add-STMicroelectronics-LSM6DB0-sensor-hub-.patch
+	0064-ARM-tegra-mocha-sensor-hub-accelerometer.patch
+	0065-iio-accel-st_sensorhub_accel-load-the-hub-applicatio.patch
+	0066-ASoC-rt5670-enable-the-RT5671-analog-mic-inputs.patch
+	0067-ASoC-tegra-machine-keep-the-RT5671-card-at-48-kHz.patch
+	0068-ARM-tegra-mocha-name-the-LP5521-channels-red-green-b.patch
+	0069-iio-accel-st_sensorhub_accel-add-the-gyroscope-and-m.patch
+	0070-ARM-tegra-mocha-suspend-to-RAM-in-LP1-through-the-TL.patch
+	0071-power-supply-bq24190-keep-the-watchdog-off-across-sy.patch
+	0072-ARM-tegra-mocha-USB-OTG-host-mode-with-ID-pin-role-s.patch
+	0073-extcon-palmas-level-based-ID-detection-bq24190-stop-.patch
+	0074-driver-core-release-the-old-glue-directory-in-device.patch
+	0075-dt-bindings-media-nvidia-tegra-vde-add-the-BSEV-cloc.patch
+	0076-media-tegra-vde-decode-to-block-linear-frames-on-Teg.patch
+	0077-ARM-tegra-add-the-video-decoder-and-enable-it-on-moc.patch
+	0078-iio-accel-st_sensorhub_accel-start-the-sensors-at-th.patch
+	0079-media-tegra-vde-decode-CABAC-and-the-High-profile-to.patch
+	0080-media-tegra-vde-fix-B-pyramid-frame_num-wrap-and-Hig.patch
+	0081-media-tegra-vde-give-the-Tegra124-MBE-the-picture-or.patch
+	0082-media-tegra-vde-decode-frames-larger-than-1080p-on-T.patch
+	0083-media-tegra-vde-use-a-semaphore-for-the-hardware-loc.patch
+	0084-ARM-tegra-mocha-run-the-video-decoder-at-408-MHz.patch
+	0085-media-tegra-vde-set-the-Tegra124-CABAC-working-area.patch
+	0090-gpu-host1x-grate-mipi-don-t-wait-for-CAL_DONE-on-pre.patch
+	0091-soc-tegra-pmc-Tegra124-core-power-domain-with-a-fail.patch
+	0092-soc-tegra-common-core-OPP-tables-on-Tegra124.patch
+	0093-memory-tegra124-emc-run-without-OPPs-if-they-can-t-b.patch
+	0094-mmc-sdhci-tegra-runtime-suspend-idle-eMMC-hosts.patch
+	0095-ARM-tegra-add-Tegra124-core-DVFS-tables.patch
+	0096-ARM-tegra-mocha-scale-the-core-voltage.patch
+	0097-ARM-tegra-mocha-let-the-idle-eMMC-host-runtime-suspe.patch
+	0100-soc-tegra-pmc-opt-in-Tegra124-LP0-through-the-Mi-Pad.patch
+	0101-clk-tegra-restore-the-Tegra124-clock-controller-afte.patch
+	0102-pinctrl-tegra-restore-the-Tegra124-pinmux-after-LP0.patch
+	0103-iommu-tegra-smmu-restore-the-SMMU-after-Tegra124-LP0.patch
+	0104-memory-tegra124-emc-hold-the-boot-EMC-rate-across-LP.patch
+	0105-ARM-tegra-mocha-LP0-through-the-TLK-secure-monitor-o.patch
+	0106-ARM-tegra-mocha-LP0-trace-page-and-watchdog.patch
+	0107-ARM-tegra-mocha-turn-the-CPU-rail-off-in-LP1.patch
+	0108-gpu-host1x-grate-mipi-calibrate-the-second-Tegra124-.patch
+	0110-ARM-tegra-mocha-LP0-debug-wake-levels-warm-boot-code.patch
+	0111-ARM-tegra-mocha-let-the-PMC-restart-PLLM-after-LP0.patch
+	0112-ARM-tegra-mocha-LP0-debug-switches-tegra_pm.lp0_debu.patch
+	0113-soc-tegra-pmc-LP0-debug-switches-for-the-PMC-side-te.patch
+	0120-media-tegra-vde-decode-MPEG-2-on-Tegra124.patch
+	0121-media-tegra-vde-keep-the-coded-size-within-the-macro.patch
+	0130-clk-tegra124-fix-the-camera-MCLK-gates-vim2_clk-csus.patch
+	0131-media-i2c-ov5693-support-one-data-lane-and-a-24-MHz-.patch
+	0134-media-i2c-ov5693-wait-for-the-soft-reset-to-finish.patch
+	0136-clk-tegra-fix-the-Tegra124-vi_sensor2-source-mux-wid.patch
+	0137-WIP-media-tegra-video-build-on-the-grate-host1x-driv.patch
+	0138-media-staging-tegra-video-add-Tegra124-VI-and-CSI-su.patch
+	0140-dt-bindings-display-tegra-mpe-Allow-the-memory-clien.patch
+	0141-media-tegra-msenc-Add-Tegra124-MSENC-video-encoder-d.patch
+	0142-ARM-tegra-mocha-Enable-the-MSENC-video-encoder.patch
+	0143-media-tegra-video-keep-32-bit-sync-point-maxima-in-a.patch
+	0144-media-i2c-ov5693-initialise-the-try-state.patch
+	0145-media-i2c-ov5693-read-an-ISP-margin-around-the-outpu.patch
+	0146-ARM-tegra-mocha-fix-the-battery-design-energy.patch
+	0147-media-tegra-video-expose-the-sensor-and-CSI-subdev-n.patch
+	0150-media-tegra-video-add-the-Tegra124-camera-ISP-on-gra.patch
+	0151-media-tegra-video-capture-through-the-Tegra124-ISP.patch
+	0153-media-tegra-video-tegra124-isp-initialise-the-job-be.patch
+	0154-media-tegra-video-tegra124-isp-guard-the-hardware-tr.patch
+	0155-media-tegra-video-tegra124-VI-clock-from-the-pixel-r.patch
+	0156-media-tegra-video-try-formats-against-the-sensor-s-a.patch
+	0157-media-tegra-video-tegra124-isp-per-event-diagnostics.patch
+	0158-media-i2c-ov5693-make-HBLANK-writable.patch
+	0159-media-tegra-video-tegra124-give-the-ISP-time-for-eve.patch
+	0165-clk-tegra-tegra124-let-PLL_C4-use-its-post-divider.patch
+	0166-media-tegra-video-tegra124-ISP-frame-rate-pipelined-.patch
+	0160-dt-bindings-media-i2c-add-Sony-IMX179.patch
+	0161-media-i2c-add-Sony-IMX179-sensor-driver.patch
+	0162-dt-bindings-media-i2c-ad5820-add-an-I2C-pull-up-supp.patch
+	0163-media-i2c-add-Analog-Devices-AD5823-lens-voice-coil-.patch
+	0167-media-tegra-video-tegra124-isp-steady-state-records-.patch
+	0168-media-tegra-video-tegra124-sensor-s-own-line-length-.patch
+	0169-clk-tegra-tegra124-PLL_C4-at-420-MHz-from-a-12-MHz-r.patch
+	0170-media-tegra-video-tegra124-ISP-and-VI-at-420-MHz-fro.patch
+	0171-media-i2c-ov5693-keep-the-array-window-width-a-multi.patch
+	0114-mfd-palmas-optional-inverter-between-the-INT-pin-and.patch
+	0115-soc-tegra-pmc-Mi-Pad-LP0-wake18-low-and-PMC-switches.patch
+	0116-ARM-tegra-mocha-PMU-interrupt-polarity-as-on-the-sto.patch
+	0180-clk-tegra-dfll-opt-in-2218.5-MHz-step-for-Tegra124-s.patch
+	0181-media-tegra-vde-opt-in-clock-scaling-with-the-decode.patch
+	0182-drm-nouveau-tegra-opt-in-GPU-rail-gating-when-idle.patch
+	0183-mmc-sdhci-tegra-opt-in-SDR50-instead-of-SDR104-per-h.patch
+	0117-soc-tegra-save-the-Tegra124-SE-context-for-the-boot-.patch
+	0118-ARM-tegra-mocha-add-the-Security-Engine-for-the-LP0-.patch
+	0172-media-tegra-video-tegra124-per-mode-ISP-clock-when-t.patch
+	0173-media-tegra-video-tegra124-optional-VI-second-level-.patch
+	0174-media-tegra-video-tegra124-isp-optional-working-conf.patch
+	0119-regulator-palmas-runtime-switch-for-LDO8-tracking.patch
+	0122-mfd-palmas-opt-in-watchdog-across-suspend-log-the-la.patch
+	0123-soc-tegra-pmc-log-the-always-on-PMC-state-at-boot-on.patch
+	0124-ARM-tegra-mocha-trace-every-step-of-the-LP0-entry.patch
+	0184-media-tegra-vde-keep-a-picture-s-frame-id-while-it-i.patch
+	0185-media-tegra-vde-take-coded-frames-up-to-8-MiB-on-Teg.patch
+	0125-soc-tegra-pmc-switch-the-TSC-to-32-kHz-last-in-the-T.patch
+	0126-ARM-tegra-mocha-LP0-switches-for-the-CPU-restart-aft.patch
+	0127-soc-tegra-pmc-Tegra124-LP0-PMC-values-as-the-stock-ke.patch
+	0128-drm-nouveau-tegra-rail-gate-and-clamp-the-GPU-across.patch
+	0129-drm-nouveau-tegra-LP0-rail-gating-without-nouveau.te.patch
+	0139-ARM-tegra-mocha-save-and-restore-the-GIC-across-LP0.patch
+	0175-ARM-tegra-mocha-name-the-device-a-resume-from-LP0-st.patch
+	0176-clk-tegra-leave-unused-PLLs-off-in-the-generic-restor.patch
+	0177-clk-tegra124-check-PLLM-through-the-PMC-override-aft.patch
+	0178-drm-nouveau-tegra-re-initialise-the-GPU-after-LP0-st.patch
+	0179-drm-nouveau-tegra-LP0-GPU-re-init-without-re-registe.patch
+	0187-soc-tegra-pmc-release-the-LP0-pad-deep-power-down-af.patch
+	0188-soc-tegra-pmc-switch-for-the-late-LP0-pad-DPD-releas.patch
+	0192-clk-tegra-re-program-PLLU-and-the-UTMIP-PLL-after-Te.patch
+	0193-thermal-tegra-soctherm-HW-throttling-off-before-Tegr.patch
+	0197-clk-tegra-dfll-use-signed-CG-gain-in-transition-forc.patch
+	0198-thermal-tegra-soctherm-hand-CPU-pulse-skipper-to-CAR.patch
+	0199-memory-tegra-fix-Tegra124-GPU-latency-allowance-regi.patch
+	0200-ARM-tegra-wait-for-AVP-WAITEVENT-before-LP0-resume-r.patch
+	0201-memory-tegra-restore-MC-arb-LA-context-and-clear-EMC.patch
+	0202-clk-tegra124-restore-idle-PLLC-dividers-and-log-CAR-.patch
+	0203-clk-tegra124-restore-SCLK_BURST_POLICY-and-CLK_SYSTE.patch
+	0204-gpu-host1x-grate-save-and-restore-syncpts-across-sus.patch
+	0205-media-imx179-allow-writable-V4L2_CID_HBLANK-for-ISP-.patch
+	0206-clk-tegra124-restore-idle-PLLC4-dividers-across-LP0.patch
+	0207-media-tegra-video-set-stock-parity-ISP-defaults-600-.patch
+	0208-media-ad5823-retry-VCM-position-write-once-on-EREMOT.patch
+	0190-media-tegra-video-tegra124-isp-tone-curve-saturation.patch
+	0191-media-tegra-video-tegra124-auto-exposure-and-white-b.patch
+	0194-ARM-tegra-mocha-cameras-in-the-packaged-DT-VI-CSI-IS.patch
+	0195-media-tegra-video-tegra124-isp-0x054-and-0x0fc-as-th.patch
+	0196-media-tegra-video-tegra124-any-Bayer-order-through-t.patch
+	0209-media-tegra-video-tegra124-isp-per-sensor-CCM-LSC-to.patch
+	0210-media-tegra-video-tegra124-stable-AWB-with-the-per-s.patch
+	0211-media-tegra-video-tegra124-CCM-strength-AWB-margin-re.patch
+	0212-media-tegra-video-tegra124-smooth-AWB-start-from-the.patch
+	0213-media-i2c-imx179-full-field-of-view-at-1280x720.patch
+"
+builddir="$srcdir/linux"
+options="
+	!check
+	!strip
+	!tracedeps
+	pmb:cross-native
+	pmb:kconfigcheck-community
+	pmb:kconfigcheck-uefi
+"
+
+# Used internally by pmbootstrap. Don't touch.
+# TODO: Remove once minimum default pmbootstrap version supports
+# kernel packages without '_flavor' and '_config'.
+_config="config-${pkgname#linux-}"
+_flavor="${pkgname#linux-}"
+
+prepare() {
+	default_prepare
+	cp "$srcdir"/config-${pkgname#linux-}.$arch .config
+	# Mi Pad 1 (mocha): GPU (nouveau) and Tegra124 cpufreq enabled on top; resolve their dependencies
+	make ARCH="$_carch" LLVM=1 olddefconfig
+}
+
+build() {
+	unset LDFLAGS
+	make ARCH="$_carch" LLVM=1 \
+		KBUILD_BUILD_VERSION="$((pkgrel + 1 ))-postmarketOS"
+}
+
+package() {
+	mkdir -p "$pkgdir"/boot
+	make zinstall modules_install dtbs_install \
+		ARCH="$_carch" \
+		LLVM=1 \
+		INSTALL_PATH="$pkgdir"/boot \
+		INSTALL_MOD_PATH="$pkgdir"/usr \
+		INSTALL_MOD_STRIP=1 \
+		INSTALL_DTBS_PATH="$pkgdir"/boot/dtbs
+	rm -f "$pkgdir"/usr/lib/modules/*/build "$pkgdir"/usr/lib/modules/*/source
+
+	install -Dm644 "$builddir"/include/config/kernel.release \
+		"$pkgdir"/usr/share/kernel/$_flavor/kernel.release
+}
+
+sha512sums="
+dc186ac92e0c0285fda36cf0e508d09c9683c57238ded3668b355129a1c72ddc59bd72ee93c7fbdac0d472516b1d4903357c04ed2fa43f7b6695d70274deb579  linux-postmarketos-grate-stable.tar.gz
+9a1dd02eaef98f70ba963dcb2b42fd0996ab168c04cfd9087e2d6d458e5c655b04be4f92df90c6f542ab04eb51c3102b58cbd614477f4d7ef6d184fd3f073d35  config-postmarketos-grate.armv7
+6be9926b09f16814c190aac460e0fceb2f3a603ff19f4982dc549415e3ae0feb378f0f27432bbfa448cae35b77cfe20783e9a5aa6c354d5b0fe150c15e85ea31  0001-ARM-tegra-mocha-enable-GK20A-and-keep-vdd_gpu-on.patch
+f7aa80ca74790c05319d2ab51ef550f52f67ab4e6961149abed2d23fa7fc930874b1370f5adaaafbdcd92671793765f439949471edb14d5ccd210cdcad4532db  0002-usb-tegra-mocha-device-only-port-with-forced-B-sessi.patch
+1230193197ebf83177a735523f6a888fe093f6d34f9e867d385cdb6660a5331f605f1b598ec6ee716229228be7ff8d8647750bdcd76a0272ee758029c504eb0c  0003-ARM-tegra-mocha-disable-DFLL-CPU-overheating-on-main.patch
+6692be137aa1aac55e281aae6e693ab943e83add345dd287616832c088ed5d6124ea813dca4ce4215c518bf1371385cf848bcc89ac44394458a0d5aa1f333e30  0004-ARM-tegra-mocha-PSCI-0.1-via-TLK-for-secondary-CPUs.patch
+40e71490cf4b2bedd4242703482cd1ed2bc6decec18e2fafe59cb8fdd7fdfb09000a317b9c985e81745ae3854ac989011636aa7386ceaad4c3851d04e0b3fe4c  0005-ARM-tegra-mocha-start-secondary-CPUs-through-TLK-s-r.patch
+2068dc0b94877394d6bb4e76e19322bb5447aab2c7e993b7208317aacfbb5e4dda0c360283193a5613d9ed74e3552d6521b85e625aecc4ba159006801e7c4c1f  0006-clk-tegra-dfll-derive-voltage-step-for-multi-range-P.patch
+7c14a875a7afca8d48400f2d8986532d1c03cf045e153dc4f9e2f665d1a0ae197f314a951f9b5bdbb16c48701222fd68709f0af341dfa9ee518fd337fb0812c4  0007-ARM-tegra-mocha-EMC-timings-for-RAM-code-3-from-MiPa.patch
+43d733f875c67bb606025a117a5c384d89e04c4e3ba17c85a8d896f362fb1ec92b34dc3040f73c4740287b822cf1504f27223f579db2558b305d06219aab3594  0008-ARM-tegra-mocha-hardware-throttle-at-90-C.patch
+994415ad0bddc50f0823b839db71ca28786588d1ca78842a42ff247fc423d47e111dd0a829a5bd58449ca5c46b93c07bafe0e5f7fb24b18a3553c35aea3dda79  0009-drm-nouveau-gk20a-register-the-devfreq-device-as-a-c.patch
+48044775b0538f5c9794d0e8246affc84f91838deb0140869cdbfb1e0030ebf663ba8599fb2ebfaa0e5e3f46c0cd09c6b892699ec9fd0a50e1830ab2b1b9092c  0010-ARM-tegra-mocha-throttle-the-GPU-before-the-TMP451-s.patch
+acba52f8e51ab9b2b331ad32921ff4f912b203a691615bc3e73184ad54ced1455042ea0a1a5034a03ebdf03c6e6789fd8a6af38c7b7ac802fd10878c5e53f541  0011-ARM-tegra-mocha-throttle-in-hardware-on-battery-volt.patch
+2e025a13fe96dcac543c3718ef0ffe91654a3d4a400610c8e2b9cf1fd4abcf9d7a921f14a2d905f0da9ba381e1864bdf39209701127efa7731d53f5d75fd66da  0012-ARM-tegra-mocha-throttle-in-hardware-on-the-VDD_SYS-.patch
+24eb6a7ae20ccfb368af8a69d8183dd5997bf16049d97fe179ddf5fb9acf90332595d6442262e19a96cb7f1988d15ea9c212f8c516ad0aaef1c947c5089180e4  0013-ARM-tegra-tegra124-describe-the-GPU-s-memory-interco.patch
+c7fec947e506b69652580af9adecd839453962f919d514b04a68423ffac3bfda0780261d31213d8a0a9a889d7beb3659f8c2ae75249eda27d7aa944ac19c6b4b  0014-drm-nouveau-gk20a-request-EMC-bandwidth-for-the-GPU-.patch
+77f19882bdc0ea15ec2bead8747629f607000deb0dc12ddb869e93fcc4a517f778c0707924df339f7105804ac964e619fe516f453966ebf4de0a29c6326b6c6e  0015-drm-nouveau-gk20a-enable-GR-clock-gating-as-nvgpu-do.patch
+7b4ea22ae62db60d8675eef1c06f3038344c6af26bfe85f25f48be89d68a772e9a454836a5c915a3f0800e9c774388c60ea2eb21eca74074537a776a65925fde  0016-drm-nouveau-don-t-clean-CPU-caches-for-buffers-the-C.patch
+841fadd91b6c05189c4e7b9113459acaad3bff294a757ceccce96156fd331290ceedaa5d2e84d5fe5286f78511aab135b4378841fc61dd1ee46f88f49d106215  0017-drm-nouveau-let-the-GPU-L2-cache-GPU-private-buffers.patch
+edca9f2f30c6fa482598cb7fc30791a42228d4eb48bb0796bc13364983f0625d6aed34132bb240d7f447c47dbc5fbb23b545ce696bf43392a58fa1e7f0fde7e3  0018-ARM-tegra-mocha-hard-cap-CPU-and-GPU-at-88-C-on-the-.patch
+f3b99e1a809b6f6a1fa5a8719f2f7ac98eeb87f8ecb76d09c4e10aea2a0d205a4d6db8e1664a57a8d568672c13ddea1fd35b9393e041b7808dc954fa032cc0b0  0019-drm-nouveau-Tegra-GPU-private-VRAM-in-system-memory-.patch
+f01c0594333a8bed0ce208f01e4cce2f9b64ed693ff6b7735a1726c78561e16c002f5ed6f31871318322d98724e94fb348b50d7f96fd94fc13f87249bcdc262f  0020-drm-nouveau-gk20a-only-request-a-changed-clock-and-E.patch
+ac67f4b33576b96f7023d1ce0999e89bb8672771d8447f56461318abf035c2cc862b4da8c0996bd6c54b5d42c8300c8f407956c7df7b323514456b7aeb5ce933  0021-ARM-tegra-mocha-standard-PSCI-0.2-with-the-newer-TLK.patch
+bbae9fb676ef6257e5abcd1499b13e43b22d606692b6c58cda21d164646856622ec6ef069c24efc97d35622035d8bb785ab3575865bdc1da55414df2942647d8  0022-clk-tegra-dfll-optional-CPU-rail-floor-clk_tegra124_.patch
+fcde1206b7a0f87c5e5e3637573ff5757991dd8c919fcf71d90d38b3a4ed0f6109d5d3300ca3f641741ef7ccfa466819d8bbd92bb9d0a38ab90a63fe198abde1  0023-cpuidle-dt-let-an-idle-state-start-disabled-linux-de.patch
+49ea09f1f4181b8ab527f733c2a1f12a446c84011a0fcbda8601c3bd9473c330fa7d41f45bcc799e5ec047d04a53e6ad29056063343aa542767185c9267272b2  0024-ARM-tegra-mocha-register-suspend-vectors-so-the-newe.patch
+d9a8f590aa7143f880805b65ce5b49d0194123d336bc7a6c56e0715f404b8f1db7e87e058d3daa92c1c8540dca4af473d150a0abe8f3e5812a9c7a87281aa618  0025-ARM-tegra-mocha-the-vendor-kernel-s-thermal-policy-f.patch
+196688ba93f591f5457e2177260a535345709432ee5dace68f014b80499a30132fe6ba0cf0214fa1eed124a44c1a426d54f9abbc592606dca210721e55ec85bb  0026-drm-nouveau-map-the-channel-semaphore-uncached-on-no.patch
+601a302cb1e6847c672576aa35ebed4dc1b972c1e238cc894a38f115fad972504c37f8256126313f95bb89b9edf14a647ab20387534c7f140084361184c51e3d  0027-drm-nouveau-maintain-the-whole-CPU-cache-for-large-b.patch
+f78c91baef40d1b496f8e8dbbfb8eefb73031a0a42b6361c04c085efa8ed05bfe2ff6d20550cc4de86b37caf6581e0eb23266df1e3e733c08aeac7b2d61d28e5  0028-ARM-tegra-mocha-leave-the-GPU-out-of-the-83-C-TMP451.patch
+68b25b75a008edab85312ccead3b6d6c114076d016c89a1642620c5e0e76cbad71117a42bc3fa3afed3c34640f723ee701b1c7f0e822a1348948aa3762aa549a  0029-drm-nouveau-flush-the-Tegra-GPU-L2-when-any-buffer-i.patch
+1f3956f69ea37885bd90eed2e7cab3dabb68e9ec9b1b3aed9710d1679ffd9d16d3176b286c6baa393154bf65839a7f3b6cc72bd4d60c649f5279c8f00a89c85f  0030-drm-nouveau-make-the-set-way-cache-maintenance-thres.patch
+170cca5542f1265e754b6ea2a754c628273e25259d9ce9513e74e09816a29c9a1291b7f1417bc40dc62ddb7215a67270771bff293f3e0fdf9cca72c71b51b6f9  0031-drm-nouveau-gk20a-optionally-map-system-memory-throu.patch
+7ffc410f56e1e1dac51b8bfbad5201bd4259dd25d61ed44ae779d7212e21b86e19d4d3b80deccf1a501b0075081d70e20636987982fa0fd4a0ee7e8dbc37dff0  0032-drm-nouveau-map-large-buffers-with-big-GPU-pages-on-.patch
+fe6ec8bb1d46a8df3c11f1721122f856251f9e842fcfc46df62110898592be3fafcf8149a9c8533d2a8fa19079e328324a616aa5a9752428cb621ae885ce9611  0033-drm-nouveau-gk20a-compression-tags-in-system-memory.patch
+a15912cc0308ab50bb09dc32376289dafb60ba731dcc25bdef53c0a67323548889ba97252adc92ff1ea47b13b959cc9b971f21bbebdfb5da0968dd6778c33aba  0034-drm-nouveau-never-evict-or-swap-out-buffers-on-Tegra.patch
+f2ad23bcd6cae2f2f894eff863c6245918ec234c3d3978513c66d1be8d98947efd12d270779b3f42054b6e4839269764ae3bfc58883a30f6ca47adf53f4bfb8c  0035-drm-nouveau-wait-for-a-buffer-to-idle-before-unmappi.patch
+855ca6112083171bfd4c549b8ce94e1eeffe237d9c569cde3a2f2f9a76c4112e1b10adc89e1e94e2e7acd680a8721517e288797b10113970500b6801185aae0b  0036-thermal-drivers-tegra-soctherm-throttle-at-the-hot-t.patch
+f7cd478628734bd461e20a4684f3a4197f7d17e9b41af38604271fbabdb6a91b3cfe2463feae7f4b460ef7bdfa0c9c7d055a3d280e2ea66a99d0aa9a47051882  0037-ARM-tegra-mocha-step-the-GPU-down-again-at-the-83-C-.patch
+977adf5c0c61e20381fbe0624ffd01297e406c788f57eae29dd8b7a1a705bbbb9028c73a73f11826d39c38ba78cbc43b6a4df05e9f84765b98c62d563ec7393c  0038-drm-nouveau-write-CPU-caches-back-before-invalidatin.patch
+0de5a17807704a5b62a3937fc053eadc406f871e8cdde1ccab9cb429dea97480f6c5f2022597a395eab829f1f2ae8cff98ed984c84f9edff54883b79183be05f  0039-ARM-tegra-mocha-step-the-CPU-down-on-soctherm-s-CPU-.patch
+fa82ae22b7430a74938d3e94db8ad1eb944e8eff4439a4aa89f46e30db0979d0d392599d3071f06e118515d32d18941be5eef61db4cd876740538dd39c933b4c  0040-drm-nouveau-hold-TTM-s-page-limit-on-Tegra.patch
+a1a2f1ef00e25251c55f8793a117d97ad9a80da46c3b40ce954d9f69cbb611e3b1b53ab87c262632a8af85bcb3f6bfe422ff58660762fd13d2b133345af8bf29  0041-ARM-tegra-mocha-cap-the-CPU-at-1.73-GHz-from-88-C-on.patch
+438542425ac1e1865267cf02fc400048956fd33e074dec521c0cf8abe0e82122c773c058c98891eb57dac47d9fb9bc504b56f401b632e3a905dbc94c61b26cf1  0042-ARM-tegra-mocha-hard-thermal-cap-at-86-C-on-the-TMP4.patch
+b0f348d048d1f63a7bed525e2f7d52738f5804556ebb8c167971cab0c269b17490f4e2b1205720bf3fff327997bac75e7819a6dde045da83379c5a35fd2f7ab8  0043-ARM-tegra-mocha-charge-the-battery-to-its-4.35-V-des.patch
+353f98643ab63194272454828735ff6319850a0a7edbc6180b4817992c7ddb77d3a3de6aa81d5e84caecb5fa868c61c21104f30589b38200b1675e858043cb2a  0044-power-supply-bq24190-hold-the-board-s-input-limits-a.patch
+8671e2807b5205b25eda7f7d052eb57a02a43399a44a6e5296ca91d901c53294284d3c5e003370ad31f509ddd1e74ddd6901f67d332b2b674bd98e4b2999c28d  0045-ARM-tegra-mocha-hold-the-charger-input-at-3-A-3.96-V.patch
+1c9fae8f0c92fbec82de4022c7184316fe124889418383a2556ac81190ddee99e4dcb06bc37086560dff4c91128073ef4146a664e8f186179ddcfb7420b51b38  0046-Bluetooth-hci_bcm-drive-RTS-on-open-for-the-BCM4354.patch
+be6b5e989e347b481dffac4008e1ccfd41eb01884ac7aa5f512e556f50c50911a505650cbb0047122c52ee5b1ff65a956971ab8f6169591e75f938d5a06e9ee4  0047-Bluetooth-btbcm-treat-the-BCM4354-default-address-as.patch
+2ad031d87cb56c4bd3092b323e2ea27cb03f751028d5894ab9d2634849129cd5ce1fa80f15b79a2c34f67a05dea8b5b018ae0595670f1cc232aa49a11b5e3327  0048-ARM-tegra-mocha-Bluetooth-at-3-Mbaud-with-the-clk32k.patch
+1c01ea74f9c4ef3038d55cf3c5e513075b1724d51d5dea3e22b94ea8098f4aaf8663cff4586ad7fa87e94cfc939d033c1e940abff904e711c6406459fa1b6714  0049-ARM-tegra-mocha-audio-pins-and-lines-as-the-vendor-k.patch
+3b3e5bbdbb38ce84993f24aa33f2573bc1f634a1f86c8ee4a105e10f9e3b6097efac3a66eb877c9509ec38536a24efc24bdd4223cf29e2e0f1d1a7168e5198a2  0050-ARM-tegra-mocha-stock-VINDPM-4.28-V-for-the-charger-.patch
+1f329d0a9bdb212c6b36e4374bd42b05cfeb7d59b75abdecd7e30f9546b39f4d26e46a6b49d453bf1788ac92875dc865db0b02289b0e6155f17e575150f07f35  0051-ASoC-tegra-machine-add-an-RT5671-card.patch
+d053c66f8fd405b8e05f6a24fba13b851354c2c1bcaf9370aec032a8f5c5568d8dd040e4d7584b07dad39116fd9df520d68f93a698db13000cb0eb5321c54314  0052-ARM-tegra-mocha-ALC5671-codec-and-headphone-sound-ca.patch
+b13dbc6aaa6f95e231502c16258b451f9fd247131591f43e5ce717d490ca8105def3decce3dfcc03ef782f76156b3cad28867fe0303c1f12b9a8335fc1a6ef4d  0053-ARM-tegra-mocha-UART-baud-skew-only-above-3.5-Mbaud.patch
+3222eaf38a49645105ea32f5ed8effbc8830e6ac5b47ec6fc63cdc836c4188ce6ec34a4b23ca83ea930a00858b549e442616a30a2751587928017ba594b38417  0054-ASoC-tegra-machine-RT5671-speaker-amplifiers-on-a-co.patch
+115e2e2d0f77428ffa748a48d470dd6191ba8a9f4948ac5e79fc1f4da29f7119a174f18e28a81b4f82677d34fd7ed93d7ce98b7974d72c4f1c64a74728cf843b  0055-ARM-tegra-mocha-speakers-through-the-TFA9890s.patch
+dedf74ec520e67b68e296a3cb0ce739636523dd9f4f51e241d2b27e5d02b223fc9196d812ebef301bb46da30fea0ccafdec437510d3eefad737b4f49fbbe7554  0056-ASoC-codecs-tfa9890-dsp-TFA9890-through-its-CoolFlux.patch
+9834939072c5f7172e8368b6cd7317632ebf18360c8302dd72b357c13914fb78de4c10bd44f24a1ec753a3016133f59109c110fc7766ae8aa234feb04f45d125  0057-ASoC-codecs-tfa9890-dsp-fall-back-to-DSP-bypass-with.patch
+e33d82de93d5e650fbdb90e320a19cf6a6556f7de684d898f67b94623cb658333fc2202bfd69c9da02b70ac9bd96c71b01af8456102a83fcf3a70bace5241686  0058-drm-nouveau-gk20a-report-the-GPU-load-in-sysfs.patch
+1e3af0a18174652a1dc2ee102748af4b6b7bfeb66fa441aee036338c5ed8d9d08ca786965196d2faf602be8181629e943196e4c9728335dab6b8dcc64593cd7a  0059-ASoC-rt5670-RT5671-analog-inputs-and-jack-detection.patch
+023eec6fd21a63ad664008143abfc868f91f0ecd1977fc915046baf428256acaba8a2df88772dd4af9fad861955b395e64e803f9a320a054a0b8d369a911d34b  0060-ASoC-tegra-machine-RT5671-headset-jack-from-the-code.patch
+9fc402e21e1cc40c5a65819ede4986957a3303a5782d2931e75471bd25baa226bc18721e8f2f9d24fbde91af02f6be92b9b5413e24b6f25171ab8df13e709f28  0061-ARM-tegra-mocha-internal-mics-and-headset-jack-detec.patch
+ef08cf484e607e6a10189c776c78fd5aeb5bf5770c8f6f199977b3cd02bb5213344010994d2111cfa77067c8aebb21e991254de50eea97e9aaa848eba70c3c95  0062-dt-bindings-iio-accel-add-STMicroelectronics-LSM6DB0.patch
+c8f8635e05f0c4854ac56753d12107e7797cb578707190ab7b2b1d35cca7a1f951b5bfa100271bfc31eeebbd9e7548ad2b58806693af1c17c2f769c00ac7da88  0063-iio-accel-add-STMicroelectronics-LSM6DB0-sensor-hub-.patch
+4b2cc74f18306a70988bf8adabec4a493d64d76061cdd7d14f97bb57240307ff3bd9480a03f531f5ff640567cc90ed3442ab636d44b1636d32a7735943cfb493  0064-ARM-tegra-mocha-sensor-hub-accelerometer.patch
+3b04b53fafcf935c9b8854e768af8e7f4967b043cf88d30e6ae79d98064ffbd7bd73319c8617988976a41a01f4a57a151270c7bb6b67c8dba47f271db00c05ee  0065-iio-accel-st_sensorhub_accel-load-the-hub-applicatio.patch
+a99974fa26ef2e133c118383c7f59593f96760c844a8ebba9a638497f2d542d0572911c2b3f733d0401d5ad9bc11ad253428c1084d1e3ae485162926cefc26bc  0066-ASoC-rt5670-enable-the-RT5671-analog-mic-inputs.patch
+a00c7733b421a06d5bcaff95dd02c8d30d4dbc188cbfd38de744a7f4081416bf4129619ebf9925dab2a707053ec83671c8cb98bb674ba2fec0d627e65bf7b489  0067-ASoC-tegra-machine-keep-the-RT5671-card-at-48-kHz.patch
+7045c7c8e22eb0c81550c18c1e875445968db65604bd7a9845ab630dd8129538f6523caafad1f62f5c72dc70940a6a8b51c4aa319a9c9043d570170268758085  0068-ARM-tegra-mocha-name-the-LP5521-channels-red-green-b.patch
+79b587b8c89023444888f34e6a5a58c9939b0c1dd35b9bc6e721122b7b0a135de259e4c9d66f86a20b10c9c27264d93ffa011a2db6f373ea46b873d893f471a3  0069-iio-accel-st_sensorhub_accel-add-the-gyroscope-and-m.patch
+b8df298110652f886ee496651668f5f411527969017b933f96c0a88c495f9908e1cfacbb900ec19167bd09b33a206908e6dd6bc243b1b56c97ed800ea805ef68  0070-ARM-tegra-mocha-suspend-to-RAM-in-LP1-through-the-TL.patch
+6461a2e344e9a566d54d54a359a8d3766f2b23ce7bd7aedec205f815d1665d7d244a85d5ef9290039a40b5dcfb71724d7b366085b3169c4efaaac412e6619e80  0071-power-supply-bq24190-keep-the-watchdog-off-across-sy.patch
+a4caf610ca60c530887a524db396a5ddf87460fb351034ee4d43cfd1785d676c223b63328ff3765ec00f9e37f3ec756b3974568b7b7524449d54095c764d6e79  0072-ARM-tegra-mocha-USB-OTG-host-mode-with-ID-pin-role-s.patch
+036cac2e923b6e62fd667a18707dd0a23486828b9e7bf3b0b6fd78cae0c0b71338baefba7d16da8d7adc6857ec88b3a5a8ffb7142bc9c3eafb90b6750db624bb  0073-extcon-palmas-level-based-ID-detection-bq24190-stop-.patch
+cf2dfdc9b69ac25e15895bb0d0c30ca47c4bed50d569fda7dd0d30804bcf971bab902e5f9115b6d14b74f15cf6c41e48106b7cc76f69fa1ea64de09a0be8ab5e  0074-driver-core-release-the-old-glue-directory-in-device.patch
+6cf0b654cdeb2bab98cb899cb8ef91346ea41d9cbb70aa83fe1db4bcd484dfd93e30090b2503b29e38a1864b49f58e085aee95e5606cf37762527e801f2d285a  0075-dt-bindings-media-nvidia-tegra-vde-add-the-BSEV-cloc.patch
+56e6423151ca4adc24d79b92ccc785013cc5acbef04c6b8e0d4df98d4ccac967adf767671a3c896c3af6773f6520706a7f07aa0205fbcfd2c24cfebc1aa7b5b0  0076-media-tegra-vde-decode-to-block-linear-frames-on-Teg.patch
+9ffaf0bbd41661a9948efee3074f86d07ad735d818c093579ffcfd961dc4242da36846f8f6ef46ac54f59bf30bc6a931632f0b19bb0cab8eac8715d8c91e2bf7  0077-ARM-tegra-add-the-video-decoder-and-enable-it-on-moc.patch
+61fe5981abc5ea3d6c96514b287dc23fe3ce8fdb47fcd7d3a1bd08bff7e249a98a9bfbdef2dda7c0cfce734d0cb4f2c56a94eb2c20179cfd69ce29d8acc16daf  0078-iio-accel-st_sensorhub_accel-start-the-sensors-at-th.patch
+9d772c809d22e6af803c1a0644c1037c33577f42b2e0c0eff98f2813993fa6cdb8c1a70e20cf90e7065f02bdde35f9724cc3fca19e75b8934b3f43433eb2f919  0079-media-tegra-vde-decode-CABAC-and-the-High-profile-to.patch
+e2a7cd97f384698280e7e2150e007ab70a6f59b718aa111bce59cdf719926654fb7a3fb82f4577a987c1494e1bc285e7fb757863c9fbf4fde0489c2832c03ce2  0080-media-tegra-vde-fix-B-pyramid-frame_num-wrap-and-Hig.patch
+d32aec782db779729de737adf70f3736abb18a65c0c5998fa9aad4fd2c8501ab0c94e35b24b19d646da5d37008670c8e928e5abb3ee245d88f3154aeaefbf197  0081-media-tegra-vde-give-the-Tegra124-MBE-the-picture-or.patch
+aa1eaf1b2b0db8d840cd68fddcdcdfa8617cc063e4e8fc724b1d44f6f3c83edcb59739a5b94859ff918fef6dd18bfde10ab8729a2840d726d641186bd9f29738  0082-media-tegra-vde-decode-frames-larger-than-1080p-on-T.patch
+ae8db646b2ff01d2c9ec0e4aa7a1971f2a0c44e88e42aa6d9a65e543ca50f2c8548def2eed64301a9b835bed3747346548edb8ccf90853a5fca47ac4f5be9cd1  0083-media-tegra-vde-use-a-semaphore-for-the-hardware-loc.patch
+1db388e772e096990818a3cad787ce0a69d9c28a89c58528dc2b19e600667428acfdb7d14c4a0d9199fe1205f6d7ea5908f89fd25da292130765f9a769224902  0084-ARM-tegra-mocha-run-the-video-decoder-at-408-MHz.patch
+bcce65704eac92fe0ae42a39d4b30161d9c384cd3b0f4c25c57aadb6d527950ce6ebcac3540c3bb60313897421ed78cc4913b24a3d855e8e6a17bffd7f0e99aa  0085-media-tegra-vde-set-the-Tegra124-CABAC-working-area.patch
+8631d802d826f5a67c1ca31fa398c567d4a4a4a6c33c08fabe0703b3faaf9949041893bd8d7827f792efd1955c4984da3a3bb2c75b35838a01e31350c4326671  0090-gpu-host1x-grate-mipi-don-t-wait-for-CAL_DONE-on-pre.patch
+e13669193017a6388fe4e83b3cec12862fa1d7a732c7884e5175c100eb9307a6b0074035e039d6df5adf23ab059f86b9caa6c1bf766ce085a719fe088bcac057  0091-soc-tegra-pmc-Tegra124-core-power-domain-with-a-fail.patch
+ff41820ca5bd13619fc1b0bb946f6b91183f189b6bc3d76386ab6a7b3f5d437afe14262f1c5251349133611c27cfbcb4d6de737ddac4e4a81016df35403ae3af  0092-soc-tegra-common-core-OPP-tables-on-Tegra124.patch
+06367f1d45ee4969a80fd9d632cda4f85d2bce457231a0f4167d56372ee59895c4355a6d42a78fdd0861a6d495509ed8771fd3829f1a68f48b8ef151cd41a5ba  0093-memory-tegra124-emc-run-without-OPPs-if-they-can-t-b.patch
+03cc0a872b8fe6bb494b2c7f437b89d9acb78139e4bd146e466d2018ed94b407b14f48e0d36ccde3d75d53550a7119061775b59bbc74ee1a5f374609b23bdfad  0094-mmc-sdhci-tegra-runtime-suspend-idle-eMMC-hosts.patch
+51de72ac93bf9495f834db7b2f244baf7cb638770517d4423613fe6bc54d2599c7365677bc5a13c1588753bad2227cb07b5d784c233ad595a45686e7349ceb86  0095-ARM-tegra-add-Tegra124-core-DVFS-tables.patch
+9278b1e1ed99af495f42db7a365c2c6c99211e4fdb92f1980843f7df98a6c4959da73e9e3dc5a23a70b72d10cbdd99c13928b30fbab3a20295fcbe44e917c767  0096-ARM-tegra-mocha-scale-the-core-voltage.patch
+c30a0cfb4689d721b41115981e6e3591c5eca75ce2774fb0e76dff54ab2b93d9f85875550dd8e678f8912d1b9b09615bc088974ed5446f0af533c5f839c1760e  0097-ARM-tegra-mocha-let-the-idle-eMMC-host-runtime-suspe.patch
+f67e874d575a74fbeae6b62399b7f122a7a320a9e525733cb770823286eac22af634d71f48208354b216f365c757e31f2ef3e529790da3a2e9e0c3a5f6d8773c  0100-soc-tegra-pmc-opt-in-Tegra124-LP0-through-the-Mi-Pad.patch
+6c74fa92200af8bf6c8a50757822a93aca77dfe7da8e7ed23c2ffb8610e03fc9b300ccf137c1d9af8f07bcfe2f7b319675cfc4cf6bf84e1334cdf8a28e52d96a  0101-clk-tegra-restore-the-Tegra124-clock-controller-afte.patch
+546b8df0f127d9d1d7461b8a0d73a6c254c129e94236fb1c52e116349967ecf255d8f6d2fcaa4ba043ac9f22218ba72ef7913b57131b6416dabc84176c500196  0102-pinctrl-tegra-restore-the-Tegra124-pinmux-after-LP0.patch
+d36130c76e637e32e963d01675226283def4c84a073b4cf73682f058326f282dd92774e3e6ac588fc3b333865fe57ae167e719f8e5fad88b39f66c43d3cf7258  0103-iommu-tegra-smmu-restore-the-SMMU-after-Tegra124-LP0.patch
+67ac6bab4e95671250e723999987641ce8088f81fe4fac3ce0397a6e3cdede60a6a31ed523340fbc211ea12565f4421932150817e70c1634b45550c61fb62759  0104-memory-tegra124-emc-hold-the-boot-EMC-rate-across-LP.patch
+93edf1fddd31b1ee27505233ff7c30598782b2a6cf2cdefddbfe94d8859ae35fd1a2b973a5c1436f6f680c0bd0d0664a97cad975fe74898058a6dd815b5b3329  0105-ARM-tegra-mocha-LP0-through-the-TLK-secure-monitor-o.patch
+706bc431f632957c5a156a2a08f888c9b1c2f6a25873c162d3541888549ffa3d68fb5b3c20b679d4a4b4579ff53bab356a20a359df385cbf3cdbee268c4259ab  0106-ARM-tegra-mocha-LP0-trace-page-and-watchdog.patch
+2a827306f6608817eb8fa462a54e9db20c612e0d4c93f92098c968b3870298b01506589612449a7a14502c79be21e23d3646b34c7c311644cbaeb654180359eb  0107-ARM-tegra-mocha-turn-the-CPU-rail-off-in-LP1.patch
+96344bdacdc652806252cf6e3fb0838d3f55e89a74856f0471ed6b0684c397e481ac2d4e0999ec7c63696b31f411da8c23bd1de92621b72178246099eeacc81f  0108-gpu-host1x-grate-mipi-calibrate-the-second-Tegra124-.patch
+3d1072f0b32a5c395adf46f2b9e0ae5b44f673607bea1adf43c9c939cc91e6e3abe810945238e477edb481869ab17e735d34997f75a85c2ca5fb10e6186a6664  0110-ARM-tegra-mocha-LP0-debug-wake-levels-warm-boot-code.patch
+a7d6bd0855d463a201c130131d4a7a0e46c285a1c759007852ea3059c605371871990dd1295c0cd2f159b24a391e891c070b73070ec8c78617dbc50f355af07a  0111-ARM-tegra-mocha-let-the-PMC-restart-PLLM-after-LP0.patch
+5a7626bfe50b5095a8c8a0f30a0f9b402b16207b6da650b5e678c3f358cd7f9d83c3b19b8f5618705dd4d85aaaf8cec0bf77091783930206c54d3afc659af774  0112-ARM-tegra-mocha-LP0-debug-switches-tegra_pm.lp0_debu.patch
+2e4f9cca06fdcc6c309aa8972413c56ab54251d9ef75738e2123e5fb1d467e944bc0046726991dad8485869b04e2a4a8033d3e2c3c6998cb3b8aacbc07195948  0113-soc-tegra-pmc-LP0-debug-switches-for-the-PMC-side-te.patch
+bc1d6eea8488b5d0ed6fa380525d4e93a6b60d5dd8c67ef5dad8f168c675861acbf09c058566f6f616d1ab2a79c8e31726e1984a06b8ab9392f54bc8734c0115  0120-media-tegra-vde-decode-MPEG-2-on-Tegra124.patch
+b846646278fd9f3fff6a6688893c8f6fb7372e725a01ea5b81219e9bd18e23f6a428bfcf8e963abf3147f5a24f82b5dacad9e3e58c69767c69a012968843f8ca  0121-media-tegra-vde-keep-the-coded-size-within-the-macro.patch
+d0b4c5439cc93368e8e29adf56059557ae3be4be4fe71fbac73231424302e1e53c074d6d839be81da76fff88f507d394a20806317a71aa6feac8d0fbd44382bb  0130-clk-tegra124-fix-the-camera-MCLK-gates-vim2_clk-csus.patch
+268bd5174f02e9759c46bd2591e8f6a9d825b436b52022009e2764735f4da9b14fd59cd632bc71df8e57eb0257948cafea9d14fd9e29e14e762d2adef4e9dcb4  0131-media-i2c-ov5693-support-one-data-lane-and-a-24-MHz-.patch
+df11741cebb48fe9ee3dd9f48dfff412eaf25884db555f336b889b18d8c245c16d06610dda7f22a52b932f981fc651c897376dc5531c87e6346f9d3b0c28143f  0134-media-i2c-ov5693-wait-for-the-soft-reset-to-finish.patch
+52d1f1b7896cf10a65daef450827f2bec74cf31c0f71b09c4bb77dd09f3888e58a072d5eb293410613828a26417f201956dbfcf4cd758a224d871483b729d655  0136-clk-tegra-fix-the-Tegra124-vi_sensor2-source-mux-wid.patch
+8232fa67b024246dd5d84ce9f3fec429154455e0b64f5465cbae5ec3cee54d03f446358a3721cff6f9f322182bd66adcbc4a13e2ea8db1a696c2d519f8b69976  0137-WIP-media-tegra-video-build-on-the-grate-host1x-driv.patch
+93fceac35a3371d4bb2af495e6aeb6fb75b7d421b4d68f2e6ded84fe0b721480d768fef6176570887a9c80944b0432c8ffba48e931afd58a14a5174f49d112f6  0138-media-staging-tegra-video-add-Tegra124-VI-and-CSI-su.patch
+a9a3abcd338f6f290e8de335da9551fabf2eed32c9781ba68b64a0f87b84bc7458c6e8aa7b2e384d5f2ab5ed23606ec79da04f47f2795a41da7740ec387c5658  0140-dt-bindings-display-tegra-mpe-Allow-the-memory-clien.patch
+6c7fd3c961aaee0a08453fef21ac4f1c1699decdd7450584eb2c37ebe2cd64ad639daaeff5ca157c6cc20f033079952bc1c7cfefcc26fa15d51bff62440348c3  0141-media-tegra-msenc-Add-Tegra124-MSENC-video-encoder-d.patch
+396207a89a0f6e02ea628baca1ecfa52f32818ee3761dff4d468a9e129996f1e753b10938b5c2d3e15f6a7c47ed334e6024571dbb5550d2749d292a0f33cf4c8  0142-ARM-tegra-mocha-Enable-the-MSENC-video-encoder.patch
+edca2dea637c30eada325c43c9872237532c26a40b237cc7c12daa734f79c3c124d8949705147f44d20458c9ca3775e7913086aa96ed8b1b07923bef125ae37a  0143-media-tegra-video-keep-32-bit-sync-point-maxima-in-a.patch
+6126b3db19677d95e7a407f9f1dca366159d4c6ef018a973ef191ddb4cf5bd28bb31f6138b95d7238a11b07b3bdd7d025f4c088f97bcfca78ae82c152e1fbb76  0144-media-i2c-ov5693-initialise-the-try-state.patch
+86bec91a430d451cbbf883eb658f55919beda97a2835e3ea0bd6709948373cd1ffc69064da2e6cfd436c22f76b040d0f6dd456db7e84b3dda3aad85444c7ef17  0145-media-i2c-ov5693-read-an-ISP-margin-around-the-outpu.patch
+7d2394239c8bb12197d0d2d12de60f6d5722020cd34467d898c7380fdab5725f4b087bcdb7aae7a7103fa74f9de205102808c16010acbc344ebdb0147c72a871  0146-ARM-tegra-mocha-fix-the-battery-design-energy.patch
+67f456a1a6dd7171992b920cc8b0210be26b7325c7adce0234e815bac46d41130f34e409af85a1db889c868da604b22223e2c513419c702a132f29ada486479e  0147-media-tegra-video-expose-the-sensor-and-CSI-subdev-n.patch
+72da6ef7e4400cb479d714c96c29b28ae3afb5693cb3b53247f0396cf80619965a447fbb4be2c09d092f8ed8026ede00c568bff54675d9ee30a5a458b24bef48  0150-media-tegra-video-add-the-Tegra124-camera-ISP-on-gra.patch
+856f839a905b2cadf23e0e4cff1edfd74dc85e089907ce8faf987ecf76995ff936e0ff670581f9cd9fa4fe7e2ad2aa5193065bf228b79c8afa3b01602311077c  0151-media-tegra-video-capture-through-the-Tegra124-ISP.patch
+3b9188525f0ceb28f7fa8b0cae3ba4c1333b7a43f2081e3d7bba873cb763b483a8b69fc34517362b05ad4706b6849228556a8f123773a280d9f79a00dd55f803  0153-media-tegra-video-tegra124-isp-initialise-the-job-be.patch
+a7a2671368157234cec11dd9fe722c4483591f6fbfbed23ba6f51970c2ff671bdddb5c30f8071c1e2ec333f0ec02084b7b81534766274613b7a5b61047cc82a1  0154-media-tegra-video-tegra124-isp-guard-the-hardware-tr.patch
+01c8c41c65c6d0b3ec6cee3d94ab0bc9aff26665175d6900933175aab5b11bb3447399e1f00cc53e86d4f350263a06452f808ffa0460f23e67b56682ef038647  0155-media-tegra-video-tegra124-VI-clock-from-the-pixel-r.patch
+4e825e783f6849fc82f3dec36a07ee2d7c5dba17ea5f1ebbcf2ef83516ea87ee00ac16cd22a53ec76133f18d54a06573ab8622b20187d92913eacaa1d6d381fa  0156-media-tegra-video-try-formats-against-the-sensor-s-a.patch
+936a1e88967148f551630d8146fd693c3b314cb25f6a8c3215e546452dfeafe88ce161843bcbbca619cc952ad564f6a160d7fe3fca69615d7cc00aecfb72f93d  0157-media-tegra-video-tegra124-isp-per-event-diagnostics.patch
+718c5726f2c9afbe5cf617f491281175e2a22a80c8cc68a09754abcff50ddbd0ae026b0888bd2e18057b457581ef190c127dd5229c60a9d91f2a368c1bdb3d80  0158-media-i2c-ov5693-make-HBLANK-writable.patch
+3932d86304dc14eccb66c2978391e1ead9952a9ab51d2a3aff7a720a7976d4e46590c72c872d0e0e030cbd492a601f461b341eeac5fc9a72a4b1b5591941cb99  0159-media-tegra-video-tegra124-give-the-ISP-time-for-eve.patch
+4f4463f99700b2cefc7f8e9e5eb9a6463e0e5a804fc866a71c2c40970811a56dc092be631e0f917babaf37c29abfc7fdd51d53e89117dc7f23c173b6ed3261c0  0165-clk-tegra-tegra124-let-PLL_C4-use-its-post-divider.patch
+ae46dd3e02cc0aef927869dc55cd7bf5c6c6c187db81c49706a1141c813d37801843c37279a2cde45d110fd8d6c7d5c9f0ff0819f0fbf734f7c6ddf7ae162c7e  0166-media-tegra-video-tegra124-ISP-frame-rate-pipelined-.patch
+6f4013210f53b1a6631354ec46ea1e15b3aa642b8e12ae330c757c2caba8ac0987287a1f03c57905d8f9ac84b8cf83bb9b46ba362b84fdd53116d64f3ef1006a  0160-dt-bindings-media-i2c-add-Sony-IMX179.patch
+da59d06ae420b3316cf730ffff94d35537e8d25366296303cbfd058faad22fa05fd216f968afd92c8ef84cc30f9f29d062359ce6adfbde8df269dc8e5d90e416  0161-media-i2c-add-Sony-IMX179-sensor-driver.patch
+d38557d7c6d4d8f0960f6ef5513c4a9c225f4ac5b0dca07d4b981e8d0001c1c02599a7dd76a78f94ce60db93f141f117ed7240405a7220085099f8a2c43db593  0162-dt-bindings-media-i2c-ad5820-add-an-I2C-pull-up-supp.patch
+66a67239b8c1241c738672f8dbbdac2c349b8145e1ac09620e46d089361130c993105615641f97b2b04bad1020fa7cd0903ffb83cc1c890784f12062c0c9ace8  0163-media-i2c-add-Analog-Devices-AD5823-lens-voice-coil-.patch
+195b85671ba347fe6aac6001bcb46ee4f3851dd267419ca9a1441a24b725b451f0dbd27204678ab7f8370352afd9ef5cfa2f4929173bd32506338241f148371a  0167-media-tegra-video-tegra124-isp-steady-state-records-.patch
+8778a671a7b9476781432021d4c3d55095ed53cbe72a56c733fbceb4223188e1829c32f1ccac445d12b15f219c410bad8f8f61aaeacffd0ba48ba4a6aeb1abd3  0168-media-tegra-video-tegra124-sensor-s-own-line-length-.patch
+06a24f3e786fcf54a74f84ad34517e0e2655afd8f748d27f86d53ee3d6eabb550ea44d450c634e1e8ada7a11693a9003cdfedaa29f3047a3cbbf2013b69bbb5a  0169-clk-tegra-tegra124-PLL_C4-at-420-MHz-from-a-12-MHz-r.patch
+128ee449f1e80789de09c230f2f9bb37108cc371bb37a800acb3ac0594dbed7c54f172087b6fe18b8dec095a2f87ef4fdcccb505246e41cc7c7af6771d31d5db  0170-media-tegra-video-tegra124-ISP-and-VI-at-420-MHz-fro.patch
+a24eb63d23d6149276f702a8cb6088fca35500a12eca8408d83ec8c11c623a7fa06fb8aee0f35e1c491aec32ee41f4a2791cdbdf204bc78112e19224a2a162d9  0171-media-i2c-ov5693-keep-the-array-window-width-a-multi.patch
+e2ea04fd15a1a13056bf6bf43963ee7a90e7099d571a3bbe595d0bdbc793fa84000d0268f06d69db202722573ed570990869e465932ef7ee7f2d8c0e211f4af4  0114-mfd-palmas-optional-inverter-between-the-INT-pin-and.patch
+cc8252d92cd0f2fac847e242b23142e2396a424a691d4a58e696d1dcb1cd3c2472b2164e815fe2c65c1008d3e73347864cf5a576a37885b8a90a404beef6522e  0115-soc-tegra-pmc-Mi-Pad-LP0-wake18-low-and-PMC-switches.patch
+5bb9f4cf9b9f7707a24c40d425c50b673c7d2c23d114236093bb85a75c296d884c885e185037fca51f95460cddabf0ede68d54a52b862c727d50bd2c2851b226  0116-ARM-tegra-mocha-PMU-interrupt-polarity-as-on-the-sto.patch
+ebc2e37dd781452b518f59feb2092ea763ebab2033edf27b8b58c224e82744566ce370ddd0877a7d75558f75b4193cae896f042744890e5729e71e126edf1027  0180-clk-tegra-dfll-opt-in-2218.5-MHz-step-for-Tegra124-s.patch
+57466cf9dd9879698faf5ecbab685b0e5d90fcdf9489738565b2f10ed1c37cb3f760abd96e768acb5fead1154ec499d6e3b81e281c3cf9dac2f3fab6dcded4e7  0181-media-tegra-vde-opt-in-clock-scaling-with-the-decode.patch
+ee690ece85225fa96abe4bee371e2cf6a664a11a796a4f465e3baa081c580fd063c92418c1255b876765865c4f056203330a672766b78a981eb3fd264d87a615  0182-drm-nouveau-tegra-opt-in-GPU-rail-gating-when-idle.patch
+3f0dbb237d93240a6546808124449f88d8e89ba9016209cef4da1e2ae8d4c66e8372464014fa6ed7504f2ab2f39e0795db9fdba2bd0685c9cefc70ce424435df  0183-mmc-sdhci-tegra-opt-in-SDR50-instead-of-SDR104-per-h.patch
+e1693c324e6cfcc2bac094fa1a8036be14d55f4a4a2d6f93595fc4425134f67476ec1a819cbd29703882f2a6b458cf9feef19ad277a42010a35aa4fc3c990908  0117-soc-tegra-save-the-Tegra124-SE-context-for-the-boot-.patch
+1dc906b31a599e1f85dc26a234407768efde1ef7b461d12c4bd6971406ca8990e7d16da7bcea7ca70be2e03f971f359a649081fe3361b5bb9fcf0c1837712573  0118-ARM-tegra-mocha-add-the-Security-Engine-for-the-LP0-.patch
+542f84503f3c283a4d9c241f7dee8800f569ea6847f32ab59ea556eb88a88c945f9d621621ae52f087888e914f49f783871af8a80de60ef6f6c29bb3f6f0c63a  0172-media-tegra-video-tegra124-per-mode-ISP-clock-when-t.patch
+0a4f2ce65913953cef9e840e776aea4e455fa29fb8c972b85d9d275c65a3d82865a43ee036480de429b785b8b4d10e948f31062fbe0c462837990f6b81d1edcb  0173-media-tegra-video-tegra124-optional-VI-second-level-.patch
+40ec8df0e7295cf2bf4b13fca5b4bc78942a55034ee581df755b2c3e171ece2713bc877ada12fd2f2a31062d1172726677442fdefd305f80d362e8b456b4632c  0174-media-tegra-video-tegra124-isp-optional-working-conf.patch
+0bfb36ec6c744270babe29581edbe8b4af31f71ccfc52217804e716a6ba93c6246eca03f094c31335deea17d8105b8260c58078df962eed4fc2c13e114ee9405  0119-regulator-palmas-runtime-switch-for-LDO8-tracking.patch
+01fd8dfcd427ec666b0607f2de9a74c938fa53cc20ac73b0f6d357084b846c3decb5142b6eec37a1c9b2d7965f13930b6f22154056aaba7e3dbf9f4d105be57c  0122-mfd-palmas-opt-in-watchdog-across-suspend-log-the-la.patch
+a31b6894f396171ccd78a1aab395330319a3376c92a55243481b5815981388a56ac71ff83f37dbd853b2438434ee3995cda54f8b08419581fe8a102ccfa27a88  0123-soc-tegra-pmc-log-the-always-on-PMC-state-at-boot-on.patch
+bdc8b189a91149d0f6877b530cec8659b00f912d465c417dead79f455bc2e00840e9e584e128498cd0ee7b9196e99fe338b01b99dadfa4c878dfcd937e9821b1  0124-ARM-tegra-mocha-trace-every-step-of-the-LP0-entry.patch
+6aa2a2f3fd1b5d89ca34f3ef56edf865d878bcb21e6b48d79878933a7931d8e92c7c4bfe856c47af6f6ffaefd25a8dc64865e2e198dc14e39f8eaf3374cb379c  0184-media-tegra-vde-keep-a-picture-s-frame-id-while-it-i.patch
+9ffb3303bece5007bcecee6842033bb6d80096ad469531606ece86b5b24108c7eeda33844873800ea7bc29e990eba25412206989fe190ae01e08b3abe0dfd636  0185-media-tegra-vde-take-coded-frames-up-to-8-MiB-on-Teg.patch
+02f470466ca80ba22442844d405ea46c9f51c1037a104597efd6d720f4081168629e53b853ca8fa49ebffa05c360d025ce1e451d4549c268d9cfd64aa94e0527  0125-soc-tegra-pmc-switch-the-TSC-to-32-kHz-last-in-the-T.patch
+c88cdee81734c71a1a6a5d5c0f3439a3f1bd0de4c8383d92b82564070044368136593f711b913bd75719f87303b0c46f80d1cb5d0038d6a01d69ff2c0b42bf98  0126-ARM-tegra-mocha-LP0-switches-for-the-CPU-restart-aft.patch
+eacda4b17623193f75009acbb815da167c2a79960e6a58536faecad50e49f1060fda88cf1ed8728395a8d8985a381fe691f13b70470243e7877521aebe6685d8  0127-soc-tegra-pmc-Tegra124-LP0-PMC-values-as-the-stock-ke.patch
+18868c6ad36ef98354afc70788fd7b59d9a6619c169fbebf3da5dff25c04d9058f34a53d207e1793d1bf7a6a3b4f9d073e7fb0a4979680805342a394c4a944c3  0128-drm-nouveau-tegra-rail-gate-and-clamp-the-GPU-across.patch
+6ae8adece8cf3d4ec623052f044c00ef77f19898984a131ba5e1a67e1a37a7f9fb005a23edf15b0e9c42b5e5a6dc720c957692195b52371d7dd6df62e277eca1  0129-drm-nouveau-tegra-LP0-rail-gating-without-nouveau.te.patch
+ec2cf53f1886cf8bcdc85832ff7a5a5e49e98e8bb690c1a795dbac14d898fa5c05f40589e4236a6805ecbb1ae8e8aad58c7d7802bdc2afc97fe6c70b15467909  0139-ARM-tegra-mocha-save-and-restore-the-GIC-across-LP0.patch
+e2a7e7ed9022947e3721e20a022a1c77abbc1a4bfb7d42f9353582a614871f11c7aeab21f6ea968c0a9f058249e8b44ae08203127a9e0fcdb152a98fcdb61cc1  0175-ARM-tegra-mocha-name-the-device-a-resume-from-LP0-st.patch
+2b11065c51b4c0c748e4e6731ddcb3594820cdac16294fb36804ea2651d8723a875f446c8995d3a8a00894b473282e26a618fdfad9172ea40d48930fdfb8b7af  0176-clk-tegra-leave-unused-PLLs-off-in-the-generic-restor.patch
+91474cd749c6144cd8e0fe584f68ef3b5ed2c75288ddbe061d508aa15ed8c42d3581a8a19aebc9598ec5ade86e2baf3687862e9c0b9f0cc422261299e1a7d3e8  0177-clk-tegra124-check-PLLM-through-the-PMC-override-aft.patch
+0d3a0aed4909d7ccd7bf838babad514c80b46d6dffbfc35365f9d0b104816133444cff6933c0189e47be36fa8132d07c2abd422c7d7f26714a4a4d85098768fa  0178-drm-nouveau-tegra-re-initialise-the-GPU-after-LP0-st.patch
+4776023758d797df2a422049cdbd3ccd3c5d0b9d1e24e5991f1585b1c43c64dc01ea5cdc52e888eb0bc8ae2df35173b50a12ae4ef169b073590100ac50d29f01  0179-drm-nouveau-tegra-LP0-GPU-re-init-without-re-registe.patch
+66af59796fdb87dd32601dfecbddd3ae3611bc62f372d4865b35b4c4f3736bfabcb1a6c932ca1b260fe518ce974641fb1b1e5d55f131be791510fa952cdde8dc  0187-soc-tegra-pmc-release-the-LP0-pad-deep-power-down-af.patch
+c4d0a80765a666e68c0333ad50640f99a935a6e12cd528aff4d79817b3e584c1664e6b25d84b85282ab6ecad2d81e7df2a39621a6231c602435076cff61c3735  0188-soc-tegra-pmc-switch-for-the-late-LP0-pad-DPD-releas.patch
+1da5de1af262cb567725aaf1e5ac08277fc9892485063b2b8f18f48c56068424c662b2c8caa9d8f43126994a386b107e5c5ba5bcf5d667352bf5605472baf1b0  0192-clk-tegra-re-program-PLLU-and-the-UTMIP-PLL-after-Te.patch
+8ba251a15365aa9f6814740194a3b3cae6b4a4fcceaa876d920777a7bcf64b0e535c9bafc4978c9c75b420938daf1e6a61fe41059f643ce52632a0de22620866  0193-thermal-tegra-soctherm-HW-throttling-off-before-Tegr.patch
+ec4a3aa4eeb4bac5298e404c62a9350f9f82cc22a1bbe05cb3628a0ec3c13ecd869078b8acb8d02cbb30d0508689091f3753c590f806476603bf3f0bb605f136  0197-clk-tegra-dfll-use-signed-CG-gain-in-transition-forc.patch
+a013e4e1307dc08fd9ade668e29b261027a64e8959083fc6b0946e9fa3660aeb6bb63aae901a62485a4fe751b2d1c02431a38750a1e57026b0a18300ecb26af2  0198-thermal-tegra-soctherm-hand-CPU-pulse-skipper-to-CAR.patch
+6dfe31a1c46e4042efeb5461dab59184be55b5f39924bc18c516ee989d986b24510c7317996263dfacafe679f1ff3a2ffa78acbacc34752c6ce21116e8760b74  0199-memory-tegra-fix-Tegra124-GPU-latency-allowance-regi.patch
+afcf7072699abc0ba995a6b4687c7d7dba160d11d4c69bd9f85d21f2f4e57d99079b7e39544ddfadb6276642eda705afac44ee3375cf853902a6f00bcd4626ea  0200-ARM-tegra-wait-for-AVP-WAITEVENT-before-LP0-resume-r.patch
+5c2ddcdcd555f9a71f68b6cb5e17282b89e308a960d254ca6be0090725769d775c5f1a6dbb79b89be4a1aef5f209ce8f8040c038f7939925be0020c2734acee0  0201-memory-tegra-restore-MC-arb-LA-context-and-clear-EMC.patch
+4c50453e24157bb736c72f4db7e926b5958a6f365eb884f76212c2edae1e45d9d7aa25862bc5b3ae9caccc14800ab9ac9de55cb3b6cda5c471c936b5734eb252  0202-clk-tegra124-restore-idle-PLLC-dividers-and-log-CAR-.patch
+7e4baf3b58c81860ab83bb405dfa482056b129180031cc685919c5fbebe7d3427e4dc4cbfb2b649f00bbcba6f4d19ead22098671bbafa1f3ee98cac3c59f2f6d  0203-clk-tegra124-restore-SCLK_BURST_POLICY-and-CLK_SYSTE.patch
+486340b2e173e372ca5c12a37c838d24a2550fda9648c3491db0183b9002f2b63eb1c5a0191cc8c6f6d633dffc37ca9ba397ec30f90784f5f3af7bbaaae045c9  0204-gpu-host1x-grate-save-and-restore-syncpts-across-sus.patch
+784941a5df4c01aaa858dc9f7eb49a93c48555f7fefc15fac3527b8ebf4aaaf9dcfffe065e66f644123b024df4402fd0c232eb412be20b762c0bc48bb20e1814  0205-media-imx179-allow-writable-V4L2_CID_HBLANK-for-ISP-.patch
+ca291d8e2c107eb2e0fc997a6bfd3a4d4edb620ce7d921440f6f40e82d352ba271c97bdd2bfc1355f3f8a23a35a7c50764c6dc1da070c8e41fd017288a9752eb  0206-clk-tegra124-restore-idle-PLLC4-dividers-across-LP0.patch
+1263ce03e0ab76d565c97550b6d340db8ba8a76edccb248f9f53f349b52cb179a7d02145f833f81390af5955e821f01b55919bca28712d09a8d7c8c48252455d  0207-media-tegra-video-set-stock-parity-ISP-defaults-600-.patch
+4fbed4ad9bdd40a1b009bab8968a3d5c21b741ebb12759532fdfaa7a936f023302e7d203d9a796b8971b897d1ff316ecd8a632d51cd95865b1c6d84bfe036916  0208-media-ad5823-retry-VCM-position-write-once-on-EREMOT.patch
+f2e5b5bb3b40701048dae6ab55dc0e914e86b7ce1e08585c8be2cce003621ad940314b8e6279230b4cd56f40f1af984ef331c25937bb4b0071167eccc6e5b9bb  0190-media-tegra-video-tegra124-isp-tone-curve-saturation.patch
+a5ba41a427f9988d1602b41731f8cc7bff79f769e34d76392afcb2bc4756e8afe6b05ed84c6fb92486b0f96342a589a1bec107dad7acd2d84f27e127994a7f75  0191-media-tegra-video-tegra124-auto-exposure-and-white-b.patch
+503319ea9207bc2258111c9b4304211d404686433a7700d0fdac3bd61d00ee0d593974235ff5782ec9f6c7c947b8856dbbaaddf4cf8f91f37b4b86817d1f3e9b  0194-ARM-tegra-mocha-cameras-in-the-packaged-DT-VI-CSI-IS.patch
+3b40c256cbf7979a6d6ee8223ca638802fd1b99a300abb8f6968b7861a42d65f7016d7b3318e3344162ec42629462ec5459753d84cd42bfba3b584d2b802e8cb  0195-media-tegra-video-tegra124-isp-0x054-and-0x0fc-as-th.patch
+5a64a2263d5193b9901e2dd579757f106f8c316504ae4cb9961d08815904380576f95f7af00b8bddc1716cd3b61f044df81e197a863a50c5d4fd473c58c697bc  0196-media-tegra-video-tegra124-any-Bayer-order-through-t.patch
+0b281afadd3dba0348782cf147cc39a938c282b945d1c3dc83402e3393c83d9ca2c5e4594a2e52a61bc1554c19d0758bf68ab3efc2cfdf23ca488a41d21b0320  0209-media-tegra-video-tegra124-isp-per-sensor-CCM-LSC-to.patch
+075a123f9400949c22a01a19dc89a72af4d2a92bb05c4d0c6e1c72487b4a112d1939ca7252bcf0583e3f02d8109bb2a9aa25e84d368d3d640d68c526890aae11  0210-media-tegra-video-tegra124-stable-AWB-with-the-per-s.patch
+a0342f92672b758be5b2a4cbfc0c4196ae4a08df760856a129b263cbcca04eea8dce83b0b3f918d670c3666b863a7c6f654e10fec11358a92a860b74df4fc064  0211-media-tegra-video-tegra124-CCM-strength-AWB-margin-re.patch
+9a9ec6574c9c253a2185f1606b89eb65bb40efb084082a403ce322be2ad521233997a45081ae229fe6849569fdd8a63846f4e3bd29c74c6dd9de80f1134f0ef2  0212-media-tegra-video-tegra124-smooth-AWB-start-from-the.patch
+7a91ca69fb1cae188d97b807574ef00692b2695b9ffefb694c5b6411011ad8051eab6f5cefb91354fe4a8e601b931e4bd81ca2351c460c2c06aca12750643fdd  0213-media-i2c-imx179-full-field-of-view-at-1280x720.patch
+"

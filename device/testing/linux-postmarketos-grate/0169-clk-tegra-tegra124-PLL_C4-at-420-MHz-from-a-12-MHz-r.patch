@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 16:32:02 +0000
+Subject: [PATCH] clk: tegra: tegra124: PLL_C4 at 420 MHz from a 12 MHz
+ reference
+
+The stock camera stack of the Xiaomi Mi Pad 1 (MIUI, kernel 3.10) runs the
+ISP and the VI from PLL_C4 at 420 MHz in every camera mode: PLLC4_BASE
+reads 0x58104601 (M 1, N 70, post divider 2 from the 12 MHz oscillator,
+VCO 840 MHz) and CLK_SOURCE_ISP = CLK_SOURCE_VI = 0xe0000000 (PLL_C4 / 1).
+420 MHz is the lowest ISP/VI level of NVIDIA's Tegra124 core DVFS table.
+
+Add that setting to the PLL_C4 frequency table (only the 600 MHz entries
+exist), so clk_set_rate(pll_c4, 420 MHz) gives exactly the stock VCO.
+
+---
+ drivers/clk/tegra/clk-tegra124.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index f87b8b419..8da4c2bfb 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -340,6 +340,7 @@ static const struct pdiv_map pll12g_ssd_esd_p[] = {
+ };
+ 
+ static struct tegra_clk_pll_freq_table pll_c4_freq_table[] = {
++	{ 12000000, 420000000,  70, 1, 2, 0 },
+ 	{ 12000000, 600000000, 100, 1, 2, 0 },
+ 	{ 13000000, 600000000,  92, 1, 2, 0 }, /* actual: 598.0 MHz */
+ 	{ 16800000, 600000000,  71, 1, 2, 0 }, /* actual: 596.4 MHz */
+-- 
+2.34.1
+

@@ -1,0 +1,99 @@
+From 4bf44cdb3744d745ff8fe193fac434244594d85a Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 16 Dec 2026 18:24:01 +0000
+Subject: [PATCH] ARM: tegra: mocha: LP0 switches for the CPU restart after the
+ warm boot code
+
+On the Mi Pad, LP0 now gets through the warm boot code (its last breadcrumb, Palmas 0x1f = 5), but
+tegra_resume is never reached. A CPU stub in the debug warm boot code that only writes a DRAM marker
+never ran, so the G-cluster CPU does not start. Two switches to isolate this:
+
+- tegra_pm.lp0_pmc bit 6 sets PMC_SCRATCH4 bit 31 for the transition. The warm boot code then powers
+  up and starts the LP cluster (C1NC/CELP) as on the stock kernel, which always enters LP0 from it.
+  This is a debug switch: mainline cannot run on the LP cluster.
+- tegra_pm.lp0_debug bit 2 enters with TLK's LP1 power_state but tegra_resume as the entry. TLK's LP0
+  branch does not fill the TZRAM save block (return address 0x7c011000, stack 0x7c011010) that its
+  warm entry reads; its LP1 branch does.
+
+---
+ arch/arm/mach-tegra/pm.c | 10 +++++++++-
+ drivers/soc/tegra/pmc.c  | 12 +++++++++++-
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 550f422ea..b94dd900b 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -361,6 +361,12 @@ static void *tegra_lp0_iram;
+  */
+ #define TEGRA_LP0_DEBUG_LP1_STATE	BIT(0)
+ #define TEGRA_LP0_DEBUG_NO_SIDE_EFFECT	BIT(1)
++/*
++ * bit 2: TLK's LP1 power_state with tegra_resume as the non-secure entry. TLK's LP0 branch does not
++ * fill its TZRAM save block (0x7c011000: return address, 0x7c011010: stack), which its warm entry
++ * (PMC 0x338, where the warm boot code starts the CPU) reads; its LP1 branch does, from this entry.
++ */
++#define TEGRA_LP0_DEBUG_LP1_STATE_RESUME	BIT(2)
+ static unsigned int tegra_lp0_debug;
+ static u32 __iomem *tegra_lp0_trace;
+ 
+@@ -481,7 +487,9 @@ static int tegra_sleep_core_lp0(unsigned long v2p)
+ 	}
+ 	if (tegra_lp0_trace)
+ 		writel(tegra_lp0_debug, tegra_lp0_trace + 2);
+-	if (tegra_lp0_debug & TEGRA_LP0_DEBUG_LP1_STATE)
++	if (tegra_lp0_debug & TEGRA_LP0_DEBUG_LP1_STATE_RESUME)
++		err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP1);
++	else if (tegra_lp0_debug & TEGRA_LP0_DEBUG_LP1_STATE)
+ 		/* debug: TLK's LP1 path with the PMC set up for LP0 (WB0 starts the CPU) */
+ 		err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume, TEGRA_TLK_PSCI_LP1);
+ 	else
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 8012fb1bb..bef43ae03 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -5435,6 +5435,9 @@ static u32 tegra_pmc_lp0_wb_phys;
+  *  bit 4: clear PMC_SCRATCH43 for the transition (it normally holds the physical address of
+  *         the SE context saved by tegra124-se-lp0 with tegra_pm.lp0_se=1, the default, or the
+  *         bootloader's 0x03afdfxx, which is not an address, with lp0_se=0)
++ *  bit 6: set PMC_SCRATCH4 bit 31 for the transition: the warm boot code then powers up and
++ *         starts the LP cluster (C1NC/CELP) instead of the G cluster, as on the stock kernel,
++ *         which always enters LP0 from the LP cluster (debug: mainline cannot run there)
+  *  bit 5: stock CPU power timers for LP0 (CPUPWRGOOD 0x1770, CPUPWROFF 0xe10, as read at the
+  *         stock LP0 entry) instead of mainline's 32 kHz values (500/300 us = 17/10)
+  */
+@@ -5443,9 +5446,11 @@ static u32 tegra_pmc_lp0_wb_phys;
+ #define LP0_PMC_VENDOR_TIMERS	BIT(2)
+ #define LP0_PMC_CLEAR_SCRATCH43	BIT(4)
+ #define LP0_PMC_STOCK_CPU_TIMERS	BIT(5)
++#define LP0_PMC_LP_CLUSTER_WAKE	BIT(6)
++#define PMC_SCRATCH4_LP0		0x60
+ #define PMC_SCRATCH43		0x22c
+ static unsigned int tegra_pm_lp0_pmc;
+-static u32 tegra_pmc_lp0_saved[5];
++static u32 tegra_pmc_lp0_saved[6];
+ 
+ static bool tegra_pm_lp0;
+ static bool tegra_pmc_lp0_wb_ok;
+@@ -5705,6 +5710,9 @@ void tegra_pmc_lp0_prepare(u32 resume)
+ 	}
+ 	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
+ 		tegra_pmc_32k_writel(0, PMC_SCRATCH43);
++	tegra_pmc_lp0_saved[5] = tegra_pmc_readl(pmc, PMC_SCRATCH4_LP0);
++	if (tegra_pm_lp0_pmc & LP0_PMC_LP_CLUSTER_WAKE)
++		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[5] | BIT(31), PMC_SCRATCH4_LP0);
+ 	pr_info("LP0: lp0_pmc %#x: COREPWRGOOD %#x COREPWROFF %#x CPUPWRGOOD %#x CPUPWROFF %#x SCRATCH43 %#x\n",
+ 		tegra_pm_lp0_pmc,
+ 		tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_COREPWROFF_TIMER),
+@@ -5768,6 +5776,8 @@ void tegra_pmc_lp0_finish(bool entered)
+ 	tegra_pmc_writel(pmc, tegra_pmc_lp0_saved[4], PMC_CPUPWROFF_TIMER);
+ 	if (tegra_pm_lp0_pmc & LP0_PMC_CLEAR_SCRATCH43)
+ 		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[2], PMC_SCRATCH43);
++	if (tegra_pm_lp0_pmc & LP0_PMC_LP_CLUSTER_WAKE)
++		tegra_pmc_32k_writel(tegra_pmc_lp0_saved[5], PMC_SCRATCH4_LP0);
+ 
+ 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
+ 	tegra_pmc_32k_writel(value & ~PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
+-- 
+2.34.1
+

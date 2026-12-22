@@ -1,0 +1,40 @@
+From 91d5bb546d35ae7a0ad83b1993c7503b51ce5b20 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 10 Dec 2026 18:33:04 +0000
+Subject: [PATCH] thermal/drivers/tegra: soctherm: throttle at the hot trip,
+ not at shutdown
+
+tegra_soctherm_set_hwtrips() programs the hardware throttle (throttrip) of each
+sensor group with "temperature", which at that point still holds the
+thermtrip/critical temperature: the hot trip found by get_hot_trip() is only
+used to check that there is one. Since the conversion from get_hot_temp() (which
+returned the hot temperature in the same variable) the SOC_THERM heavy throttle
+fires at the shutdown temperature, i.e. never before the thermal reset:
+
+  thermtrip: will shut down when cpu reaches 103000 mC
+  throttrip: will throttle when cpu reaches 103000 mC
+
+Use the hot trip's temperature, as before. On the Xiaomi Mi Pad 1 (Tegra K1) a
+sustained GPU load heats the die by several degrees per second; without the
+hardware throttle at the 90 C hot trip the polled software cooling alone
+overshot to the 95 C critical trip of the board's TMP451 and rebooted.
+
+---
+ drivers/thermal/tegra/soctherm.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/thermal/tegra/soctherm.c b/drivers/thermal/tegra/soctherm.c
+index f74acf13b..d33a1cdd3 100644
+--- a/drivers/thermal/tegra/soctherm.c
++++ b/drivers/thermal/tegra/soctherm.c
+@@ -764,6 +764,7 @@ static int tegra_soctherm_set_hwtrips(struct device *dev,
+ 			 sg->name);
+ 		return 0;
+ 	}
++	temperature = hot_trip->temperature;
+ 
+ 	for (i = 0; i < THROTTLE_OC1; i++) {
+ 		struct thermal_cooling_device *cdev;
+-- 
+2.34.1
+

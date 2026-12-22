@@ -1,0 +1,29 @@
+From 8064547ed35249dfa0156bdb116f512e11b841ed Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 06:22:22 +0000
+Subject: [PATCH 146/147] ARM: tegra: mocha: fix the battery design energy
+
+energy-full-design-microwatt-hours was 2478000 (2.48 Wh), ten times too
+small for the 6520 mAh cell. The stock bq27520 golden data flash has a
+design energy of 25201 mWh (6500 mAh at 3.877 V nominal); use that.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index a6470921b..248422235 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2805,7 +2805,7 @@ battery: battery-cell {
+ 		device-chemistry = "lithium-ion-polymer";
+ 
+ 		charge-full-design-microamp-hours = <6520000>;
+-		energy-full-design-microwatt-hours = <2478000>;
++		energy-full-design-microwatt-hours = <25201000>;
+ 
+ 		voltage-min-design-microvolt = <4300000>;
+ 		voltage-max-design-microvolt = <4350000>;
+-- 
+2.34.1
+

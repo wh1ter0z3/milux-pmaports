@@ -1,0 +1,56 @@
+From 503fbaac06b95af7647bf366ffca4d5c3625da34 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 19:04:31 +0000
+Subject: [PATCH 93/97] memory: tegra124-emc: run without OPPs if they can't be
+ set up
+
+A failure to set up the EMC OPP table failed the EMC probe, and with it
+the interconnect provider that the display controllers and the GPU wait
+for. Keep the EMC with plain clock rate changes instead, and veto core
+DVFS, since the EMC can't vote for its core voltage then.
+
+---
+ drivers/memory/tegra/tegra124-emc.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 555a6c753..1bce3fc5e 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -24,6 +24,7 @@
+ #include <linux/string.h>
+ 
+ #include <soc/tegra/fuse.h>
++#include <soc/tegra/pmc.h>
+ #include <soc/tegra/mc.h>
+ 
+ #include "mc.h"
+@@ -1389,8 +1390,24 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 				     "failed to get EMC clock\n");
+ 
+ 	err = tegra124_emc_opp_table_init(emc);
+-	if (err)
++	if (err == -EPROBE_DEFER)
+ 		return err;
++	if (err) {
++		/*
++		 * Run the memory without OPPs (plain clock rate changes) rather
++		 * than not at all, and keep the nominal core voltage, since the
++		 * EMC can't vote for its voltage then.
++		 */
++		const char *clk_names[] = { NULL, NULL };
++		struct dev_pm_opp_config config = { .clk_names = clk_names };
++
++		tegra_pmc_core_dvfs_veto(&pdev->dev, err);
++
++		err = devm_pm_opp_set_config(&pdev->dev, &config);
++		if (err < 0)
++			return dev_err_probe(&pdev->dev, err,
++					     "failed to set OPP clock\n");
++	}
+ 
+ 	tegra_emc_rate_requests_init(&emc->reqs, &pdev->dev);
+ 
+-- 
+2.34.1
+

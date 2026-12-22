@@ -1,0 +1,24 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau/winsys: write-combined push buffers without VRAM
+
+On devices without VRAM (Tegra) push buffers live in system memory and the CPU writes them through a cached
+mapping, so the kernel cleans the CPU cache over the whole 512 KiB buffer on every submission (it cannot tell
+which part was written): most of a ~90 us pushbuf ioctl on a Tegra K1. Commands are written sequentially and
+never read back, so allocate them coherent (write-combined) there; the kernel then skips the cache maintenance.
+
+---
+--- a/src/gallium/winsys/nouveau/drm/nouveau.c	2026-12-10 17:49:30.836809876 +0000
++++ b/src/gallium/winsys/nouveau/drm/nouveau.c	2026-12-10 17:49:30.852810190 +0000
+@@ -1596,6 +1596,12 @@
+       nvpb->type   = NOUVEAU_BO_VRAM;
+    }
+    nvpb->type |= NOUVEAU_BO_MAP;
++   /* Without VRAM (Tegra) push buffers are system memory the CPU writes through a cached mapping, so the kernel
++    * has to clean the CPU cache over the whole buffer (512 KiB) on every submission: ~70 % of a ~90 us pushbuf
++    * ioctl on a Tegra K1. Commands are written sequentially and never read back, so map them write-combined.
++    */
++   if (!client->device->vram_size)
++      nvpb->type |= NOUVEAU_BO_COHERENT;
+ 
+    for (nvpb->bo_nr = 0; nvpb->bo_nr < nr; nvpb->bo_nr++) {
+       ret = nouveau_bo_new(client->device, nvpb->type, 0, size, NULL, &nvpb->bos[nvpb->bo_nr]);

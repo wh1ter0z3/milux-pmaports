@@ -1,0 +1,132 @@
+From f3c352f21188697d3ce052ac211bb076041af283 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 17 Dec 2026 06:09:21 +0000
+Subject: [PATCH] drm/nouveau: tegra: LP0 GPU re-init without re-registering,
+ defined off state
+
+0178's LP0 re-init (nouveau_do_resume()) ran gk20a_clk_init() again. That also re-registered the
+devfreq device and its OPP table: "duplicate OPPs", "devfreq device already exists", clk init -22,
+and the resume failed, with the GPU then hanging the bus a few seconds later.
+
+- gk20a/gm20b clk init: register devfreq and its OPPs only once; a later init only redoes the HW
+  (IDDQ off, GPC2CLK_OUT, slide setup, GPCPLL at the lowest pstate).
+- Before LP0, after saving the state, put the GPU into a defined off state with
+  nvkm_device_tegra_railgate(true): in reset, clamped (PMC GPU_RG_CNTRL), clocks stopped; vdd_gpu
+  stays always-on. Resume powers it up in nvkm_device_tegra_power_up()'s order (rail, gpu/ref/pwr
+  clocks, reset asserted, clamps removed, reset released), then re-initialises it.
+- If the re-init fails, leave the GPU idle: devfreq stays suspended, so no pstate work touches it.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c         | 27 ++++++++++++++++++-
+ drivers/gpu/drm/nouveau/nouveau_platform.c    |  7 +++--
+ .../gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c   |  9 ++++---
+ .../gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c   |  9 ++++---
+ 4 files changed, 43 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index e56271454..de92c060e 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -1252,15 +1252,40 @@ nouveau_pmops_runtime_resume(struct device *dev)
+ }
+ 
+ /* Tegra LP0 without rail gating: full save and re-init (system suspend semantics) */
++/*
++ * LP0 resets the GPU behind nouveau's back (its CAR clock and reset are in the core domain, which LP0
++ * powers off). Save the state, then put the GPU into a defined off state before LP0: held in reset,
++ * outputs clamped (PMC GPU_RG_CNTRL), clocks stopped; vdd_gpu stays up (always-on). On resume power
++ * it up in the order of nvkm_device_tegra_power_up() (rail, gpu/ref/pwr clocks, reset asserted,
++ * clamps removed, reset released) and re-initialise it.
++ */
+ int
+ nouveau_platform_lp0_suspend(struct nouveau_drm *drm)
+ {
+-	return nouveau_do_suspend(drm, false);
++	int ret;
++
++	ret = nouveau_do_suspend(drm, false);
++	if (ret)
++		return ret;
++
++	ret = nvkm_device_tegra_railgate(drm->nvkm, true);
++	if (ret) {
++		NV_ERROR(drm, "LP0: GPU power-down: %d\n", ret);
++		nouveau_do_resume(drm, false);
++	}
++	return ret;
+ }
+ 
+ int
+ nouveau_platform_lp0_resume(struct nouveau_drm *drm)
+ {
++	int ret;
++
++	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
++	if (ret) {
++		NV_ERROR(drm, "LP0: GPU power-up: %d\n", ret);
++		return ret;
++	}
+ 	return nouveau_do_resume(drm, false);
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 9b0fe860c..85dbf5347 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -125,8 +125,11 @@ static int __maybe_unused nouveau_platform_resume(struct device *dev)
+ 
+ 		nouveau_platform_lp0_saved = false;
+ 		ret = nouveau_platform_lp0_resume(drm);
+-		if (ret)
+-			dev_err(dev, "LP0: GPU re-init failed: %d\n", ret);
++		if (ret) {
++			/* keep a GPU that did not come back idle: no devfreq polling, no pstate work */
++			dev_err(dev, "LP0: GPU re-init failed: %d, GPU left idle\n", ret);
++			return 0;
++		}
+ 	} else if (nouveau_platform_lp0_gated) {
+ 		int ret;
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+index b1197fa70..b24b6406d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a.c
+@@ -590,9 +590,12 @@ gk20a_clk_init(struct nvkm_clk *base)
+ 		return ret;
+ 	}
+ 
+-	ret = gk20a_devfreq_init(base, &clk->devfreq);
+-	if (ret)
+-		return ret;
++	/* devfreq and its OPP table are registered once; an init after resume only redoes the HW */
++	if (!clk->devfreq) {
++		ret = gk20a_devfreq_init(base, &clk->devfreq);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c
+index 73d696dbb..0c8b5d725 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gm20b.c
+@@ -870,9 +870,12 @@ gm20b_clk_init(struct nvkm_clk *base)
+ 		return ret;
+ 	}
+ 
+-	ret = gk20a_devfreq_init(base, &clk->devfreq);
+-	if (ret)
+-		return ret;
++	/* devfreq and its OPP table are registered once; an init after resume only redoes the HW */
++	if (!clk->devfreq) {
++		ret = gk20a_devfreq_init(base, &clk->devfreq);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return 0;
+ }
+-- 
+2.34.1
+

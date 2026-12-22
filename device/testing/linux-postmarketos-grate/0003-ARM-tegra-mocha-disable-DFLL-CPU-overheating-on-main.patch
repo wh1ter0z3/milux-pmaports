@@ -1,0 +1,28 @@
+From 1ea96d67d16373f4a226c65ecc3a55fcf2f2f9f2 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 8 Dec 2026 15:05:42 +0530
+Subject: [PATCH 3/8] ARM: tegra: mocha: disable DFLL (CPU overheating on
+ mainline)
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index f19946243..0fd2acd76 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2441,7 +2441,9 @@ sdmmc4: mmc@700b0600 {
+ 
+ 	/* CPU DFLL clock */
+ 	clock@70110000 {
+-		status = "okay";
++		/* DFLL off for now: on mainline the CPU ran ~40 C hotter than Android (91 C idle, thermal trips), and
++		 * mocha-moze found its Palmas I2C voltage alignment wrong. CPU stays at the bootloader's PLLX rate. */
++		status = "disabled";
+ 		vdd-cpu-supply = <&vdd_cpu>;
+ 		nvidia,i2c-fs-rate = <400000>;
+ 	};
+-- 
+2.53.0
+

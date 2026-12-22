@@ -1,0 +1,33 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] tegra: close the Tegra DRM handle of scanout resources
+
+tegra_screen_import_resource() imports every scanout resource into Tegra
+DRM with drmPrimeFDToHandle(), but tegra_screen_resource_destroy() never
+closes that handle. The GEM object, its dma-buf and the memory behind it
+then stay alive until the screen's fd is closed, so a compositor leaks
+every scanout, screencopy and thumbnail buffer it allocates (on a Mi Pad 1
+running phoc: 201 dma-bufs / 954 MB after a few minutes of screenshots,
+until the OOM killer stepped in).
+
+---
+diff --git a/src/gallium/drivers/tegra/tegra_screen.c b/src/gallium/drivers/tegra/tegra_screen.c
+index 38f7fd0c9..bca1ce92f 100644
+--- a/src/gallium/drivers/tegra/tegra_screen.c
++++ b/src/gallium/drivers/tegra/tegra_screen.c
+@@ -318,6 +318,16 @@ tegra_screen_resource_destroy(struct pipe_screen *pscreen,
+                               struct pipe_resource *presource)
+ {
+    struct tegra_resource *resource = to_tegra_resource(presource);
++   struct tegra_screen *screen = to_tegra_screen(pscreen);
++
++   /*
++    * Scanout buffers were imported into Tegra DRM. Release that handle too, or
++    * the GEM object (and the dma-buf and memory behind it) stays alive until
++    * the screen is destroyed: a compositor leaks every scanout, screencopy and
++    * thumbnail buffer it ever allocated.
++    */
++   if (resource->handle)
++      drmCloseBufferHandle(screen->fd, resource->handle);
+ 
+    /* adjust private reference count */
+    p_atomic_add(&resource->gpu->reference.count, -resource->refcount);

@@ -1,0 +1,131 @@
+diff --git a/arch/arm/mach-tegra/board.c b/arch/arm/mach-tegra/board.c
+index 4835824f..26ddb426 100644
+--- a/arch/arm/mach-tegra/board.c
++++ b/arch/arm/mach-tegra/board.c
+@@ -47,11 +47,15 @@ enum {
+ 
+ static bool from_spl __section(".data");
+ 
++/* r2 from the bootloader that started U-Boot (ATAG list or FDT), see tegra_prev_bl_ram_size() */
++ulong tegra_prev_bl_r2 __section(".data");
++
+ #ifndef CONFIG_XPL_BUILD
+ void save_boot_params(unsigned long r0, unsigned long r1, unsigned long r2,
+ 		      unsigned long r3)
+ {
+ 	from_spl = r0 != UBOOT_NOT_LOADED_FROM_SPL;
++	tegra_prev_bl_r2 = r2;
+ 
+ 	/*
+ 	 * The logic for this is somewhat indirect. The purpose of the marker
+diff --git a/arch/arm/mach-tegra/board2.c b/arch/arm/mach-tegra/board2.c
+index 396851c5..e13f5bc3 100644
+--- a/arch/arm/mach-tegra/board2.c
++++ b/arch/arm/mach-tegra/board2.c
+@@ -11,6 +11,9 @@
+ #include <errno.h>
+ #include <init.h>
+ #include <log.h>
++#include <linux/libfdt.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
+ #include <ns16550.h>
+ #include <power/regulator.h>
+ #include <usb.h>
+@@ -329,6 +332,76 @@ static ulong carveout_size(void)
+ #endif
+ }
+ 
++extern ulong tegra_prev_bl_r2;
++
++#define ATAG_CORE	0x54410001
++#define ATAG_MEM	0x54410002
++#define ATAG_CMDLINE	0x54410009
++
++/* "mem=<size>[@<start>]" of a kernel command line, if it describes RAM from the start of DRAM */
++static ulong cmdline_ram_size(const char *s, ulong len)
++{
++	const char *p, *end = s + len;
++	char *e;
++	ulong size, start;
++
++	for (p = s; p + 4 < end && *p; p++) {
++		if ((p != s && p[-1] != ' ') || strncmp(p, "mem=", 4))
++			continue;
++		size = ustrtoul(p + 4, &e, 0);
++		start = CFG_SYS_SDRAM_BASE;
++		if (*e == '@')
++			start = ustrtoul(e + 1, &e, 0);
++		return start == CFG_SYS_SDRAM_BASE ? size : 0;
++	}
++
++	return 0;
++}
++
++/*
++ * A chainloading bootloader may keep the top of RAM for itself. The Xiaomi Mi Pad's stock bootloader puts
++ * the trusted OS and the TSEC carveout there and gives the kernel "mem=2006M@2048M" in the ATAGs it passes
++ * in r2; where those carveouts sit depends on the bootloader version. Return that size (0 when there is
++ * none), so U-Boot neither relocates into the carveouts nor gives them to the next kernel in /memory.
++ */
++static ulong tegra_prev_bl_ram_size(void)
++{
++	ulong r2 = tegra_prev_bl_r2, mem = 0;
++	const u32 *tag;
++	int n;
++
++	if (!IS_ENABLED(CONFIG_ARM) || IS_ENABLED(CONFIG_ARM64) || (r2 & 3) ||
++	    r2 < CFG_SYS_SDRAM_BASE || r2 >= CFG_SYS_SDRAM_BASE + SZ_256M)
++		return 0;
++
++	tag = (const u32 *)r2;
++	if (fdt_magic(tag) == FDT_MAGIC) {
++		const char *args;
++		int node, len;
++
++		if (fdt_check_header(tag))
++			return 0;
++		node = fdt_path_offset(tag, "/chosen");
++		args = node < 0 ? NULL : fdt_getprop(tag, node, "bootargs", &len);
++		return args ? cmdline_ram_size(args, len) : 0;
++	}
++
++	if (tag[0] < 2 || tag[1] != ATAG_CORE)
++		return 0;
++	for (n = 0; n < 64 && tag[0] >= 2 && tag[0] < SZ_16K; n++, tag += tag[0]) {
++		if (tag[1] == ATAG_CMDLINE) {
++			ulong size = cmdline_ram_size((const char *)&tag[2], (tag[0] - 2) * 4);
++
++			if (size)
++				return size;
++		} else if (tag[1] == ATAG_MEM && tag[0] >= 4 && tag[3] == CFG_SYS_SDRAM_BASE) {
++			mem = tag[2];
++		}
++	}
++
++	return mem;
++}
++
+ /*
+  * Determine the amount of usable RAM below 4GiB, taking into account any
+  * carve-out that may be assigned.
+@@ -337,6 +410,7 @@ static ulong usable_ram_size_below_4g(void)
+ {
+ 	ulong total_size_below_4g;
+ 	ulong usable_size_below_4g;
++	ulong prev_size;
+ 
+ 	/*
+ 	 * The total size of RAM below 4GiB is the lesser address of:
+@@ -351,6 +425,11 @@ static ulong usable_ram_size_below_4g(void)
+ 	/* Calculate usable RAM by subtracting out any carve-out size */
+ 	usable_size_below_4g = total_size_below_4g - carveout_size();
+ 
++	/* RAM the previous bootloader keeps for itself (at least 256 MiB must remain) */
++	prev_size = tegra_prev_bl_ram_size();
++	if (prev_size >= SZ_256M && prev_size < usable_size_below_4g)
++		usable_size_below_4g = prev_size;
++
+ 	return usable_size_below_4g;
+ }
+ 

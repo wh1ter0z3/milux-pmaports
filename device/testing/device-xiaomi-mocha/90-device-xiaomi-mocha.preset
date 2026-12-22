@@ -1,0 +1,4 @@
+enable mocha-power.service
+enable mocha-powercap.service
+enable mocha-charger.service
+enable mocha-btaddr.service

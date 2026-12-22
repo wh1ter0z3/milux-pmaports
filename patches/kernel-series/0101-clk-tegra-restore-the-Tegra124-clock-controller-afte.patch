@@ -1,0 +1,246 @@
+From ff947e75f002982c06ba3461a6df4b9617f950cf Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 14 Dec 2026 12:00:43 +0000
+Subject: [PATCH 101/106] clk: tegra: restore the Tegra124 clock controller
+ after LP0
+
+LP0 powers the clock controller down. As Tegra210 does for SC7: save the clock framework state
+(clk_save_context) and the enable/reset registers, and afterwards turn the saved enables on,
+restore PLLs, muxes and dividers (clk_restore_context), then the enables and resets. PLLX, PLLC,
+PLLC2/3, PLLRE and PLLU (Tegra114+ types) get restore_context ops that use their own rate and
+enable ops. PLLM and the EMC clock are left to the boot ROM; their registers are compared before
+and after (tegra_cpu_car_ops.lp0_resume returns false if they changed).
+
+---
+ drivers/clk/tegra/clk-pll.c      | 49 ++++++++++++++++++++++++++++++
+ drivers/clk/tegra/clk-tegra124.c | 52 ++++++++++++++++++++++++++++++++
+ drivers/clk/tegra/clk.c          | 11 +++++++
+ drivers/clk/tegra/clk.h          |  1 +
+ include/linux/clk/tegra.h        |  6 ++++
+ 5 files changed, 119 insertions(+)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index adfb74f11..9025a3368 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -2009,6 +2009,51 @@ struct clk *tegra_clk_register_pllu(const char *name, const char *parent_name,
+ 	defined(CONFIG_ARCH_TEGRA_124_SOC) || \
+ 	defined(CONFIG_ARCH_TEGRA_132_SOC) || \
+ 	defined(CONFIG_ARCH_TEGRA_210_SOC)
++/*
++ * Restore after the PLL lost its state (Tegra124 LP0), through the PLL type's own rate and enable
++ * ops: tegra_clk_pll_restore_context() programs it the generic way.
++ */
++static void clk_pll_restore_context_ops(struct clk_hw *hw,
++					int (*set_rate)(struct clk_hw *, unsigned long, unsigned long),
++					int (*enable)(struct clk_hw *),
++					void (*disable)(struct clk_hw *))
++{
++	struct clk_hw *parent = clk_hw_get_parent(hw);
++	unsigned long parent_rate = clk_hw_get_rate(parent);
++	unsigned long rate = clk_hw_get_rate(hw);
++
++	if (clk_pll_is_enabled(hw))
++		return;
++
++	if (set_rate)
++		set_rate(hw, rate, parent_rate);
++
++	if (__clk_get_enable_count(hw->clk))
++		enable(hw);
++	else
++		disable(hw);
++}
++
++static void clk_pllxc_restore_context(struct clk_hw *hw)
++{
++	clk_pll_restore_context_ops(hw, clk_pllxc_set_rate, clk_pll_enable, clk_pll_disable);
++}
++
++static void clk_pllc_restore_context(struct clk_hw *hw)
++{
++	clk_pll_restore_context_ops(hw, clk_pllc_set_rate, clk_pllc_enable, clk_pllc_disable);
++}
++
++static void clk_pllre_restore_context(struct clk_hw *hw)
++{
++	clk_pll_restore_context_ops(hw, clk_pllre_set_rate, clk_pll_enable, clk_pll_disable);
++}
++
++static void clk_pllu_tegra114_restore_context(struct clk_hw *hw)
++{
++	clk_pll_restore_context_ops(hw, NULL, clk_pllu_tegra114_enable, clk_pll_disable);
++}
++
+ static const struct clk_ops tegra_clk_pllxc_ops = {
+ 	.is_enabled = clk_pll_is_enabled,
+ 	.enable = clk_pll_enable,
+@@ -2016,6 +2061,7 @@ static const struct clk_ops tegra_clk_pllxc_ops = {
+ 	.recalc_rate = clk_pll_recalc_rate,
+ 	.determine_rate = clk_pll_ramp_determine_rate,
+ 	.set_rate = clk_pllxc_set_rate,
++	.restore_context = clk_pllxc_restore_context,
+ };
+ 
+ static const struct clk_ops tegra_clk_pllc_ops = {
+@@ -2025,6 +2071,7 @@ static const struct clk_ops tegra_clk_pllc_ops = {
+ 	.recalc_rate = clk_pll_recalc_rate,
+ 	.determine_rate = clk_pll_ramp_determine_rate,
+ 	.set_rate = clk_pllc_set_rate,
++	.restore_context = clk_pllc_restore_context,
+ };
+ 
+ static const struct clk_ops tegra_clk_pllre_ops = {
+@@ -2034,6 +2081,7 @@ static const struct clk_ops tegra_clk_pllre_ops = {
+ 	.recalc_rate = clk_pllre_recalc_rate,
+ 	.determine_rate = clk_pllre_determine_rate,
+ 	.set_rate = clk_pllre_set_rate,
++	.restore_context = clk_pllre_restore_context,
+ };
+ 
+ static const struct clk_ops tegra_clk_plle_tegra114_ops = {
+@@ -2048,6 +2096,7 @@ static const struct clk_ops tegra_clk_pllu_tegra114_ops = {
+ 	.enable = clk_pllu_tegra114_enable,
+ 	.disable = clk_pll_disable,
+ 	.recalc_rate = clk_pll_recalc_rate,
++	.restore_context = clk_pllu_tegra114_restore_context,
+ };
+ 
+ struct clk *tegra_clk_register_pllxc(const char *name, const char *parent_name,
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 6c46592d7..0a6ab88e0 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/io.h>
++#include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/clkdev.h>
+ #include <linux/of.h>
+@@ -1273,12 +1274,63 @@ static void tegra124_cpu_clock_resume(void)
+ }
+ #endif
+ 
++#ifdef CONFIG_PM_SLEEP
++/*
++ * LP0 (Mi Pad, through its secure monitor): the clock controller loses all of its state. The
++ * boot ROM brings PLLM and the EMC clock back from the BCT and the warm boot code sets up PLLP;
++ * everything else is restored from the clock framework's state, as Tegra210 does for SC7.
++ */
++static u32 tegra124_lp0_emc_src, tegra124_lp0_pllm_base;
++static u32 tegra124_lp0_spare_reg, tegra124_lp0_misc_clk_enb, tegra124_lp0_clk_mask_arm;
++
++#define TEGRA124_SPARE_REG0	0x55c
++#define TEGRA124_MISC_CLK_ENB	0x48
++#define TEGRA124_CLK_MASK_ARM	0x44
++
++static void tegra124_clk_lp0_suspend(void)
++{
++	clk_save_context();
++	tegra_clk_periph_suspend();
++
++	tegra124_lp0_spare_reg = readl_relaxed(clk_base + TEGRA124_SPARE_REG0);
++	tegra124_lp0_misc_clk_enb = readl_relaxed(clk_base + TEGRA124_MISC_CLK_ENB);
++	tegra124_lp0_clk_mask_arm = readl_relaxed(clk_base + TEGRA124_CLK_MASK_ARM);
++	tegra124_lp0_emc_src = readl_relaxed(clk_base + CLK_SOURCE_EMC);
++	tegra124_lp0_pllm_base = readl_relaxed(clk_base + PLLM_BASE);
++}
++
++static bool tegra124_clk_lp0_resume(void)
++{
++	u32 emc_src = readl_relaxed(clk_base + CLK_SOURCE_EMC);
++	u32 pllm_base = readl_relaxed(clk_base + PLLM_BASE);
++	bool emc_ok = emc_src == tegra124_lp0_emc_src &&
++		      (pllm_base & ~BIT(31)) == (tegra124_lp0_pllm_base & ~BIT(31));
++
++	pr_info("LP0: EMC source %#x -> %#x, PLLM %#x -> %#x%s\n",
++		tegra124_lp0_emc_src, emc_src, tegra124_lp0_pllm_base, pllm_base,
++		emc_ok ? "" : " (changed)");
++
++	writel_relaxed(tegra124_lp0_spare_reg, clk_base + TEGRA124_SPARE_REG0);
++	writel_relaxed(tegra124_lp0_misc_clk_enb, clk_base + TEGRA124_MISC_CLK_ENB);
++	writel_relaxed(tegra124_lp0_clk_mask_arm, clk_base + TEGRA124_CLK_MASK_ARM);
++
++	/* clocks on before their sources and dividers change, then PLLs and rates, then resets */
++	tegra_clk_periph_resume_enables();
++	clk_restore_context();
++	tegra_clk_periph_resume();
++
++	return emc_ok;
++}
++#endif
++
+ static struct tegra_cpu_car_ops tegra124_cpu_car_ops = {
+ 	.wait_for_reset	= tegra124_wait_cpu_in_reset,
+ 	.disable_clock	= tegra124_disable_cpu_clock,
+ #ifdef CONFIG_PM_SLEEP
+ 	.suspend	= tegra124_cpu_clock_suspend,
+ 	.resume		= tegra124_cpu_clock_resume,
++	.lp0_suspend	= tegra124_clk_lp0_suspend,
++	.lp0_resume	= tegra124_clk_lp0_resume,
+ #endif
+ };
+ 
+diff --git a/drivers/clk/tegra/clk.c b/drivers/clk/tegra/clk.c
+index 786554222..001716f85 100644
+--- a/drivers/clk/tegra/clk.c
++++ b/drivers/clk/tegra/clk.c
+@@ -188,6 +188,17 @@ void tegra_clk_periph_suspend(void)
+ 			readl_relaxed(clk_base + periph_regs[i].rst_reg);
+ }
+ 
++/* only the saved clock enables, so that sources are switched with the clocks running */
++void tegra_clk_periph_resume_enables(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < periph_banks; i++)
++		writel_relaxed(periph_state_ctx[i], clk_base + periph_regs[i].enb_reg);
++
++	fence_udelay(2, clk_base);
++}
++
+ void tegra_clk_periph_resume(void)
+ {
+ 	unsigned int i, idx;
+diff --git a/drivers/clk/tegra/clk.h b/drivers/clk/tegra/clk.h
+index 73efd2ff3..3bba98e44 100644
+--- a/drivers/clk/tegra/clk.h
++++ b/drivers/clk/tegra/clk.h
+@@ -909,6 +909,7 @@ void tegra_clk_osc_resume(void __iomem *clk_base);
+ void tegra_clk_set_pllp_out_cpu(bool enable);
+ void tegra_clk_periph_suspend(void);
+ void tegra_clk_periph_resume(void);
++void tegra_clk_periph_resume_enables(void);
+ 
+ 
+ /* Combined read fence with delay */
+diff --git a/include/linux/clk/tegra.h b/include/linux/clk/tegra.h
+index 3650e926e..3ece0d099 100644
+--- a/include/linux/clk/tegra.h
++++ b/include/linux/clk/tegra.h
+@@ -28,6 +28,10 @@
+  *	save the clock settings when CPU go into low-power state
+  * resume:
+  *	restore the clock settings when CPU exit low-power state
++ * lp0_suspend:
++ *	save the whole clock controller before the SoC is powered down (LP0)
++ * lp0_resume:
++ *	restore it after LP0; returns false if the EMC clock came back changed
+  */
+ struct tegra_cpu_car_ops {
+ 	void (*wait_for_reset)(u32 cpu);
+@@ -39,6 +43,8 @@ struct tegra_cpu_car_ops {
+ 	bool (*rail_off_ready)(void);
+ 	void (*suspend)(void);
+ 	void (*resume)(void);
++	void (*lp0_suspend)(void);
++	bool (*lp0_resume)(void);
+ #endif
+ };
+ 
+-- 
+2.34.1
+

@@ -1,0 +1,92 @@
+From 1cfdc4e717722276828e6cf2caf054d2ed3153a3 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 22 Dec 2026 04:53:14 +0000
+Subject: [PATCH] media: imx179: allow writable V4L2_CID_HBLANK for ISP line
+ pacing
+
+IMX179 runs at 259.2 Mpix/s with a fixed 3440 px line (only ~4.35 ISP
+clocks/px at 1280x720 and 420 MHz ISP clock), causing CSI parser
+overflow (PP status 0x41b4/7) during Tegra124 ISP-B warm-up because
+tegra124_isp_pace_source() skips read-only V4L2_CID_HBLANK.
+
+Make V4L2_CID_HBLANK writable up to IMX179_LINE_LENGTH_MAX (0xffff) and
+program IMX179_REG_LINE_LENGTH (0x0342), and raise default
+isp_clk_per_px/isp_frame_clk_per_px to 40 (r182 sweep: 33 overflowed
+after LP0, 40/48/56 passed cleanly).
+---
+ drivers/media/i2c/imx179.c                   | 15 ++++++++++-----
+ drivers/staging/media/tegra-video/tegra124.c |  4 ++--
+ 2 files changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/i2c/imx179.c b/drivers/media/i2c/imx179.c
+index a0f44c944..ef62cd040 100644
+--- a/drivers/media/i2c/imx179.c
++++ b/drivers/media/i2c/imx179.c
+@@ -73,6 +73,7 @@
+ #define IMX179_FRAME_LENGTH_MAX		0xffff
+ #define IMX179_REG_LINE_LENGTH		CCI_REG16(0x0342)
+ #define IMX179_LINE_LENGTH		3440
++#define IMX179_LINE_LENGTH_MAX		0xffff
+ 
+ #define IMX179_REG_X_ADDR_START		CCI_REG16(0x0344)
+ #define IMX179_REG_Y_ADDR_START		CCI_REG16(0x0346)
+@@ -292,7 +293,10 @@ static void imx179_update_blank_ranges(struct imx179 *imx179)
+ 	u32 hblank = IMX179_LINE_LENGTH - mode->width;
+ 	u32 vblank_min = mode->frame_length - mode->height;
+ 
+-	__v4l2_ctrl_modify_range(imx179->hblank, hblank, hblank, 1, hblank);
++	__v4l2_ctrl_modify_range(imx179->hblank, hblank,
++				 IMX179_LINE_LENGTH_MAX - mode->width, 1,
++				 hblank);
++	__v4l2_ctrl_s_ctrl(imx179->hblank, hblank);
+ 	__v4l2_ctrl_modify_range(imx179->vblank, vblank_min,
+ 				 IMX179_FRAME_LENGTH_MAX - mode->height, 1,
+ 				 vblank_min);
+@@ -339,7 +343,8 @@ static int imx179_set_ctrl(struct v4l2_ctrl *ctrl)
+ 			  mode->height + ctrl->val, &ret);
+ 		break;
+ 	case V4L2_CID_HBLANK:
+-		/* read-only: fixed line length */
++		cci_write(imx179->regmap, IMX179_REG_LINE_LENGTH,
++			  mode->width + ctrl->val, &ret);
+ 		break;
+ 	case V4L2_CID_HFLIP:
+ 	case V4L2_CID_VFLIP:
+@@ -392,9 +397,9 @@ static int imx179_init_controls(struct imx179 *imx179)
+ 		imx179->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+ 	imx179->hblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_HBLANK,
+-					   hblank, hblank, 1, hblank);
+-	if (imx179->hblank)
+-		imx179->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++					   hblank,
++					   IMX179_LINE_LENGTH_MAX - mode->width,
++					   1, hblank);
+ 
+ 	imx179->vblank = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VBLANK, vblank,
+ 					   IMX179_FRAME_LENGTH_MAX - mode->height,
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index 60ff3b7e5..2dce3a56b 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -186,7 +186,7 @@ MODULE_PARM_DESC(pp_stock,
+  * about 33 of its clocks per pixel of a line. Before streaming through the
+  * ISP, stretch the sensor's line (HBLANK) to fit.
+  */
+-static uint isp_clk_per_px = 33;
++static uint isp_clk_per_px = 40;
+ /*
+  * The VI/ISP need some lines between frames: at 1280 wide 4 failed and 16
+  * works, at 2592 16 failed and 40 works. 0 = max(16, width / 64).
+@@ -201,7 +201,7 @@ static uint isp_clk_per_px = 33;
+  * pixel (N > 0, at least the sensor's minimum line; N = isp_clk_per_px keeps
+  * the warm-up pacing).
+  */
+-static uint isp_frame_clk_per_px;
++static uint isp_frame_clk_per_px = 40;
+ module_param(isp_frame_clk_per_px, uint, 0644);
+ MODULE_PARM_DESC(isp_frame_clk_per_px,
+ 		 "Tegra124 ISP: line budget after the warm-ups, ISP clocks per pixel (0 = the sensor's own line, default)");
+-- 
+2.34.1
+

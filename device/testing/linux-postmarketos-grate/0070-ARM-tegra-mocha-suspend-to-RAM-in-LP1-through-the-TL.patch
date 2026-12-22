@@ -1,0 +1,205 @@
+From e48e079cc891eba45018091cff99bd4f6b9dbd1c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 09:29:58 +0000
+Subject: [PATCH] ARM: tegra: mocha: suspend to RAM in LP1 through the TLK
+ secure monitor
+
+Only s2idle was available: the newer (PSCI 0.2) TLK locks the CPU reset vector, so mainline's LP1
+path, which halts CPU0 from the kernel and expects the reset vector to come back to the IRAM reset
+handler, cannot work under it, and PSCI 0.2 has no SYSTEM_SUSPEND.
+
+The TLK implements LP1 for the vendor kernel. Disassembling its PSCI CPU_SUSPEND (psci_t124.c in the
+TOS image) shows the protocol:
+
+- power_state 0x01010002 (StateID 2, power down, cluster): TLK saves its state, copies its LP1
+  resume code to TZRAM (0x7c012000) and points the reset vector there, cleans and turns off the
+  caches, then enters the vector x2 of SIP 0x82000013 non-secure, with the MMU off and
+  r4-r7 = PMC, CAR, flow controller, TMRUS. That is exactly how tegra30_sleep_core_finish enters
+  tegra30_tear_down_core in IRAM.
+- After the wake, its TZRAM code restores the secure CPU state and the GIC groups, switches CCLK and
+  SCLK to CLK_M, puts its reset vector back and returns non-secure to the CPU_SUSPEND entry point:
+  the IRAM reset handler, which sees the LP1 flag and runs tegra30_lp1_reset (PLLs, SDRAM out of
+  self-refresh) and tegra_resume.
+- 0x00010003 (LP1 with the memory clock stopped, idle only) uses x1; LP0 (0x01010001) uses x2 too.
+
+So:
+- reset.c registers the IRAM copy of tegra30_tear_down_core (TEGRA_IRAM_LPx_RESUME_AREA) as x2 in
+  place of the reset handler (x1 keeps the reset handler; C7 only needs one of them set), and records
+  the reset handler as the LP1 resume address.
+- pm.c: with the TLK, tegra_sleep_core() calls tegra30_sleep_core_tlk(), which cleans and disables
+  the D-cache, leaves coherency and issues CPU_SUSPEND(0x01010002, reset handler). If TLK refuses,
+  it turns the cache and coherency back on and the suspend is aborted.
+- DT: nvidia,suspend-mode = <1>. The PMC timings already match the vendor board file (CPU 500/300
+  us); CPU_PWR_REQ drives the Palmas SMPS123 ENABLE1 roof/floor control (ti,roof-floor = <1>).
+
+Wake sources (power key, Palmas RTC and VBUS, bq24192 interrupt, Tegra RTC) already request IRQ wake;
+in LP1 they wake through the legacy interrupt controller and the flow controller.
+
+Untested on the device.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts |  6 +++
+ arch/arm/mach-tegra/pm.c                      |  8 ++++
+ arch/arm/mach-tegra/reset.c                   | 22 ++++++++---
+ arch/arm/mach-tegra/sleep-tegra30.S           | 37 +++++++++++++++++++
+ arch/arm/mach-tegra/sleep.h                   |  6 +++
+ 5 files changed, 74 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index b6fae630b..233377c32 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1619,6 +1619,12 @@ rtc {
+ 	};
+ 
+ 	pmc@7000e400 {
++		/*
++		 * LP1 (CPU rail off through CPU_PWR_REQ = Palmas ENABLE1, DRAM in self-refresh), entered
++		 * through TLK's PSCI CPU_SUSPEND (arch/arm/mach-tegra/pm.c). The vendor kernel used LP0;
++		 * mainline caps 32-bit Tegra at LP1. CPU timers match the vendor's (500/300 us).
++		 */
++		nvidia,suspend-mode = <1>;
+ 		nvidia,cpu-pwr-good-time = <500>;
+ 		nvidia,cpu-pwr-off-time = <300>;
+ 		nvidia,core-pwr-good-time = <3845 3845>;
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index b21f51b8e..d0bf6817d 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -235,6 +235,14 @@ enum tegra_suspend_mode tegra_pm_validate_suspend_mode(
+ 
+ static int tegra_sleep_core(unsigned long v2p)
+ {
++	/* Mi Pad: the TLK secure monitor owns the reset vector and enters LP1 itself */
++	if (tegra_tlk_lp1_resume) {
++		int err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume);
++
++		pr_err("TLK refused LP1: %d\n", err);
++		return err ?: -EIO;
++	}
++
+ 	/*
+ 	 * Cache have to be disabled with MMU-on if cache maintenance is done
+ 	 * via Trusted Foundations firmware. This is a no-op on Tegra114+.
+diff --git a/arch/arm/mach-tegra/reset.c b/arch/arm/mach-tegra/reset.c
+index 10bac68a4..938fcdcf3 100644
+--- a/arch/arm/mach-tegra/reset.c
++++ b/arch/arm/mach-tegra/reset.c
+@@ -34,6 +34,9 @@
+ 
+ static bool is_enabled;
+ 
++/* IRAM address TLK resumes LP1 at (the reset handler); 0 unless LP1 goes through TLK */
++u32 tegra_tlk_lp1_resume;
++
+ static void __init tegra_cpu_reset_handler_set(const u32 reset_address)
+ {
+ 	void __iomem *evp_cpu_reset =
+@@ -78,6 +81,7 @@ static void __init tegra_cpu_reset_handler_enable(void)
+ 	 * controller SMP path works. Opt-in from the DT; a refusal leaves us on one CPU instead of BUG().
+ 	 */
+ 	if (of_property_read_bool(of_root, "nvidia,mocha-secure-reset-vector")) {
++		u32 lp1_vector = reset_address;
+ 		struct arm_smccc_res res;
+ 
+ 		arm_smccc_smc(0x82000001, reset_address, 0, 0, 0, 0, 0, 0, &res);
+@@ -92,12 +96,20 @@ static void __init tegra_cpu_reset_handler_enable(void)
+ 			/*
+ 			 * Its CPU_SUSPEND only powers a core down (C7, power_state 0x10005) once the kernel has
+ 			 * registered the IRAM entry points of its LP1 and LP0 code (SIP 0x82000013, which the
+-			 * vendor kernel issues in tegra_init_suspend()); until then it returns at once. TLK
+-			 * only jumps to them for LP1/LP0, which Linux never requests here (no
+-			 * nvidia,suspend-mode), so the IRAM reset handler stands in for both.
++			 * vendor kernel issues in tegra_init_suspend()); until then it returns at once.
++			 * x1 is entered for LP1 with the memory clock stopped in idle (0x00010003, unused
++			 * here: the IRAM reset handler stands in), x2 for LP1 (0x01010002) and LP0: TLK jumps
++			 * there non-secure with the MMU off, so it is the IRAM copy of tegra30_tear_down_core
++			 * that pm.c puts in place for LP1 (tegra30_sleep_core_tlk()).
+ 			 */
+-			arm_smccc_smc(0x82000013, reset_address, reset_address, 0, 0, 0, 0, 0, &res);
+-			pr_info("mocha: TLK suspend vectors %#x -> %#lx\n", reset_address, res.a0);
++			if (IS_ENABLED(CONFIG_PM_SLEEP))
++				lp1_vector = TEGRA_IRAM_LPx_RESUME_AREA +
++					     ((u32)tegra30_tear_down_core - (u32)&tegra30_iram_start);
++			arm_smccc_smc(0x82000013, reset_address, lp1_vector, 0, 0, 0, 0, 0, &res);
++			pr_info("mocha: TLK suspend vectors %#x %#x -> %#lx\n", reset_address, lp1_vector,
++				res.a0);
++			if (IS_ENABLED(CONFIG_PM_SLEEP))
++				tegra_tlk_lp1_resume = reset_address;
+ 			return;
+ 		}
+ 		/*
+diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
+index 134ea5fe4..68506b70d 100644
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -313,6 +313,42 @@ ENTRY(tegra30_sleep_core_finish)
+ 	ret	r3
+ ENDPROC(tegra30_sleep_core_finish)
+ 
++/*
++ * tegra30_sleep_core_tlk(unsigned long resume)
++ *
++ * LP1 under NVIDIA's TLK secure monitor (Xiaomi Mi Pad, PSCI 0.2 TLK). TLK locks the CPU reset
++ * vector, so it has to take part: PSCI CPU_SUSPEND with its LP1 power_state (0x01010002) saves the
++ * secure state, points the reset vector at its own LP1 resume code in TZRAM, cleans the caches and
++ * enters tegra30_tear_down_core in IRAM (the vector registered with SIP 0x82000013) non-secure, with
++ * the MMU and caches off and r4-r7 = PMC, CAR, flow controller, TMRUS, as tegra30_sleep_core_finish
++ * does. After the wake TLK returns to @resume (the IRAM reset handler, which goes on to
++ * tegra30_lp1_reset). Only comes back if TLK refuses, with its error code.
++ */
++ENTRY(tegra30_sleep_core_tlk)
++	stmfd	sp!, {r4, lr}
++	mov	r4, r0
++	mov	r0, #TEGRA_FLUSH_CACHE_ALL
++	bl	tegra_disable_clean_inv_dcache
++
++	mov32	r0, 0x84000001			@ PSCI 0.2 CPU_SUSPEND
++	mov32	r1, 0x01010002			@ StateID 2 (LP1), power down, cluster
++	mov	r2, r4
++	mov	r3, #0
++	.arch_extension sec
++	smc	#0
++
++	/* refused: rejoin coherency and turn the D-cache back on */
++	mrc	p15, 0, r1, c1, c0, 1
++	orr	r1, r1, #(1 << 6)		@ ACTLR.SMP
++	mcr	p15, 0, r1, c1, c0, 1
++	isb
++	mrc	p15, 0, r1, c1, c0, 0
++	orr	r1, r1, #(1 << 2)		@ SCTLR.C
++	mcr	p15, 0, r1, c1, c0, 0
++	isb
++	ldmfd	sp!, {r4, pc}
++ENDPROC(tegra30_sleep_core_tlk)
++
+ /*
+  * tegra30_pm_secondary_cpu_suspend(unsigned long unused_arg)
+  *
+@@ -647,6 +683,7 @@ tegra_pll_state:
+  * copied into and executed from IRAM
+  * puts memory in self-refresh for LP0 and LP1
+  */
++	.globl tegra30_tear_down_core
+ tegra30_tear_down_core:
+ 	bl	tegra30_sdram_self_refresh
+ 	bl	tegra30_switch_cpu_to_clk32k
+diff --git a/arch/arm/mach-tegra/sleep.h b/arch/arm/mach-tegra/sleep.h
+index e332d261c..63471945e 100644
+--- a/arch/arm/mach-tegra/sleep.h
++++ b/arch/arm/mach-tegra/sleep.h
+@@ -124,5 +124,11 @@ void tegra30_hotplug_shutdown(void);
+ void tegra20_tear_down_cpu(void);
+ void tegra30_tear_down_cpu(void);
+ 
++/* LP1 through the Mi Pad's TLK secure monitor (reset.c, pm.c) */
++extern u32 tegra30_iram_start;
++void tegra30_tear_down_core(void);
++int tegra30_sleep_core_tlk(unsigned long resume);
++extern u32 tegra_tlk_lp1_resume;
++
+ #endif
+ #endif
+-- 
+2.34.1
+

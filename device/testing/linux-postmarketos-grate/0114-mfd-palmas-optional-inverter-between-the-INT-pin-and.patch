@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 16:33:54 +0000
+Subject: [PATCH] mfd: palmas: optional inverter between the INT pin and the
+ interrupt controller
+
+Palmas drives its INT pin with the polarity of the interrupt trigger type
+(active high for IRQ_TYPE_LEVEL_HIGH). On Tegra boards the PMIC interrupt
+goes through the PMC, which can invert it (nvidia,invert-interrupt,
+PMC_CNTRL INTR_POLARITY). The GIC only takes high levels, so a board that
+inverts in the PMC needs the PMIC to drive its INT pin active low.
+
+Add an optional ti,irq-externally-inverted property for that case: the
+PMIC drives the opposite level of the trigger type. Without the property
+nothing changes.
+
+---
+ Documentation/devicetree/bindings/mfd/palmas.txt | 4 ++++
+ drivers/mfd/palmas.c                             | 8 +++++++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/mfd/palmas.txt b/Documentation/devicetree/bindings/mfd/palmas.txt
+index e736ab301..b71986d12 100644
+--- a/Documentation/devicetree/bindings/mfd/palmas.txt
++++ b/Documentation/devicetree/bindings/mfd/palmas.txt
+@@ -29,6 +29,10 @@ and also the generic series names
+ Optional properties:
+   ti,mux-padX : set the pad register X (1-2) to the correct muxing for the
+ 		hardware, if not set will use muxing in OTP.
++  ti,irq-externally-inverted : the INT line is inverted between the PMIC and
++		the interrupt controller (for example by the Tegra PMC with
++		nvidia,invert-interrupt). The PMIC then drives the opposite of
++		the level given by the interrupt trigger type.
+ 
+ Example:
+ 
+diff --git a/drivers/mfd/palmas.c b/drivers/mfd/palmas.c
+index 7fc886f4f..42ec2b835 100644
+--- a/drivers/mfd/palmas.c
++++ b/drivers/mfd/palmas.c
+@@ -547,11 +547,17 @@ static int palmas_i2c_probe(struct i2c_client *i2c)
+ 		goto no_irq;
+ 	}
+ 
+-	/* Change interrupt line output polarity */
++	/*
++	 * Change interrupt line output polarity. With ti,irq-externally-inverted
++	 * the line reaches the interrupt controller through an inverter (e.g. the
++	 * Tegra PMC with nvidia,invert-interrupt), so drive the opposite level.
++	 */
+ 	if (pdata->irq_flags & IRQ_TYPE_LEVEL_HIGH)
+ 		reg = PALMAS_POLARITY_CTRL_INT_POLARITY;
+ 	else
+ 		reg = 0;
++	if (of_property_read_bool(palmas->dev->of_node, "ti,irq-externally-inverted"))
++		reg ^= PALMAS_POLARITY_CTRL_INT_POLARITY;
+ 	ret = palmas_update_bits(palmas, PALMAS_PU_PD_OD_BASE,
+ 			PALMAS_POLARITY_CTRL, PALMAS_POLARITY_CTRL_INT_POLARITY,
+ 			reg);
+-- 
+2.34.1
+

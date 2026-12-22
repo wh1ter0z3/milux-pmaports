@@ -1,0 +1,192 @@
+#!/usr/bin/python3
+# mocha-fm-rds: read the BCM4354 FM RDS FIFO and decode the station name (PS) and RadioText (RT).
+#   mocha-fm-rds [SECONDS] [--raw]   (root; normally run as "mocha-fm rds [SECONDS]")
+# Prints "PS=<name>" and "RT=<text>" (empty when nothing was received consistently) and caches them in
+# /run/mocha-fm/rds-<kHz>. Exits early once PS and a complete RT are confirmed.
+#
+# Chip protocol (HCI vendor command 0xFC15 [reg, 1 = read, n]): reg 0x80 is the RDS FIFO, read up to 240
+# bytes at a time as 3-byte tuples [id, MSB, LSB]; an empty slot reads 7C FF FF. id bits 7-4 = block
+# (0 A, 1 B, 2 C, 3 D, 4 C'), bits 3-2 = quality (0 clean, 1/2 corrected, 3 uncorrectable).
+# FM_REG_RDS_SYS 0x00 bit 1 must be set (RDS on); 0x02 = 0x02 flushes the FIFO (done on every tune).
+# All hcitool calls (here and in mocha-fm) hold /run/mocha-fm/hci.lock: the replies carry the same opcode,
+# so two concurrent hcitools could take each other's answers.
+import fcntl, os, re, subprocess, sys, time
+
+RUN = '/run/mocha-fm'
+HCI = os.environ.get('HCI', 'hci0')
+
+
+def fm(*args):
+    """One 0xFC15 command under the shared lock; returns the reply bytes after [01 15 FC status reg rw]."""
+    with open(RUN + '/hci.lock', 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        out = subprocess.run(['hcitool', '-i', HCI, 'cmd', '0x3f', '0x15'] + ['0x%02x' % a for a in args],
+                             capture_output=True, text=True).stdout
+    ev = out.split('> HCI Event', 1)
+    if len(ev) < 2:
+        return None
+    b = [int(x, 16) for x in re.findall(r'\b[0-9A-Fa-f]{2}\b', ev[1].split('\n', 1)[1])]
+    if len(b) < 6 or b[1:3] != [0x15, 0xFC] or b[3] != 0 or b[4] != args[0]:
+        return None
+    return b[6:]
+
+
+def freq_khz():
+    r = fm(0x0a, 1, 2)
+    return r[0] + 256 * r[1] + 64000 if r and len(r) == 2 else None
+
+
+def char(c):
+    return chr(c) if 0x20 <= c < 0x7f else ' '
+
+
+class Segments:
+    """Text built from segments, each confirmed by two identical receptions."""
+    def __init__(self, n, width):
+        self.n, self.w = n, width
+        self.clear()
+
+    def clear(self):
+        self.cand = [None] * self.n
+        self.conf = [None] * self.n
+
+    def put(self, i, s):
+        if self.cand[i] == s:
+            self.conf[i] = s
+        elif self.conf[i] is not None and self.conf[i] != s:
+            self.conf[i] = None          # changed (dynamic PS, new RT): confirm again
+        self.cand[i] = s
+
+    def text(self):
+        out = ''
+        for s in self.conf:
+            if s is None:
+                return out, False
+            out += s
+            if '\r' in s:
+                return out.split('\r')[0], True
+        return out, True
+
+
+class Decoder:
+    def __init__(self):
+        self.ps, self.rt = Segments(4, 2), Segments(16, 4)
+        self.rt_ab = self.pi = None
+        self.grp = {}                    # blocks of the group being assembled
+
+    def feed(self, blk, q, v):
+        """One FIFO tuple: block 0-4 (A B C D C'), quality 0-3, 16-bit data."""
+        grp = self.grp
+        if q == 3 or blk > 4:
+            self.grp = {}
+            return
+        if blk == 0:
+            self.grp = {0: v}
+            if q == 0:
+                if self.pi is not None and v != self.pi:    # another station (tuned away): start over
+                    self.ps.clear(); self.rt.clear(); self.rt_ab = None
+                self.pi = v
+            return
+        if blk == 1:
+            self.grp = {k: x for k, x in grp.items() if k == 0}
+            self.grp[1] = (v, q)
+            return
+        if 1 not in grp:
+            return
+        if blk in (2, 4):
+            grp[2] = v
+            return
+        # block D: the group is complete
+        self.grp = {}
+        b, qb = grp[1]
+        if qb > 1:                       # the group type itself must be trustworthy
+            return
+        gt, ver = b >> 12, (b >> 11) & 1
+        if gt == 0:
+            self.ps.put(b & 3, char(v >> 8) + char(v & 255))
+        elif gt == 2:
+            ab = (b >> 4) & 1
+            if self.rt_ab is not None and ab != self.rt_ab:
+                self.rt.clear()
+            self.rt_ab = ab
+            txt = lambda *cs: ''.join('\r' if x == 0x0d else char(x) for x in cs)
+            if ver == 0 and 2 in grp:
+                c = grp[2]
+                self.rt.put(b & 15, txt(c >> 8, c & 255, v >> 8, v & 255))
+            elif ver == 1:
+                self.rt.put(b & 15, txt(v >> 8, v & 255) + '  ')
+
+    def done(self):
+        return self.ps.text()[1] and self.rt.text()[1] and self.rt.text()[0] != ''
+
+    def result(self):
+        pst, psdone = self.ps.text()
+        return (pst.strip() if psdone else ''), self.rt.text()[0].strip()
+
+
+def main():
+    secs, raw, replay = 4.0, False, None
+    args = sys.argv[1:]
+    while args:
+        a = args.pop(0)
+        if a == '--raw':
+            raw = True
+        elif a == '--replay':            # decode a --raw dump instead of the chip (testing)
+            replay = args.pop(0)
+        else:
+            secs = float(a)
+    dec = Decoder()
+    if replay:
+        for line in open(replay):
+            f = line.split()
+            if len(f) == 3 and f[1][0] == 'q':
+                dec.feed(int(f[0]), int(f[1][1]), int(f[2], 16))
+        print('PS=%s\nRT=%s' % dec.result())
+        return
+    p = fm(0x00, 1, 1)
+    if p and not p[0] & 2:
+        fm(0x00, 0, p[0] | 2)            # RDS off: switch it on (FM stays on, audio continues)
+    k0 = freq_khz()
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        d = fm(0x80, 1, 240) or []
+        for i in range(0, len(d) - 2, 3):
+            t, v = d[i], d[i + 1] << 8 | d[i + 2]
+            if (t, v) == (0x7c, 0xffff):
+                break
+            if raw:
+                print('%d q%d %04x' % (t >> 4, (t >> 2) & 3, v))
+            dec.feed(t >> 4, (t >> 2) & 3, v)
+        if dec.done():
+            break
+        time.sleep(0.25)
+    pst, rtt = dec.result()
+    pi = dec.pi
+    k1 = freq_khz()
+    if k0 is None or k0 != k1:           # retuned while listening: this is nobody's RDS
+        pst = rtt = ''
+    else:
+        cache = '%s/rds-%d' % (RUN, k0)
+        old = {}
+        try:
+            for line in open(cache):
+                if '=' in line:
+                    key, val = line.rstrip('\n').split('=', 1)
+                    old[key] = val
+        except OSError:
+            pass
+        if rtt and old.get('RT', '').startswith(rtt):
+            rtt = old['RT']              # a partial RT the cache already has in full
+        if pst or rtt:
+            new = {'PS': pst or old.get('PS', ''), 'RT': rtt or old.get('RT', '')}
+            if pi is not None:
+                new['PI'] = '%04X' % pi
+            tmp = cache + '.tmp'
+            with open(tmp, 'w') as f:
+                f.write(''.join('%s=%s\n' % kv for kv in new.items()))
+            os.rename(tmp, cache)
+    print('PS=' + pst)
+    print('RT=' + rtt)
+
+
+main()

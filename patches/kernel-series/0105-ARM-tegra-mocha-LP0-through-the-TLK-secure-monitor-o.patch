@@ -1,0 +1,225 @@
+From b0876466d8766b6e39ec463ec2d0bca25abf0a01 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 14 Dec 2026 12:00:44 +0000
+Subject: [PATCH 105/106] ARM: tegra: mocha: LP0 through the TLK secure monitor
+ (opt-in)
+
+With tegra_pm.lp0=1 a system suspend that would be LP1 under the TLK becomes LP0:
+
+- TLK PSCI CPU_SUSPEND power_state 0x01010001 (LP0, cluster) takes the same route as LP1 into
+  tegra30_tear_down_core in IRAM (SIP 0x82000013 x2), which already handles the LP0 side effect.
+  Disassembly of the installed TOS: for LP0 TLK points the reset vector at its DRAM warm boot entry
+  and re-copies its TZRAM LP1 code on the next LP1; the warm boot code (WB0) starts the CPU at a
+  secure PMC scratch register, i.e. back in TLK, which returns to the entry given:
+  __pa(tegra_resume).
+- tegra30_sleep_core_tlk() takes the power_state as a second argument.
+- IRAM (reset handler, LPx code, VDE) is saved as a whole and written back, and the clock
+  controller is restored, right after cpu_suspend() returns, before the CPU complex.
+- If TLK refuses, the PMC is put back and the suspend completes as a no-op.
+
+Untested on the device.
+
+---
+ arch/arm/mach-tegra/pm.c            | 77 ++++++++++++++++++++++++++++-
+ arch/arm/mach-tegra/sleep-tegra30.S | 13 +++--
+ arch/arm/mach-tegra/sleep.h         |  4 +-
+ 3 files changed, 87 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index d0bf6817d..470ed268c 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -15,6 +15,7 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/suspend.h>
++#include <linux/vmalloc.h>
+ 
+ #include <linux/firmware/trusted_foundations.h>
+ 
+@@ -237,7 +238,7 @@ static int tegra_sleep_core(unsigned long v2p)
+ {
+ 	/* Mi Pad: the TLK secure monitor owns the reset vector and enters LP1 itself */
+ 	if (tegra_tlk_lp1_resume) {
+-		int err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume);
++		int err = tegra30_sleep_core_tlk(tegra_tlk_lp1_resume, TEGRA_TLK_PSCI_LP1);
+ 
+ 		pr_err("TLK refused LP1: %d\n", err);
+ 		return err ?: -EIO;
+@@ -344,6 +345,55 @@ static void tegra_suspend_exit_lp1(void)
+ 	*(u32 *)tegra_cpu_lp1_mask = 0;
+ }
+ 
++/*
++ * LP0 on the Mi Pad (tegra_pm.lp0=1, see tegra_pmc_lp0_prepare()): entered like LP1 through the
++ * TLK secure monitor, with its LP0 power_state. The SoC's core power domain is off until the
++ * wake, so IRAM (reset handler, LP1/LP0 code, VDE) and the clock controller are saved here and
++ * restored before anything else runs; the PMC side, the EMC and the SMMU are handled by their
++ * drivers (tegra_pmc_lp0_entered()).
++ */
++static void *tegra_lp0_iram;
++
++static int tegra_sleep_core_lp0(unsigned long v2p)
++{
++	int err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
++
++	pr_err("TLK refused LP0: %d\n", err);
++	return err ?: -EIO;
++}
++
++static bool tegra_lp0_possible(void)
++{
++	return tegra_tlk_lp1_resume && tegra_lp0_iram && tegra_cpu_car_ops->lp0_suspend &&
++	       tegra_cpu_car_ops->lp0_resume && tegra_pmc_lp0_armed();
++}
++
++static void tegra_suspend_enter_lp0(void)
++{
++	tegra_cpu_car_ops->lp0_suspend();
++
++	/* all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area */
++	memcpy_fromio(tegra_lp0_iram, IO_ADDRESS(TEGRA_IRAM_BASE), TEGRA_IRAM_SIZE);
++	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA), tegra_lp1_iram.start_addr,
++		    iram_save_size);
++
++	tegra_pmc_lp0_prepare(__pa_symbol(tegra_resume));
++}
++
++static void tegra_suspend_exit_lp0(int err)
++{
++	bool entered = !err;
++	bool emc_ok = true;
++
++	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_BASE), tegra_lp0_iram, TEGRA_IRAM_SIZE);
++
++	if (entered)
++		emc_ok = tegra_cpu_car_ops->lp0_resume();
++
++	tegra_pmc_lp0_finish(entered);
++	tegra_pmc_lp0_set_result(entered, emc_ok);
++}
++
+ static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
+ 	[TEGRA_SUSPEND_NONE] = "none",
+ 	[TEGRA_SUSPEND_LP2] = "LP2",
+@@ -354,11 +404,20 @@ static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
+ static int tegra_suspend_enter(suspend_state_t state)
+ {
+ 	enum tegra_suspend_mode mode = tegra_pmc_get_suspend_mode();
++	int (*sleep_func)(unsigned long v2p) = tegra_sleep_func;
++	int err;
+ 
+ 	if (WARN_ON(mode < TEGRA_SUSPEND_NONE ||
+ 		    mode >= TEGRA_MAX_SUSPEND_MODE))
+ 		return -EINVAL;
+ 
++	tegra_pmc_lp0_set_result(false, true);
++
++	if (mode == TEGRA_SUSPEND_LP1 && tegra_lp0_possible()) {
++		mode = TEGRA_SUSPEND_LP0;
++		sleep_func = tegra_sleep_core_lp0;
++	}
++
+ 	pr_info("Entering suspend state %s\n", lp_state[mode]);
+ 
+ 	tegra_pm_set(mode);
+@@ -367,6 +426,9 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 
+ 	suspend_cpu_complex();
+ 	switch (mode) {
++	case TEGRA_SUSPEND_LP0:
++		tegra_suspend_enter_lp0();
++		break;
+ 	case TEGRA_SUSPEND_LP1:
+ 		tegra_suspend_enter_lp1();
+ 		break;
+@@ -377,7 +439,11 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 		break;
+ 	}
+ 
+-	cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, tegra_sleep_func);
++	err = cpu_suspend(PHYS_OFFSET - PAGE_OFFSET, sleep_func);
++
++	/* clocks and IRAM first: nothing else works without them after LP0 */
++	if (mode == TEGRA_SUSPEND_LP0)
++		tegra_suspend_exit_lp0(err);
+ 
+ 	/*
+ 	 * Resume L2 cache if it wasn't re-enabled early during resume,
+@@ -442,6 +508,13 @@ void tegra_pm_init_suspend(void)
+ 		break;
+ 	}
+ 
++	/* Mi Pad: LP0 through TLK on request (tegra_pm.lp0), LP1 otherwise */
++	if (mode == TEGRA_SUSPEND_LP1 && tegra_tlk_lp1_resume) {
++		tegra_lp0_iram = vmalloc(TEGRA_IRAM_SIZE);
++		if (!tegra_lp0_iram)
++			pr_warn("LP0: no memory for the IRAM copy, LP0 unavailable\n");
++	}
++
+ 	suspend_set_ops(&tegra_suspend_ops);
+ }
+ 
+diff --git a/arch/arm/mach-tegra/sleep-tegra30.S b/arch/arm/mach-tegra/sleep-tegra30.S
+index 68506b70d..405e467f5 100644
+--- a/arch/arm/mach-tegra/sleep-tegra30.S
++++ b/arch/arm/mach-tegra/sleep-tegra30.S
+@@ -314,7 +314,7 @@ ENTRY(tegra30_sleep_core_finish)
+ ENDPROC(tegra30_sleep_core_finish)
+ 
+ /*
+- * tegra30_sleep_core_tlk(unsigned long resume)
++ * tegra30_sleep_core_tlk(unsigned long resume, unsigned long power_state)
+  *
+  * LP1 under NVIDIA's TLK secure monitor (Xiaomi Mi Pad, PSCI 0.2 TLK). TLK locks the CPU reset
+  * vector, so it has to take part: PSCI CPU_SUSPEND with its LP1 power_state (0x01010002) saves the
+@@ -323,15 +323,20 @@ ENDPROC(tegra30_sleep_core_finish)
+  * the MMU and caches off and r4-r7 = PMC, CAR, flow controller, TMRUS, as tegra30_sleep_core_finish
+  * does. After the wake TLK returns to @resume (the IRAM reset handler, which goes on to
+  * tegra30_lp1_reset). Only comes back if TLK refuses, with its error code.
++ *
++ * LP0 (power_state 0x01010001) takes the same path into tegra30_tear_down_core; TLK points the
++ * reset vector at its warm boot entry in DRAM instead and, after the boot ROM and the warm boot
++ * code, returns to @resume (tegra_resume) in DRAM.
+  */
+ ENTRY(tegra30_sleep_core_tlk)
+-	stmfd	sp!, {r4, lr}
++	stmfd	sp!, {r4, r5, r6, lr}
+ 	mov	r4, r0
++	mov	r5, r1
+ 	mov	r0, #TEGRA_FLUSH_CACHE_ALL
+ 	bl	tegra_disable_clean_inv_dcache
+ 
+ 	mov32	r0, 0x84000001			@ PSCI 0.2 CPU_SUSPEND
+-	mov32	r1, 0x01010002			@ StateID 2 (LP1), power down, cluster
++	mov	r1, r5				@ LP1 0x01010002, LP0 0x01010001
+ 	mov	r2, r4
+ 	mov	r3, #0
+ 	.arch_extension sec
+@@ -346,7 +351,7 @@ ENTRY(tegra30_sleep_core_tlk)
+ 	orr	r1, r1, #(1 << 2)		@ SCTLR.C
+ 	mcr	p15, 0, r1, c1, c0, 0
+ 	isb
+-	ldmfd	sp!, {r4, pc}
++	ldmfd	sp!, {r4, r5, r6, pc}
+ ENDPROC(tegra30_sleep_core_tlk)
+ 
+ /*
+diff --git a/arch/arm/mach-tegra/sleep.h b/arch/arm/mach-tegra/sleep.h
+index 63471945e..892c5cdec 100644
+--- a/arch/arm/mach-tegra/sleep.h
++++ b/arch/arm/mach-tegra/sleep.h
+@@ -127,7 +127,9 @@ void tegra30_tear_down_cpu(void);
+ /* LP1 through the Mi Pad's TLK secure monitor (reset.c, pm.c) */
+ extern u32 tegra30_iram_start;
+ void tegra30_tear_down_core(void);
+-int tegra30_sleep_core_tlk(unsigned long resume);
++int tegra30_sleep_core_tlk(unsigned long resume, unsigned long power_state);
++#define TEGRA_TLK_PSCI_LP1	0x01010002
++#define TEGRA_TLK_PSCI_LP0	0x01010001
+ extern u32 tegra_tlk_lp1_resume;
+ 
+ #endif
+-- 
+2.34.1
+

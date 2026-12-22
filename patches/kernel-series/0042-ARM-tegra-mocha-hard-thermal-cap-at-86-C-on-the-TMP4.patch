@@ -1,0 +1,41 @@
+From f369acf97023f4a7fb27aa9a86977b592b65a863 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 11 Dec 2026 02:39:49 +0000
+Subject: [PATCH] ARM: tegra: mocha: hard thermal cap at 86 C on the TMP451
+ diode
+
+The TMP451 soc-hot trip (CPU <= 1.02 GHz, GPU <= 252 MHz) sat at 90 C, 5 C
+below the 95 C critical trip. A GPU benchmark started on a tablet already at
+66 C, with all four CPUs busy at 2.1 GHz, heated the die by more than 10 C/s;
+the cap only lands about 0.25 s after the reading that crosses the trip (TMP451
+conversion every 125 ms, then the 125 ms passive poll), and the die reached
+95 C: hardware protection reboot. Steady loads settle at 83-85 C on the
+step-wise trips, so move the hard cap to 86 C, leaving 9 C for overshoot.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 7f32354e7..98151713e 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2883,10 +2883,12 @@ cpu_alert_trip: cpu-alert {
+ 
+ 				soc_hot_trip: soc-hot {
+ 					/*
+-					 * hard cap 5C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
+-					 * (on the charger) heat faster than the stepwise trips above throttle
++					 * hard cap 9C before the shutdown: CPU and GPU at full clock on a heat-soaked tablet
++					 * (on the charger) heat faster than the stepwise trips above throttle. At 90 C a GPU
++					 * benchmark started at 66 C with all CPUs busy at 2.1 GHz still overshot to the 95 C
++					 * shutdown (>10 C/s, the cap lands ~0.25 s after the reading: TMP451 conversion + poll)
+ 					 */
+-					temperature = <90000>;
++					temperature = <86000>;
+ 					hysteresis = <3000>;
+ 					type = "passive";
+ 				};
+-- 
+2.34.1
+

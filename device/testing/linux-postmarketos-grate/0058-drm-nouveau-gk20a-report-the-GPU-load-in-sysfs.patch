@@ -1,0 +1,52 @@
+From 77af453b2c0e307f56c305d785b2baf2c39f2148 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 08:26:54 +0000
+Subject: [PATCH 58/61] drm/nouveau/gk20a: report the GPU load in sysfs
+
+The devfreq code measures the GPU busy share from the PMU idle counters at
+every poll, but nothing outside the driver can see it, and nouveau has no
+per-client engine statistics for fdinfo-based monitors. Expose the last
+sample as gpu_load (percent) on the GPU device, for system monitors.
+
+---
+ .../drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
+index 3cf795977..aafd79fa6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
+@@ -308,6 +308,20 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
+ 	return 0;
+ }
+ 
++/* GPU load for monitors (htop-style tools read it; the driver has no per-client engine statistics) */
++static ssize_t gpu_load_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
++
++	return sysfs_emit(buf, "%u\n", gdevfreq ? READ_ONCE(gdevfreq->load) / 10 : 0);
++}
++static DEVICE_ATTR_RO(gpu_load);
++
++static void gk20a_devfreq_remove_load(void *dev)
++{
++	device_remove_file(dev, &dev_attr_gpu_load);
++}
++
+ static struct devfreq_dev_profile gk20a_devfreq_profile = {
+ 	.timer = DEVFREQ_TIMER_DELAYED,
+ 	.polling_ms = 50,
+@@ -390,6 +404,9 @@ int gk20a_devfreq_init(struct nvkm_clk *base, struct gk20a_devfreq **gdevfreq)
+ 		new_gdevfreq->cooling = NULL;
+ 	}
+ 
++	if (!device_create_file(device->dev, &dev_attr_gpu_load))
++		devm_add_action_or_reset(device->dev, gk20a_devfreq_remove_load, device->dev);
++
+ 	return 0;
+ }
+ 
+-- 
+2.34.1
+

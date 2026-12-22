@@ -1,0 +1,210 @@
+From 28c82da7a89aaf684e8ff8d30c44e905ca485665 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 08:04:23 +0000
+Subject: [PATCH 19/19] drm/nouveau: Tegra: GPU-private "VRAM" in system memory
+ for L2-cached buffers
+
+Tegra has no VRAM, so Mesa keeps every buffer in GART and writes vertex, index and constant data through CPU
+mappings; mapped buffers must be volatile (no GPU L2), so every vertex fetch goes to DRAM. Geometry ran at ~68 %
+of NVIDIA's driver on a Tegra K1 (Mi Pad 1).
+
+With nouveau.tegra_vram=N (MiB, runtime-writable, read by userspace at screen creation), report N as the FB size on
+Tegra. Mesa then uses its discrete-GPU paths: static buffers are uploaded through staging copies and never mapped.
+nouveau_gem_new() places such VRAM-domain buffers in GART as GPU-private memory that may be L2-cached (also when
+linear); a buffer still switches to volatile on its first CPU mapping or export (nouveau_bo_l2_off()).
+nouveau_bo_l2_off() now skips the idle wait and L2 flush for buffers the GPU never used (gpu_used, set on
+submission and GPU copies), the usual case for a buffer mapped right after creation.
+
+Default 0 (off) until validated on the desktop.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_abi16.c |  4 +++
+ drivers/gpu/drm/nouveau/nouveau_bo.c    | 34 ++++++++++++++++++++-----
+ drivers/gpu/drm/nouveau/nouveau_bo.h    |  4 +++
+ drivers/gpu/drm/nouveau/nouveau_gem.c   | 28 +++++++++++++++++---
+ 4 files changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_abi16.c b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+index b77603046..3f102881e 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_abi16.c
++++ b/drivers/gpu/drm/nouveau/nouveau_abi16.c
+@@ -30,6 +30,7 @@
+ #include <nvif/unpack.h>
+ 
+ #include "nouveau_drv.h"
++#include "nouveau_bo.h"
+ #include "nouveau_dma.h"
+ #include "nouveau_exec.h"
+ #include "nouveau_gem.h"
+@@ -289,6 +290,9 @@ nouveau_abi16_ioctl_getparam(ABI16_IOCTL_ARGS)
+ 		break;
+ 	case NOUVEAU_GETPARAM_FB_SIZE:
+ 		getparam->value = drm->gem.vram_available;
++		/* Tegra: GPU-private system memory, see nouveau_tegra_vram */
++		if (!getparam->value && device->info.platform == NV_DEVICE_INFO_V0_SOC)
++			getparam->value = (u64)max(nouveau_tegra_vram, 0) << 20;
+ 		break;
+ 	case NOUVEAU_GETPARAM_AGP_SIZE:
+ 		getparam->value = drm->gem.gart_available;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 79d72bef7..69ec059f3 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -215,9 +215,26 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
+  * exported or mapped by the CPU. Freed or moved L2-cached memory is written back first (nouveau_mem_fini()).
+  */
+ static int nouveau_tegra_l2cache = 1;
+-MODULE_PARM_DESC(tegra_l2cache, "Let the GPU L2 cache GPU-private tiled buffers on Tegra (default 1; affects new buffers)");
++MODULE_PARM_DESC(tegra_l2cache, "Let the GPU L2 cache GPU-private buffers on Tegra (default 1; affects new buffers)");
+ module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
+ 
++/*
++ * Tegra has no VRAM, so Mesa keeps every buffer in GART and writes vertex/index/constant data through CPU mappings,
++ * which makes them volatile (nouveau_bo_l2_off()): every vertex fetch goes to DRAM. Advertising this much "VRAM"
++ * (NOUVEAU_GETPARAM_FB_SIZE) makes Mesa use its discrete-GPU paths instead: static buffers are uploaded through
++ * staging copies and never mapped, and nouveau_gem_new() places such "VRAM" buffers in GART as GPU-private,
++ * L2-cacheable memory. Read by userspace at screen creation; 0 turns it off for new clients.
++ */
++int nouveau_tegra_vram;
++MODULE_PARM_DESC(tegra_vram, "Tegra: MiB of system memory advertised as VRAM for GPU-private buffers (default 0 = off)");
++module_param_named(tegra_vram, nouveau_tegra_vram, int, 0644);
++
++bool
++nouveau_bo_l2_allowed(struct nouveau_cli *cli)
++{
++	return nouveau_tegra_l2cache && cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
++}
++
+ struct nouveau_bo *
+ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 		 u32 tile_mode, u32 tile_flags, bool internal)
+@@ -265,8 +282,7 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 		}
+ 
+ 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
+-		nvbo->l2_ok = nouveau_tegra_l2cache && nvbo->kind &&
+-			      cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
++		nvbo->l2_ok = nvbo->kind && nouveau_bo_l2_allowed(cli);
+ 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
+ 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
+ 		nvbo->comp = (tile_flags & 0x00030000) >> 16;
+@@ -703,13 +719,18 @@ nouveau_bo_l2_off(struct nouveau_bo *nvbo, bool locked)
+ 	if (!mem->l2_cached)
+ 		goto out;
+ 
+-	/* idle the buffer, drop its cacheable mappings and L2 lines, then map it volatile */
+-	dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
++	/*
++	 * idle the buffer, drop its cacheable mappings and L2 lines, then map it volatile; a buffer the GPU never
++	 * touched (mapped by the CPU right after creation, the common case) has nothing to wait for or flush
++	 */
++	if (nvbo->gpu_used)
++		dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
+ 	list_for_each_entry(vma, &nvbo->vma_list, head) {
+ 		if (vma->mem == mem)
+ 			nouveau_vma_unmap(vma);
+ 	}
+-	nouveau_mem_l2_flush(mem);
++	if (nvbo->gpu_used)
++		nouveau_mem_l2_flush(mem);
+ 	mem->l2_cached = false;
+ 	list_for_each_entry(vma, &nvbo->vma_list, head) {
+ 		if (!vma->mem && vma->addr != ~0ULL && mem->mem.page == nvbo->page)
+@@ -1272,6 +1293,7 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 			hop->flags = 0;
+ 			return -EMULTIHOP;
+ 		}
++		nouveau_bo(bo)->gpu_used = true;
+ 		ret = nouveau_bo_move_m2mf(bo, evict, ctx,
+ 					   new_reg);
+ 	} else
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 071bedf50..1d1105219 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -30,6 +30,8 @@ struct nouveau_bo {
+ 	 * (nouveau_bo_l2_off()).
+ 	 */
+ 	bool l2_ok;
++	/* has been in a submission or a GPU copy: its L2 lines may be dirty */
++	bool gpu_used;
+ 	struct ttm_bo_kmap_obj kmap;
+ 	struct list_head head;
+ 	struct list_head io_reserve_lru;
+@@ -90,6 +92,8 @@ int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
+ int  nouveau_bo_unpin(struct nouveau_bo *);
+ int  nouveau_bo_map(struct nouveau_bo *);
+ void nouveau_bo_l2_off(struct nouveau_bo *, bool locked);
++extern int nouveau_tegra_vram;
++bool nouveau_bo_l2_allowed(struct nouveau_cli *);
+ void nouveau_bo_unmap(struct nouveau_bo *);
+ void nouveau_bo_placement_set(struct nouveau_bo *, u32 type, u32 busy);
+ void nouveau_bo_wr16(struct nouveau_bo *, unsigned index, u16 val);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
+index 1edfc45a1..b44990d57 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
+@@ -251,6 +251,7 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
+ 	struct nouveau_uvmm *uvmm = nouveau_cli_uvmm(cli);
+ 	struct dma_resv *resv = NULL;
+ 	struct nouveau_bo *nvbo;
++	bool gpu_private = false;
+ 	int ret;
+ 
+ 	if (domain & NOUVEAU_GEM_DOMAIN_NO_SHARE) {
+@@ -263,10 +264,19 @@ nouveau_gem_new(struct nouveau_cli *cli, u64 size, int align, uint32_t domain,
+ 	if (!(domain & (NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)))
+ 		domain |= NOUVEAU_GEM_DOMAIN_CPU;
+ 
++	/* Tegra has no VRAM: "VRAM" buffers (see nouveau_tegra_vram) are GPU-private GART memory */
++	if ((domain & NOUVEAU_GEM_DOMAIN_VRAM) && !drm->client.device.info.ram_size &&
++	    drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC) {
++		domain = (domain & ~NOUVEAU_GEM_DOMAIN_VRAM) | NOUVEAU_GEM_DOMAIN_GART;
++		gpu_private = true;
++	}
++
+ 	nvbo = nouveau_bo_alloc(cli, &size, &align, domain, tile_mode,
+ 				tile_flags, false);
+ 	if (IS_ERR(nvbo))
+ 		return PTR_ERR(nvbo);
++	if (gpu_private)
++		nvbo->l2_ok = nouveau_bo_l2_allowed(cli);
+ 
+ 	nvbo->bo.base.funcs = &nouveau_gem_object_funcs;
+ 	nvbo->no_share = domain & NOUVEAU_GEM_DOMAIN_NO_SHARE;
+@@ -397,10 +407,21 @@ nouveau_gem_set_domain(struct drm_gem_object *gem, uint32_t read_domains,
+ {
+ 	struct nouveau_bo *nvbo = nouveau_gem_object(gem);
+ 	struct ttm_buffer_object *bo = &nvbo->bo;
+-	uint32_t domains = valid_domains & nvbo->valid_domains &
+-		(write_domains ? write_domains : read_domains);
+-	uint32_t pref_domains = 0;
++	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
++	uint32_t domains, pref_domains = 0;
++
++	/* Tegra: buffers userspace created as VRAM live in GART (nouveau_gem_new()) and keep being referenced as VRAM */
++	if (!drm->client.device.info.ram_size &&
++	    drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC) {
++#define TEGRA_GART_DOMAINS(d) (((d) & NOUVEAU_GEM_DOMAIN_VRAM) ? \
++			       ((d) & ~NOUVEAU_GEM_DOMAIN_VRAM) | NOUVEAU_GEM_DOMAIN_GART : (d))
++		read_domains = TEGRA_GART_DOMAINS(read_domains);
++		write_domains = TEGRA_GART_DOMAINS(write_domains);
++		valid_domains = TEGRA_GART_DOMAINS(valid_domains);
++#undef TEGRA_GART_DOMAINS
++	}
+ 
++	domains = valid_domains & nvbo->valid_domains & (write_domains ? write_domains : read_domains);
+ 	if (!domains)
+ 		return -EINVAL;
+ 
+@@ -614,6 +635,7 @@ validate_list(struct nouveau_channel *chan,
+ 				NV_PRINTK(err, cli, "fail ttm_validate\n");
+ 			return ret;
+ 		}
++		nvbo->gpu_used = true;
+ 
+ 		ret = nouveau_fence_sync(nvbo, chan, !!b->write_domains, true);
+ 		if (unlikely(ret)) {
+-- 
+2.34.1
+

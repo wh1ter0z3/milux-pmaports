@@ -1,0 +1,236 @@
+From 862678850b5699726c74b5bd57fb567c10f649d6 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 16:32:21 +0000
+Subject: [PATCH] media: tegra-video: tegra124: ISP and VI at 420 MHz from
+ PLL_C4, as stock
+
+A register trace of the stock MIUI camera on a Xiaomi Mi Pad 1 shows the
+ISP and the VI both on PLL_C4 at 420 MHz (VCO 840 MHz / 2) in every mode,
+front and rear, preview, photo and video. That is the lowest ISP/VI level
+of NVIDIA's Tegra124 core DVFS table (825 mV), about 100 mV below what
+600 MHz needs, and with the sensor's own line after the warm-ups the stock
+ISP does 2592 wide at 15 fps (5.4 ISP clocks per pixel) and the rear
+3280 wide at 30 fps on it.
+
+- isp_pllc4_hz (default 420 MHz) sets the PLL_C4 rate for isp_clk_src=1;
+  600000000 gives the r156 behaviour.
+- isp_vi_pllc4 (default on): once the ISP session runs on PLL_C4, the VI
+  is moved onto PLL_C4 at the same rate for the capture and back to its
+  PLL_P parent at stop. Meanwhile the pixel-rate VI clock logic leaves the
+  rate alone. 420 MHz is within the 480 MHz the PMC core floor covers for
+  the VI, which has no core-domain vote.
+
+Needs "clk: tegra: tegra124: PLL_C4 at 420 MHz from a 12 MHz reference".
+
+---
+ .../staging/media/tegra-video/tegra124-isp.c  | 31 +++++---
+ .../staging/media/tegra-video/tegra124-isp.h  |  2 +
+ drivers/staging/media/tegra-video/tegra124.c  | 71 +++++++++++++++++++
+ 3 files changed, 96 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index ea018e6ef..616fa880d 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -207,13 +207,22 @@ module_param(isp_pipeline, uint, 0644);
+ MODULE_PARM_DESC(isp_pipeline, "Tegra124 ISP: frame jobs in flight, 1 or 2 (default 2)");
+ 
+ /*
+- * ISP clock source: 0 = keep (PLL_P, at most 408 MHz), 1 = PLL_C4 at 600 MHz
+- * (NVIDIA's Tegra124 DVFS table: ISP 600 MHz from 950 mV, the lowest level
+- * the PMC core DVFS keeps on this board). PLL_C4 is otherwise unused here.
++ * ISP clock source: 0 = keep (PLL_P, at most 408 MHz), 1 = PLL_C4 at
++ * isp_pllc4_hz. PLL_C4 is otherwise unused on this board.
++ *
++ * The stock camera (MIUI) runs the ISP and the VI from PLL_C4 at 420 MHz in
++ * every mode (VCO 840 MHz / 2), the lowest ISP/VI level of NVIDIA's Tegra124
++ * core DVFS table (825 mV). With the sensor's own line after the warm-ups
++ * that is enough for 2592 wide (5.4 ISP clocks per pixel at 15 fps, as the
++ * stock does). 600 MHz (950 mV) stays available: isp_pllc4_hz=600000000.
+  */
+ static uint isp_clk_src = 1;
+ module_param(isp_clk_src, uint, 0644);
+-MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 600 MHz (default; falls back to 0)");
++MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 at isp_pllc4_hz (default; falls back to 0)");
++
++static uint isp_pllc4_hz = 420000000;
++module_param(isp_pllc4_hz, uint, 0644);
++MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
+ 
+ /*
+  * Which event of a queued frame releases the next frame job: 5 STATS_DONE
+@@ -996,6 +1005,12 @@ unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
+ 	return clk_get_rate(isp->clk);
+ }
+ 
++/* the open session runs the ISP from PLL_C4 */
++bool tegra124_isp_on_pllc4(struct tegra_isp *isp)
++{
++	return isp->open && isp->clk_parent_saved;
++}
++
+ /* VI_CSI_n IMAGE_DEF destination bit of this ISP */
+ u32 tegra124_isp_vi_dest(struct tegra_isp *isp)
+ {
+@@ -1154,17 +1169,17 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 
+ 			int e1, e2 = 0, e3 = 0;
+ 
+-			e1 = clk_set_rate(pllc4, 600000000);
++			e1 = clk_set_rate(pllc4, isp_pllc4_hz);
+ 			if (!e1)
+ 				e2 = clk_set_parent(mux, pllc4);
+ 			if (!e1 && !e2)
+-				e3 = clk_set_rate(mux, 600000000);
++				e3 = clk_set_rate(mux, clk_get_rate(pllc4));
+ 			err = e1 ?: e2 ?: e3;
+ 			if (!e1 && !e2)
+ 				isp->clk_parent_saved = old;
+ 			if (err)
+-				dev_warn(isp->dev, "PLL_C4 600 MHz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
+-					 e1, e2, e3, clk_get_rate(pllc4));
++				dev_warn(isp->dev, "PLL_C4 %u Hz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
++					 isp_pllc4_hz, e1, e2, e3, clk_get_rate(pllc4));
+ 			clk_put(pllc4);
+ 		}
+ 	}
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.h b/drivers/staging/media/tegra-video/tegra124-isp.h
+index e7b1f84c5..93f135ca3 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.h
++++ b/drivers/staging/media/tegra-video/tegra124-isp.h
+@@ -55,6 +55,7 @@ void tegra124_isp_put(struct tegra_isp *isp);
+ struct device *tegra124_isp_dev(struct tegra_isp *isp);
+ u32 tegra124_isp_vi_dest(struct tegra_isp *isp);
+ unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp);
++bool tegra124_isp_on_pllc4(struct tegra_isp *isp);
+ void tegra124_isp_layout(unsigned int width, unsigned int height,
+ 			 struct tegra_isp_layout *lay);
+ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+@@ -82,6 +83,7 @@ static inline struct device *tegra124_isp_dev(struct tegra_isp *isp)
+ 	return NULL;
+ }
+ static inline u32 tegra124_isp_vi_dest(struct tegra_isp *isp) { return 0; }
++static inline bool tegra124_isp_on_pllc4(struct tegra_isp *isp) { return false; }
+ static inline unsigned long tegra124_isp_clk_rate(struct tegra_isp *isp)
+ {
+ 	return 0;
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index 7582eaf8c..571848bc5 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -258,6 +258,19 @@ MODULE_PARM_DESC(vi_trace,
+ /* serialises the VI clock changes of both channels */
+ static DEFINE_MUTEX(tegra124_vi_clk_lock);
+ 
++/*
++ * While a channel captures through the ISP on PLL_C4, the VI runs from
++ * PLL_C4 at the ISP's rate, as the stock camera does (both at 420 MHz,
++ * within the 480 MHz the PMC core floor covers for the VI). The VI's PLL_P
++ * parent is restored at stop. isp_vi_pllc4=0 keeps the VI on PLL_P.
++ */
++static bool isp_vi_pllc4 = true;
++module_param(isp_vi_pllc4, bool, 0644);
++MODULE_PARM_DESC(isp_vi_pllc4,
++		 "Tegra124 ISP: run the VI from PLL_C4 with the ISP while capturing through it (default on, as stock)");
++static struct tegra_vi_channel *tegra124_vi_pllc4_chan;
++static struct clk *tegra124_vi_pllc4_saved;
++
+ static bool pp_single_shot;
+ module_param(pp_single_shot, bool, 0644);
+ MODULE_PARM_DESC(pp_single_shot,
+@@ -910,6 +923,12 @@ static void tegra124_vi_update_clock(struct tegra_vi_channel *chan, bool on)
+ 
+ 	chan->vi_clk_need = need;
+ 
++	/* the VI follows the ISP on PLL_C4: leave its rate alone */
++	if (tegra124_vi_pllc4_chan) {
++		mutex_unlock(&tegra124_vi_clk_lock);
++		return;
++	}
++
+ 	rate = base;
+ 	list_for_each_entry(c, &vi->vi_chans, list)
+ 		rate = max(rate, c->vi_clk_need);
+@@ -937,6 +956,55 @@ static void tegra124_vi_update_clock(struct tegra_vi_channel *chan, bool on)
+ 	mutex_unlock(&tegra124_vi_clk_lock);
+ }
+ 
++/* move the VI onto the ISP's PLL_C4 (on) or back to its saved parent */
++static void tegra124_vi_isp_clock(struct tegra_vi_channel *chan, bool on)
++{
++	struct tegra_vi *vi = chan->vi;
++	struct clk *pllc4, *old;
++	int err;
++
++	mutex_lock(&tegra124_vi_clk_lock);
++
++	if (!on) {
++		if (tegra124_vi_pllc4_chan == chan) {
++			err = clk_set_parent(vi->clk, tegra124_vi_pllc4_saved);
++			if (err)
++				dev_err(&chan->video.dev, "VI clock parent restore: %d\n", err);
++			tegra124_vi_pllc4_chan = NULL;
++			tegra124_vi_pllc4_saved = NULL;
++		}
++		mutex_unlock(&tegra124_vi_clk_lock);
++		return;
++	}
++
++	if (!isp_vi_pllc4 || tegra124_vi_pllc4_chan || !tegra124_isp_on_pllc4(vi->isp)) {
++		mutex_unlock(&tegra124_vi_clk_lock);
++		return;
++	}
++
++	pllc4 = clk_get_sys(NULL, "pll_c4");
++	if (IS_ERR(pllc4)) {
++		mutex_unlock(&tegra124_vi_clk_lock);
++		return;
++	}
++
++	old = clk_get_parent(vi->clk);
++	err = clk_set_parent(vi->clk, pllc4);
++	if (!err) {
++		tegra124_vi_pllc4_chan = chan;
++		tegra124_vi_pllc4_saved = old;
++		err = clk_set_rate(vi->clk, clk_get_rate(pllc4));
++	}
++	if (err)
++		dev_warn(&chan->video.dev, "VI clock on PLL_C4: %d\n", err);
++	else
++		dev_info(&chan->video.dev, "VI clock %lu Hz from PLL_C4 (with the ISP)\n",
++			 clk_get_rate(vi->clk));
++	clk_put(pllc4);
++
++	mutex_unlock(&tegra124_vi_clk_lock);
++}
++
+ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+ {
+ 	struct tegra_vi_channel *chan = vb2_get_drv_priv(vq);
+@@ -975,6 +1043,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+ 					chan->format.height, &shot);
+ 		if (ret < 0)
+ 			goto error_set_stream;
++		tegra124_vi_isp_clock(chan, true);
+ 	}
+ 
+ 	chan->isp_hblank = -1;
+@@ -1038,6 +1107,7 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+ 	tegra_channel_set_stream(chan, false);
+ error_isp:
+ 	if (chan->vi->isp) {
++		tegra124_vi_isp_clock(chan, false);
+ 		tegra124_isp_close(chan->vi->isp);
+ 		tegra124_isp_unpace_source(chan);
+ 	}
+@@ -1066,6 +1136,7 @@ static void tegra124_vi_stop_streaming(struct vb2_queue *vq)
+ 	vi_step(chan, "stop: capture threads stopped, sensor off");
+ 	tegra_channel_set_stream(chan, false);
+ 	if (chan->vi->isp) {
++		tegra124_vi_isp_clock(chan, false);
+ 		tegra124_isp_close(chan->vi->isp);
+ 		tegra124_isp_unpace_source(chan);
+ 	}
+-- 
+2.34.1
+

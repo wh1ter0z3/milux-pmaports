@@ -1,0 +1,45 @@
+From b7cb33c5743871ec77ad5cf46753ff08c4063f32 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 15:30:53 +0000
+Subject: [PATCH 78/78] iio: accel: st_sensorhub_accel: start the sensors at
+ their lowest rate
+
+The sensors are only polled: iio-sensor-proxy reads the accelerometer
+for autorotation through read_raw. Every sample the hub takes still
+raises its data-ready interrupt, and the driver answers each with an
+I2C exchange (wake line, GLOBAL_DRDY read). At the 15 Hz default that
+is about 300 wakeups/s on an idle desktop: the I2C1 interrupt thread
+(~110/s), the hub interrupt thread, the kworkers it wakes and
+iio-sensor-proxy, measured with sched_waking on the Mi Pad 1.
+
+Start at the lowest rate the hub offers (5 Hz). A reader that wants
+more can still set sampling_frequency. The first read after the idle
+switch-off now waits two 200 ms periods instead of two 67 ms periods.
+
+---
+ drivers/iio/accel/st_sensorhub_accel.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iio/accel/st_sensorhub_accel.c b/drivers/iio/accel/st_sensorhub_accel.c
+index 2c577b019..85bc31f90 100644
+--- a/drivers/iio/accel/st_sensorhub_accel.c
++++ b/drivers/iio/accel/st_sensorhub_accel.c
+@@ -788,7 +788,14 @@ static struct st_hub_sensor *st_hub_sensor_init(struct st_hub *hub,
+ 	s->hub = hub;
+ 	s->desc = desc;
+ 	s->gain = gain;
+-	s->odr = desc->odr_avail[1];
++	/*
++	 * Lowest rate by default: the sensors are only polled (iio-sensor-proxy
++	 * reads the accelerometer for autorotation), and every sample the hub
++	 * takes raises a data-ready interrupt that costs an I2C exchange. At
++	 * 15 Hz that kept the I2C bus and the CPUs busy ~300 wakeups/s on an
++	 * idle desktop. Faster rates stay available in sampling_frequency.
++	 */
++	s->odr = desc->odr_avail[0];
+ 	INIT_DELAYED_WORK(&s->off_work, st_hub_sensor_off_work);
+ 
+ 	ret = devm_mutex_init(dev, &s->lock);
+-- 
+2.34.1
+

@@ -1,0 +1,32 @@
+From 77a7f58ee86d7388ea742f55f00a8cc6cf4542fb Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 19:04:32 +0000
+Subject: [PATCH 97/97] ARM: tegra: mocha: let the idle eMMC host runtime
+ suspend
+
+Mark the eMMC host no-sdio/no-sd, so that sdhci-tegra runtime suspends it
+when idle and its HS200 core voltage vote (the nominal 1.15 V) goes away
+between requests. With the core DVFS defaults the idle core voltage is
+then about 0.95 V.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index d4b064e79..8fc37c488 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2578,6 +2578,9 @@ sdmmc4: mmc@700b0600 {
+ 
+ 		mmc-hs200-1_8v;
+ 		non-removable;
++		/* eMMC only: lets the idle host runtime suspend (core DVFS) */
++		no-sdio;
++		no-sd;
+ 
+ 		vmmc-supply = <&vdd_hv_sdmmc>;
+ 		vqmmc-supply = <&vdd_1v8_vio>;
+-- 
+2.34.1
+

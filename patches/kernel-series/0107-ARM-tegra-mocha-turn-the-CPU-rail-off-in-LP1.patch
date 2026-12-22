@@ -1,0 +1,28 @@
+From a5365507438c023c840a9426536903548a2ebe36 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 14 Dec 2026 13:38:25 +0000
+Subject: [PATCH] ARM: tegra: mocha: turn the CPU rail off in LP1
+
+vdd_cpu (Palmas SMPS123, roof/floor on ENABLE1 = CPU_PWR_REQ) had ti,mode-sleep = <3>, forced PWM,
+so the rail stayed on in LP1. The vendor DT sets no sleep mode (off). Measured with the runtime
+register change: 20-min LP1 drain 85 -> 54 mA, resume fine.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 327f88173..6152facd4 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1473,7 +1473,6 @@ vdd_cpu: smps123 {
+ 						regulator-always-on;
+ 						regulator-boot-on;
+ 						ti,roof-floor = <1>;
+-						ti,mode-sleep = <3>;
+ 					};
+ 
+ 					vdd_gpu: smps45 {
+-- 
+2.34.1
+

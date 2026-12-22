@@ -1,0 +1,7 @@
+# MiLux (device-xiaomi-mocha): fallback for a card without its UCM profile. The Mi Pad card normally loads the UCM
+# HiFi profile (Speaker / Headphones / Mic / Headset ports, switched on jack events), where this command fails
+# harmlessly. Without UCM, PulseAudio's generic profile is marked "unavailable" without headphones and the card
+# would start with profile "off" (no sound): then this keeps output + input on.
+.nofail
+set-card-profile alsa_card.platform-sound output:stereo-fallback+input:stereo-fallback
+.fail

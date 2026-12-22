@@ -1,0 +1,10 @@
+[Unit]
+Description=Mi Pad power limits and low-battery guard
+After=local-fs.target
+[Service]
+Type=simple
+ExecStartPre=/usr/sbin/mocha-power start
+ExecStart=/usr/sbin/mocha-power run
+Restart=always
+[Install]
+WantedBy=multi-user.target

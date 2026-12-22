@@ -1,0 +1,33 @@
+#!/bin/sh
+# Plymouth: the mocha-charge theme (postmarketOS logo + charging screen), unless the administrator chose another
+conf=/etc/plymouth/plymouthd.conf
+if ! grep -q '^Theme=' "$conf" 2>/dev/null || grep -q '^Theme=pmos-spin' "$conf" 2>/dev/null; then
+	mkdir -p /etc/plymouth
+	printf '%s\n' '# device-xiaomi-mocha: postmarketOS logo + charging screen (mocha-charger)' '[Daemon]' \
+		'Theme=mocha-charge' > "$conf"
+fi
+# the charge gate became mocha-charger
+systemctl disable mocha-charge-gate.service >/dev/null 2>&1
+systemctl enable mocha-charger.service >/dev/null 2>&1
+# the initramfs carries /etc/plymouth and the themes
+command -v mkinitfs >/dev/null && mkinitfs >/dev/null 2>&1
+# tuned-ppd: "Performance" on battery = performance-battery (balanced ondemand ramp); ppd.conf belongs to tuned-ppd
+ppd=/etc/tuned/ppd.conf
+if [ -f "$ppd" ] && ! awk '/^\[/{b=($0=="[battery]")} b&&/^performance=/{f=1} END{exit !f}' "$ppd"; then
+	awk '{print} $0=="[battery]"{print "performance=performance-battery"}' "$ppd" > "$ppd.mocha" && mv "$ppd.mocha" "$ppd"
+fi
+
+# MiLux: wheel users (the tablet's owner) get the video group, so the brightness controls work without sudo
+for u in $(getent group wheel | cut -d: -f4 | tr ',' ' '); do
+	[ "$u" = root ] && continue
+	id -nG "$u" 2>/dev/null | grep -qw video || addgroup "$u" video 2>/dev/null || true
+done
+# PulseAudio: the card fallback now comes with this package (".nofail": the UCM profile normally wins); an
+# older copy from the image (no .nofail) would stop PulseAudio from starting once UCM is there
+pa=/etc/pulse/default.pa.d/91-mocha-card-profile.pa
+[ -f "$pa.apk-new" ] && mv -f "$pa.apk-new" "$pa"
+# automatic brightness: the user unit on for every user (Settings > Display turns it off per user)
+systemctl --global enable milux-autobrightness.service >/dev/null 2>&1 || true
+# the light sensor's 4000 lux range now, not only from the next boot
+udevadm trigger -s iio --attr-match=name=isl29035 -c add >/dev/null 2>&1 || true
+exit 0

@@ -1,0 +1,22 @@
+#!/bin/sh
+# mocha-top: one line per second with what htop cannot show on the Mi Pad: CPU load/clock, GPU load/clock
+# (gpu_load needs kernel r101+), memory clock, temperatures, battery power, RAM. mocha-top [interval]
+I=${1:-1}
+G=/sys/class/devfreq/57000000.gpu; E=/sys/class/devfreq/6000c800.actmon
+GL=$(ls /sys/devices/platform/*/57000000.gpu/gpu_load /sys/devices/platform/57000000.gpu/gpu_load 2>/dev/null | head -1)
+B=/sys/class/power_supply/bq27520g4-0; Z=/sys/class/thermal
+zone() { for z in $Z/thermal_zone*; do [ "$(cat $z/type)" = "$1" ] && { echo $(( $(cat $z/temp) / 1000 )); return; }; done; echo -; }
+cpu() { awk '/^cpu /{print $2+$3+$4+$6+$7+$8, $5}' /proc/stat; }
+set -- $(cpu); b0=$1; i0=$2
+printf '%-8s %5s %9s %5s %9s %8s %15s %7s %6s\n' time CPU% CPU-MHz GPU% GPU-MHz EMC-MHz "cpu/gpu/skin C" Bat-W RAM-MB
+while sleep "$I"; do
+    set -- $(cpu); db=$(($1 - b0)); di=$(($2 - i0)); b0=$1; i0=$2
+    mhz=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq)
+    v=$(cat $B/voltage_now); c=$(cat $B/current_now)
+    printf '%-8s %5d %9d %5s %9d %8s %15s %7s %6d\n' "$(date +%T)" $((100 * db / (db + di + 1))) $((mhz / 1000)) \
+        "$( [ -n "$GL" ] && cat "$GL" || echo -)" $(( $(cat $G/cur_freq) / 1000000 )) \
+        "$( [ -r $E/cur_freq ] && echo $(( $(cat $E/cur_freq) / 1000000 )) || echo -)" \
+        "$(zone cpu-thermal)/$(zone gpu-thermal)/$(zone tmp451-skin-thermal)" \
+        "$(awk -v v=$v -v c=$c 'BEGIN { printf "%.2f", v * c / 1e12 }')" \
+        $(( ( $(awk '/MemTotal/{print $2}' /proc/meminfo) - $(awk '/MemAvailable/{print $2}' /proc/meminfo) ) / 1024 ))
+done

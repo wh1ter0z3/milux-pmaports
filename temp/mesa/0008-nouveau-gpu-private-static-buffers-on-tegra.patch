@@ -1,0 +1,66 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau: GPU-private static buffers on Tegra
+
+Tegra has no VRAM, so every buffer lives in GART and vertex, index and constant buffers are written through CPU
+mappings. The kernel must map CPU-mapped buffers volatile (bypassing the GPU L2), so every vertex fetch goes to
+DRAM: geometry ran at ~65 % of NVIDIA's driver on a Tegra K1.
+
+Kernels that place VRAM-domain buffers in system memory as GPU-private, L2-cacheable buffers accept a VRAM
+allocation on a UMA device; probe for that at screen creation and then allocate DEFAULT/IMMUTABLE vertex, index and
+constant buffers in the VRAM domain, so they take the existing staging-upload paths and are never CPU-mapped.
+Textures and render targets are unchanged. Geometry test: 50 -> ~95 Mtri/s.
+
+---
+diff -u -r orig7/src/gallium/drivers/nouveau/nouveau_buffer.c mesa-26.3.1/src/gallium/drivers/nouveau/nouveau_buffer.c
+--- a/src/gallium/drivers/nouveau/nouveau_buffer.c	2026-12-09 06:33:58.932945732 +0000
++++ b/src/gallium/drivers/nouveau/nouveau_buffer.c	2026-12-09 08:23:56.236191780 +0000
+@@ -715,6 +715,15 @@
+          buffer->domain = NOUVEAU_BO_GART;
+    }
+ 
++   /* With GPU-private VRAM on a shared-memory GPU (see nouveau_screen.c), keep static vertex, index and constant
++    * data there: it is uploaded through staging copies instead of CPU mappings, so the GPU can cache it.
++    */
++   if (screen->uma_private_vram && buffer->domain == NOUVEAU_BO_GART &&
++       !(buffer->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
++       (buffer->base.usage == PIPE_USAGE_DEFAULT || buffer->base.usage == PIPE_USAGE_IMMUTABLE) &&
++       (buffer->base.bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER)))
++      buffer->domain = NOUVEAU_BO_VRAM;
++
+    ret = nouveau_buffer_allocate(screen, buffer, buffer->domain);
+ 
+    if (ret == false)
+diff -u -r orig7/src/gallium/drivers/nouveau/nouveau_screen.c mesa-26.3.1/src/gallium/drivers/nouveau/nouveau_screen.c
+--- a/src/gallium/drivers/nouveau/nouveau_screen.c	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/nouveau/nouveau_screen.c	2026-12-09 08:23:56.236191780 +0000
+@@ -457,6 +457,19 @@
+                                        &mm_config);
+    screen->mm_VRAM = nouveau_mm_create(dev, NOUVEAU_BO_VRAM, &mm_config);
+ 
++   /* Shared-memory GPUs (Tegra) have no VRAM, but newer kernels place VRAM-domain buffers in system memory as
++    * GPU-private buffers the GPU L2 may cache (CPU-mapped buffers cannot be). Probe with a tiny allocation:
++    * older kernels refuse it.
++    */
++   if (screen->is_uma && !dev->vram_size) {
++      struct nouveau_bo *bo = NULL;
++
++      if (!nouveau_bo_new(dev, NOUVEAU_BO_VRAM, 0, 4096, NULL, &bo)) {
++         screen->uma_private_vram = true;
++         nouveau_bo_ref(NULL, &bo);
++      }
++   }
++
+    return 0;
+ 
+ err:
+diff -u -r orig7/src/gallium/drivers/nouveau/nouveau_screen.h mesa-26.3.1/src/gallium/drivers/nouveau/nouveau_screen.h
+--- a/src/gallium/drivers/nouveau/nouveau_screen.h	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/nouveau/nouveau_screen.h	2026-12-09 08:23:56.236191780 +0000
+@@ -67,6 +67,7 @@
+ 
+    bool has_svm;
+    bool is_uma;
++   bool uma_private_vram; /* VRAM-domain buffers are GPU-private system memory (Tegra) */
+    bool disable_fences;
+    void *svm_cutout;
+    size_t svm_cutout_size;

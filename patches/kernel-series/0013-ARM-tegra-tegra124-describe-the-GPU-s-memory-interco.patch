@@ -1,0 +1,32 @@
+From c93df15bf17e2afb08729beea5c18dd7b3fafb02 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 05:38:40 +0000
+Subject: [PATCH 13/15] ARM: tegra: tegra124: describe the GPU's memory
+ interconnects
+
+GK20A reads and writes through the MC clients gpusrd and gpuswr. With the paths in the DT the GPU driver can ask
+the EMC for bandwidth (the display controllers already do), instead of leaving the memory clock to the activity
+monitor alone.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124.dtsi | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index ce4efa1de..aae299362 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -334,6 +334,10 @@ gpu@57000000 {
+ 
+ 		iommus = <&mc TEGRA_SWGROUP_GPU>;
+ 
++		interconnects = <&mc TEGRA124_MC_GPUSRD &emc>,
++				<&mc TEGRA124_MC_GPUSWR &emc>;
++		interconnect-names = "read", "write";
++
+ 		status = "disabled";
+ 	};
+ 
+-- 
+2.34.1
+

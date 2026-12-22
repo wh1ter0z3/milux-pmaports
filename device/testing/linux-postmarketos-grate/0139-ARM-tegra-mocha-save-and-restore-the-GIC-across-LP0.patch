@@ -1,0 +1,76 @@
+From d3290450c3700dbebd3c85698e49ae8d9d2820ff Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 16 Dec 2026 18:52:57 +0000
+Subject: [PATCH] ARM: tegra: mocha: save and restore the GIC across LP0
+
+With the CPU power-good fix, LP0 on the Mi Pad comes back from the main cluster. TLK returns to
+tegra_resume, and the trace runs through the IRAM, clock, PMC and CPU complex restore (step 0x24),
+then stops. LP0 powers off the core domain. On Tegra124 that includes the GIC (0x50041000, outside
+the CPU complex), which LP1 keeps powered. The LP2 idle path wraps its power-down in
+cpu_cluster_pm_enter()/exit() so the GIC driver saves and restores the distributor; the suspend path
+did not, so after LP0 no interrupt was delivered.
+
+In LP0 (only), call cpu_pm_enter() and cpu_cluster_pm_enter() before the CPU goes down, and
+cpu_cluster_pm_exit() and cpu_pm_exit() after the CPU complex is restored. This also covers the arch
+timer and VFP CPU PM users. A refusal falls back to LP1. New trace step 0x25 after the restore.
+
+---
+ arch/arm/mach-tegra/pm.c | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index b94dd900b..c6a68fffa 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -445,7 +445,7 @@ static void tegra_lp0_trace_report(void)
+ 	if (readl(tegra_lp0_trace) != TEGRA_LP0_TRACE_MAGIC)
+ 		return;
+ 
+-	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
++	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x25 GIC/CPU PM, 0x40 all resumed)\n",
+ 		readl(tegra_lp0_trace + 1));
+ 	pr_warn("LP0:   detail word %#x (IRAM offset reached while saving)\n", readl(tegra_lp0_trace + 3));
+ 	pr_warn("LP0:   lp0_debug %#x, warm boot code markers %#x (entry) %#x (end, watchdog armed)\n", readl(tegra_lp0_trace + 2),
+@@ -580,6 +580,25 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 		sleep_func = tegra_sleep_core_lp0;
+ 	}
+ 
++	/*
++	 * LP0 powers off the core domain, which on Tegra124 includes the GIC (0x50041000, outside the CPU
++	 * complex): save and restore it (and the other CPU PM users: arch timer, VFP) as the LP2 idle
++	 * path does, or no interrupt is delivered after the warm boot. LP1 keeps it powered.
++	 */
++	if (mode == TEGRA_SUSPEND_LP0) {
++		err = cpu_pm_enter();
++		if (!err) {
++			err = cpu_cluster_pm_enter();
++			if (err)
++				cpu_pm_exit();
++		}
++		if (err) {
++			pr_warn("LP0: CPU PM notifier refused (%d), suspending in LP1\n", err);
++			mode = TEGRA_SUSPEND_LP1;
++			sleep_func = tegra_sleep_func;
++		}
++	}
++
+ 	pr_info("Entering suspend state %s\n", lp_state[mode]);
+ 
+ 	tegra_pm_set(mode);
+@@ -627,8 +646,12 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 	}
+ 	restore_cpu_complex();
+ 
+-	if (mode == TEGRA_SUSPEND_LP0)
++	if (mode == TEGRA_SUSPEND_LP0) {
+ 		tegra_lp0_trace_step(0x24);
++		cpu_cluster_pm_exit();
++		cpu_pm_exit();
++		tegra_lp0_trace_step(0x25);
++	}
+ 
+ 	local_fiq_enable();
+ 
+-- 
+2.34.1
+

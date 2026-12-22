@@ -1,0 +1,52 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau: write-combined staging and scratch buffers on Tegra
+
+On shared-memory GPUs (Tegra) GART buffers are CPU-cached and the kernel cleans/invalidates the CPU caches over
+the whole buffer around GPU use. Texture uploads allocate a fresh staging buffer per transfer and pay that over its
+full size every time; scratch buffers (user vertex arrays) are cleaned on every submission. Both are only written by
+the CPU, so ask for coherent (write-combined) memory for them when the screen is UMA. Read transfers keep cached
+buffers.
+
+---
+diff -u -r orig/src/gallium/drivers/nouveau/nouveau_buffer.c mesa-26.3.1/src/gallium/drivers/nouveau/nouveau_buffer.c
+--- a/src/gallium/drivers/nouveau/nouveau_buffer.c	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/nouveau/nouveau_buffer.c	2026-12-09 06:33:58.932945732 +0000
+@@ -934,8 +934,15 @@
+ nouveau_scratch_bo_alloc(struct nouveau_context *nv, struct nouveau_bo **pbo,
+                          unsigned size)
+ {
+-   return nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART | NOUVEAU_BO_MAP,
+-                         4096, size, NULL, pbo);
++   uint32_t flags = NOUVEAU_BO_GART | NOUVEAU_BO_MAP;
++
++   /* scratch data is only written by the CPU (user vertex arrays, translated vertices, blit vertices): on
++    * shared-memory GPUs (Tegra) use write-combined memory, which needs no CPU cache maintenance
++    */
++   if (nv->screen->is_uma && nv->screen->drm->version >= 0x01000202)
++      flags |= NOUVEAU_BO_COHERENT;
++
++   return nouveau_bo_new(nv->screen->device, flags, 4096, size, NULL, pbo);
+ }
+ 
+ static void
+diff -u -r orig/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c mesa-26.3.1/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c	2026-12-09 06:33:58.931945712 +0000
+@@ -437,7 +437,16 @@
+ 
+    size = tx->base.layer_stride;
+ 
+-   ret = nouveau_bo_new(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0,
++   /* Write-only uploads on shared-memory GPUs (Tegra): a write-combined staging buffer needs no CPU cache
++    * invalidate/clean around the copy, which a cached one gets over its whole size on every transfer. Reads
++    * keep a cached buffer.
++    */
++   uint32_t bo_flags = NOUVEAU_BO_GART | NOUVEAU_BO_MAP;
++   if (!(usage & PIPE_MAP_READ) && nvc0->screen->base.is_uma &&
++       nvc0->screen->base.drm->version >= 0x01000202)
++      bo_flags |= NOUVEAU_BO_COHERENT;
++
++   ret = nouveau_bo_new(dev, bo_flags, 0,
+                         size * tx->nlayers, NULL, &tx->rect[1].bo);
+    if (ret) {
+       pipe_resource_reference(&tx->base.resource, NULL);

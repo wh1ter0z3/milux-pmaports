@@ -1,0 +1,2 @@
+# device-xiaomi-mocha: user units (postmarketos-base applies user presets to new units after install)
+enable milux-autobrightness.service

@@ -1,0 +1,59 @@
+From 98156370c13ae5286c87b82f4fb71b11558f4374 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 17 Dec 2026 07:16:44 +0000
+Subject: [PATCH] clk: tegra: re-program PLLU and the UTMIP PLL after Tegra124
+ LP0
+
+On LP0 exit the boot ROM enables the USB PLLs itself, with their software override (TRM 19.7.6.2,
+USB LP0 exit). The UTMIP PLL configuration (UTMIP_PLL_CFG1/2) comes back at its reset values. The
+generic PLL restore skips a PLL that already reads enabled, so PLLU stayed under the boot ROM's
+override and the UTMIP PLL unprogrammed. On the Mi Pad the ChipIdea USB controller's resume then
+stalled (the last device PM callback recorded before the hang was ci_hdrc.0).
+
+clk_pllu_tegra114_enable() handles an already-running PLLU: it waits for lock, programs
+UTMIP_PLL_CFG1/2 and clears PLLU_BASE_OVERRIDE. Call it in restore_context when PLLU is in use, even if
+it reads enabled. Switchable at runtime with clk_pll.pllu_lp0_reprogram (default on).
+
+---
+ drivers/clk/tegra/clk-pll.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/clk/tegra/clk-pll.c b/drivers/clk/tegra/clk-pll.c
+index c14b04d35..3124cb87f 100644
+--- a/drivers/clk/tegra/clk-pll.c
++++ b/drivers/clk/tegra/clk-pll.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/slab.h>
++#include <linux/moduleparam.h>
+ #include <linux/io.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+@@ -2055,8 +2056,23 @@ static void clk_pllre_restore_context(struct clk_hw *hw)
+ 	clk_pll_restore_context_ops(hw, clk_pllre_set_rate, clk_pll_enable, clk_pll_disable);
+ }
+ 
++/*
++ * clk_pll.pllu_lp0_reprogram (runtime, default on): after a Tegra124 LP0 the boot ROM has PLLU
++ * running under its SW override (TRM 19.7.6.2, USB LP0 exit) and the UTMIP PLL configuration
++ * (UTMIP_PLL_CFG1/2) is back at its reset values. The generic restore skips a PLL that reads enabled,
++ * which left both that way and the USB PHY on a misconfigured PLL. clk_pllu_tegra114_enable() copes
++ * with an already-running PLLU: it re-programs UTMIP_PLL_CFG1/2 and clears PLLU_BASE_OVERRIDE.
++ */
++static bool pllu_lp0_reprogram = true;
++module_param(pllu_lp0_reprogram, bool, 0644);
++MODULE_PARM_DESC(pllu_lp0_reprogram, "Re-program PLLU/UTMIP PLL in restore_context even if PLLU runs (LP0)");
++
+ static void clk_pllu_tegra114_restore_context(struct clk_hw *hw)
+ {
++	if (pllu_lp0_reprogram && clk_pll_is_enabled(hw) && __clk_get_enable_count(hw->clk)) {
++		clk_pllu_tegra114_enable(hw);
++		return;
++	}
+ 	clk_pll_restore_context_ops(hw, NULL, clk_pllu_tegra114_enable, clk_pll_disable);
+ }
+ 
+-- 
+2.34.1
+

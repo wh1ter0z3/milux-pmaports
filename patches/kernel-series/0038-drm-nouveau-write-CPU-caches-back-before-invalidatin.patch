@@ -1,0 +1,43 @@
+From a9928704557c2cc302a961c4d041876363d93406 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 10 Dec 2026 18:47:16 +0000
+Subject: [PATCH] drm/nouveau: write CPU caches back before invalidating them
+ for the CPU
+
+On non-coherent platforms (Tegra) nouveau_bo_sync_for_cpu(), run on every
+GEM_CPU_PREP, invalidates the CPU caches over the buffer object. CPU writes are
+only cleaned on submission (nouveau_bo_sync_for_device() from validate or
+CPU_FINI, which userspace does not call), so lines the CPU wrote since the last
+submission are still dirty at that point, and an invalidate drops them: a
+read-map of one suballocation (Mesa keeps many small buffers in one object)
+loses pending CPU writes to its neighbours, and a map of a buffer the CPU just
+wrote without submitting returns the old contents.
+
+Clean before invalidating. The whole-cache path (nouveau_bo_sync_cache_all())
+already cleans and invalidates.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_bo.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index bf4ebb45c..230c00bd8 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -922,6 +922,13 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
+ 			++num_pages;
+ 		}
+ 
++		/*
++		 * Write back first: the CPU may have written the buffer since it was last cleaned (it is cleaned on
++		 * submission, not on unmap), and invalidating would drop those lines: suballocated buffers share one
++		 * buffer object, so preparing one for a read must not lose writes to the others.
++		 */
++		dma_sync_single_for_device(drm->dev->dev, ttm_dma->dma_address[i],
++					   num_pages * PAGE_SIZE, DMA_TO_DEVICE);
+ 		dma_sync_single_for_cpu(drm->dev->dev, ttm_dma->dma_address[i],
+ 					num_pages * PAGE_SIZE, DMA_FROM_DEVICE);
+ 		i += num_pages;
+-- 
+2.34.1
+

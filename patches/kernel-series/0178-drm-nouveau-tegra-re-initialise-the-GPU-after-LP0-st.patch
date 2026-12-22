@@ -1,0 +1,142 @@
+From 27dba3a3b3784de555093f7b525a9f98a1fbb465 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 17 Dec 2026 05:46:56 +0000
+Subject: [PATCH] drm/nouveau: tegra: re-initialise the GPU after LP0, stop
+ devfreq before teardown
+
+Two fixes on the Mi Pad (GK20A).
+
+LP0: the GPU rail stays on, but its clock and reset live in the core-domain CAR, which LP0 powers off,
+so the GPU comes back reset. nouveau's pstate work then slides a GPCPLL it believes is running
+("gk20a_pllg_slide ... timeout" WARN) and the bus hangs a few seconds after resume. When LP0 is armed,
+the platform system suspend now saves the GPU state with nouveau_do_suspend() (system semantics), and
+resume re-initialises it with nouveau_do_resume(), as for a PCI GPU after D3cold. LP0 rail gating
+(nouveau.tegra_lp0_railgate) is now off by default: it hung the suspend on this device.
+
+Removal: the gk20a devfreq device is devm-managed on the platform device and outlived the nvkm
+teardown. Its monitor then polled a freed GPU (panic in devfreq_simple_ondemand_func ->
+gk20a_devfreq_get_dev_status on "modprobe -r nouveau"). Suspend the devfreq monitor before removing
+the DRM device.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c      | 13 +++++++
+ drivers/gpu/drm/nouveau/nouveau_drv.h      |  2 ++
+ drivers/gpu/drm/nouveau/nouveau_platform.c | 40 +++++++++++++++++++---
+ 3 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 9d8b9c307..e56271454 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -1251,6 +1251,19 @@ nouveau_pmops_runtime_resume(struct device *dev)
+ 	return ret;
+ }
+ 
++/* Tegra LP0 without rail gating: full save and re-init (system suspend semantics) */
++int
++nouveau_platform_lp0_suspend(struct nouveau_drm *drm)
++{
++	return nouveau_do_suspend(drm, false);
++}
++
++int
++nouveau_platform_lp0_resume(struct nouveau_drm *drm)
++{
++	return nouveau_do_resume(drm, false);
++}
++
+ /* Tegra rail gating (nouveau_platform.c runtime PM ops) */
+ int
+ nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 8d37296ec..63f3424c8 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -338,6 +338,8 @@ bool nouveau_pmops_runtime(void);
+ int nouveau_platform_runtime_suspend(struct nouveau_drm *);
+ int nouveau_platform_runtime_resume(struct nouveau_drm *);
+ int nouveau_platform_railgate_suspend(struct nouveau_drm *);
++int nouveau_platform_lp0_suspend(struct nouveau_drm *);
++int nouveau_platform_lp0_resume(struct nouveau_drm *);
+ int nouveau_platform_railgate_resume(struct nouveau_drm *);
+ struct drm_device *
+ nouveau_platform_device_create(const struct nvkm_device_tegra_func *,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 37348b0a0..9b0fe860c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -43,6 +43,12 @@ static void nouveau_platform_remove(struct platform_device *pdev)
+ {
+ 	struct nouveau_drm *drm = platform_get_drvdata(pdev);
+ 
++	/*
++	 * The gk20a devfreq device is devm-managed on this platform device and outlives the nvkm
++	 * teardown below: stop its monitor first, or its next poll reads a freed GPU (panic on
++	 * "modprobe -r nouveau" in devfreq_simple_ondemand_func -> gk20a_devfreq_get_dev_status).
++	 */
++	gk20a_devfreq_suspend(&pdev->dev);
+ 	nouveau_drm_device_remove(drm);
+ }
+ 
+@@ -63,10 +69,17 @@ static bool nouveau_platform_rail_gated(struct device *dev)
+  * clamp and stop it, and switch vdd_gpu off for the transition even though the DT keeps it
+  * always-on (nouveau hangs if the rail drops while it runs); resume powers it up and restores.
+  */
+-static bool nouveau_tegra_lp0_railgate = true;
++static bool nouveau_tegra_lp0_railgate;
+ module_param_named(tegra_lp0_railgate, nouveau_tegra_lp0_railgate, bool, 0644);
+-MODULE_PARM_DESC(tegra_lp0_railgate, "Tegra GPU: rail-gate and clamp across LP0 (default on)");
++MODULE_PARM_DESC(tegra_lp0_railgate, "Tegra GPU: rail-gate and clamp across LP0 (default off; hangs LP1 on the Mi Pad)");
+ static bool nouveau_platform_lp0_gated;
++/*
++ * Without rail gating the GPU stays powered through LP0, but its clock and reset in the core-domain
++ * CAR are lost and come back reset: the GPU loses its state (GPCPLL included), and nouveau's next
++ * pstate change times out sliding a GPCPLL it believes is running, then hangs the bus. Save the GPU
++ * state as for a system suspend and re-initialise it on resume, as on a PCI GPU after D3cold.
++ */
++static bool nouveau_platform_lp0_saved;
+ 
+ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
+ {
+@@ -76,9 +89,21 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
+ 	if (nouveau_platform_rail_gated(dev))
+ 		return 0;
+ 	ret = gk20a_devfreq_suspend(dev);
+-	if (ret || !drm || !nouveau_tegra_lp0_railgate || !tegra_pmc_lp0_armed())
++	if (ret || !drm || !tegra_pmc_lp0_armed())
+ 		return ret;
+ 
++	if (!nouveau_tegra_lp0_railgate) {
++		ret = nouveau_platform_lp0_suspend(drm);
++		if (ret) {
++			dev_warn(dev, "LP0: GPU state save failed: %d\n", ret);
++			gk20a_devfreq_resume(dev);
++			return ret;
++		}
++		nouveau_platform_lp0_saved = true;
++		dev_info(dev, "LP0: GPU state saved\n");
++		return 0;
++	}
++
+ 	ret = nouveau_platform_railgate_suspend(drm);
+ 	if (ret) {
+ 		dev_warn(dev, "LP0: GPU rail gating failed: %d, keeping it powered\n", ret);
+@@ -95,7 +120,14 @@ static int __maybe_unused nouveau_platform_resume(struct device *dev)
+ {
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+ 
+-	if (nouveau_platform_lp0_gated) {
++	if (nouveau_platform_lp0_saved) {
++		int ret;
++
++		nouveau_platform_lp0_saved = false;
++		ret = nouveau_platform_lp0_resume(drm);
++		if (ret)
++			dev_err(dev, "LP0: GPU re-init failed: %d\n", ret);
++	} else if (nouveau_platform_lp0_gated) {
+ 		int ret;
+ 
+ 		nouveau_platform_lp0_gated = false;
+-- 
+2.34.1
+

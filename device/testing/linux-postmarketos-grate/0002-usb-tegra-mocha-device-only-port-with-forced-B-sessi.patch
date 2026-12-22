@@ -1,0 +1,77 @@
+From e0fb64f91e10b27cd5c040a14bce4f5f34804724 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 8 Dec 2026 13:46:09 +0530
+Subject: [PATCH 2/8] usb: tegra: mocha: device-only port with forced B session
+ (USB networking)
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 11 +++++------
+ drivers/usb/chipidea/ci_hdrc_tegra.c               |  3 +++
+ drivers/usb/phy/phy-tegra-usb.c                    |  3 +++
+ 3 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index e291dcdfd..f19946243 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2471,16 +2471,14 @@ i2s@70301300 {		/* i2s3 */
+ 	usb1: usb@7d000000 {
+ 		compatible = "nvidia,tegra124-udc";
+ 		status = "okay";
+-		dr_mode = "otg";
++		/* device-only for now (USB networking/SSH): OTG role detection doesn't work on this board yet */
++		dr_mode = "peripheral";
++		mocha,force-vbus-active;
+ 
+ 		hnp-disable;
+ 		srp-disable;
+ 		adp-disable;
+ 
+-		usb-role-switch;
+-		extcon = <&bq24192>, <&palmas_extcon>; /* vbus, id */
+-		vbus-supply = <&usb_otg_vbus>;
+-
+ 		port {
+ 			usb_in: endpoint {
+ 				remote-endpoint = <&connector_out>;
+@@ -2490,7 +2488,8 @@ usb_in: endpoint {
+ 
+ 	usb-phy@7d000000 {
+ 		status = "okay";
+-		dr_mode = "otg";
++		dr_mode = "peripheral";
++		mocha,b-session-valid;
+ 		nvidia,xcvr-lsfslew = <2>;
+ 		nvidia,xcvr-lsrslew = <2>;
+ 		vbus-supply = <&avdd_usb>;
+diff --git a/drivers/usb/chipidea/ci_hdrc_tegra.c b/drivers/usb/chipidea/ci_hdrc_tegra.c
+index f3f6dffd8..ae934c1d4 100644
+--- a/drivers/usb/chipidea/ci_hdrc_tegra.c
++++ b/drivers/usb/chipidea/ci_hdrc_tegra.c
+@@ -325,6 +325,9 @@ static int tegra_usb_probe(struct platform_device *pdev)
+ 	usb->soc = soc;
+ 	usb->data.name = "tegra-usb";
+ 	usb->data.flags = soc->flags;
++	/* Mi Pad (mocha): VBUS reaches the SoC only through the PMIC, so the controller never sees a session */
++	if (of_property_read_bool(pdev->dev.of_node, "mocha,force-vbus-active"))
++		usb->data.flags |= CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS;
+ 	usb->data.usb_phy = usb->phy;
+ 	usb->data.dr_mode = soc->dr_mode;
+ 	usb->data.capoffset = DEF_CAPOFFSET;
+diff --git a/drivers/usb/phy/phy-tegra-usb.c b/drivers/usb/phy/phy-tegra-usb.c
+index 2bf2e029a..b9ef184b4 100644
+--- a/drivers/usb/phy/phy-tegra-usb.c
++++ b/drivers/usb/phy/phy-tegra-usb.c
+@@ -630,6 +630,9 @@ static int utmi_phy_power_on(struct tegra_usb_phy *phy)
+ 		val = readl_relaxed(base + USB_PHY_VBUS_SENSORS);
+ 		val &= ~(A_VBUS_VLD_WAKEUP_EN | A_SESS_VLD_WAKEUP_EN);
+ 		val &= ~(B_SESS_VLD_WAKEUP_EN);
++		/* Mi Pad (mocha): no VBUS sense on this PHY; report a valid B session (SW enable + value) */
++		if (of_property_read_bool(phy->u_phy.dev->of_node, "mocha,b-session-valid"))
++			val |= BIT(11) | BIT(12);
+ 		writel_relaxed(val, base + USB_PHY_VBUS_SENSORS);
+ 
+ 		val = readl_relaxed(base + UTMIP_BAT_CHRG_CFG0);
+-- 
+2.53.0
+

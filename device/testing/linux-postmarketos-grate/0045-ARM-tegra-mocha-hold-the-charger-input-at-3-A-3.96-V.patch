@@ -1,0 +1,36 @@
+From 8682928d91fb5cb199c7913e7f88d084229676a3 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 11 Dec 2026 19:34:35 +0000
+Subject: [PATCH 45/45] ARM: tegra: mocha: hold the charger input at 3 A / 3.96
+ V
+
+PSEL is tied high, so the bq24192 falls back to 500 mA on every input
+detection. Give it the input limits userspace has been applying (3 A, capped
+near 1.8 A by the board's ILIM resistor; VINDPM 3.96 V, as micro-USB cables
+sag) so the driver restores them within milliseconds of a charger restart.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 9e52a266f..fb214fb61 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1223,6 +1223,13 @@ bq24192: charger@6b {
+ 
+ 			omit-battery-class;
+ 			ti,system-minimum-microvolt = <3500000>;
++			/*
++			 * PSEL is tied high (USB host): on every input detection the chip falls back to 500 mA.
++			 * Hold 3 A (the board's ILIM resistor caps it near 1.8 A) and VINDPM 3.96 V: micro-USB
++			 * cables sag, and at 4.20 V the input throttled almost at once.
++			 */
++			input-current-limit-microamp = <3000000>;
++			input-voltage-limit-microvolt = <3960000>;
+ 
+ 			usb_otg_vbus: usb-otg-vbus {
+ 				regulator-name = "usb_otg_vbus";
+-- 
+2.34.1
+

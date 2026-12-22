@@ -1,0 +1,55 @@
+From 06f97a9a6fe5ffbfbb1b30076916f6d72dd93118 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 22 Dec 2026 05:06:39 +0000
+Subject: [PATCH 207/207] media: tegra-video: set stock-parity ISP defaults
+ (600 MHz, frame_k=0, pitch=1)
+
+With PLL_C4 now preserved across LP0 and IMX179 HBLANK writable:
+- isp_pllc4_hz = 600000000 gives full sensor-rate capture (15+ fps on
+  front OV5693, 23+ fps on rear IMX179) with isp_frame_clk_per_px = 0
+  and 40 clk/px warm-up margin.
+- isp_pitch = true outputs standard pitch-linear YU12/I420 for
+  GStreamer v4l2src and userspace camera apps.
+---
+ drivers/staging/media/tegra-video/tegra124-isp.c | 4 ++--
+ drivers/staging/media/tegra-video/tegra124.c     | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index 71c292f4e..bb3b80b86 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -128,7 +128,7 @@ static char *isp_firmware = "nvidia/tegra124/isp-ov5693.bin";
+ module_param_named(isp_firmware, isp_firmware, charp, 0644);
+ MODULE_PARM_DESC(isp_firmware, "Tegra124 ISP: configuration container");
+ 
+-static bool isp_pitch;
++static bool isp_pitch = true;
+ module_param(isp_pitch, bool, 0644);
+ MODULE_PARM_DESC(isp_pitch,
+ 		 "Tegra124 ISP: pitch-linear YU12 output (experimental; default block-linear)");
+@@ -219,7 +219,7 @@ static uint isp_clk_src = 1;
+ module_param(isp_clk_src, uint, 0644);
+ MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 at isp_pllc4_hz (default; falls back to 0)");
+ 
+-static uint isp_pllc4_hz = 420000000;
++static uint isp_pllc4_hz = 600000000;
+ module_param(isp_pllc4_hz, uint, 0644);
+ MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
+ 
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index 2dce3a56b..309627ad3 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -201,7 +201,7 @@ static uint isp_clk_per_px = 40;
+  * pixel (N > 0, at least the sensor's minimum line; N = isp_clk_per_px keeps
+  * the warm-up pacing).
+  */
+-static uint isp_frame_clk_per_px = 40;
++static uint isp_frame_clk_per_px = 0;
+ module_param(isp_frame_clk_per_px, uint, 0644);
+ MODULE_PARM_DESC(isp_frame_clk_per_px,
+ 		 "Tegra124 ISP: line budget after the warm-ups, ISP clocks per pixel (0 = the sensor's own line, default)");
+-- 
+2.34.1
+

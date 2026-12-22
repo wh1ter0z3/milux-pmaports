@@ -1,0 +1,32 @@
+From 63aa0472842e1e6a0f244424369f0ac1da04a056 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sun, 13 Dec 2026 16:50:09 +0000
+Subject: [PATCH 4/6] ARM: tegra: mocha: run the video decoder at 408 MHz
+
+The VDE clock has an integer divider, so the 272 MHz asked for from
+PLL_P (408 MHz) rounded down to 204 MHz. Run it from PLL_P undivided.
+
+vdd_core is fixed at 1.15 V on mocha (no core DVFS), where the vendor
+DVFS table allows the VDE up to 480 MHz. With core DVFS this rate will
+need an OPP/voltage request from the driver.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 9ccc91461..bb23523dc 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3071,7 +3071,7 @@ map-soc-hot {
+ &vde {
+ 	assigned-clocks = <&tegra_car TEGRA124_CLK_VDE>;
+ 	assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
+-	assigned-clock-rates = <272000000>;
++	assigned-clock-rates = <408000000>;
+ 	status = "okay";
+ };
+ 
+-- 
+2.34.1
+

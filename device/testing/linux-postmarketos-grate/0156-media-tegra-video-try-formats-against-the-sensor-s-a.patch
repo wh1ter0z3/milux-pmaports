@@ -1,0 +1,69 @@
+From 58d6623db613dee5fdfa6e23b0312dea6937a25e Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 09:32:36 +0000
+Subject: [PATCH 156/159] media: tegra-video: try formats against the sensor's
+ active crop
+
+__tegra_channel_try_format() tries the format on a TRY state whose crop
+is the largest frame size the sensor enumerates. For a sensor that bins
+relative to its crop rectangle (ov5693: factor 1 or 2 per direction,
+chosen by DIV_ROUND_CLOSEST(crop, format)) the format that comes back
+can have a different binning factor from the one the active crop would
+give, and set_format() then applies that intermediate size to the active
+state: with the active crop at 2560x1440, a request for 1280x720 was
+tried against 2592x1944 (-> 1296x972) and then set as 1280x1440.
+
+Use the active crop when the sensor reports one, the frame size
+enumeration otherwise.
+
+---
+ drivers/staging/media/tegra-video/vi.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/drivers/staging/media/tegra-video/vi.c b/drivers/staging/media/tegra-video/vi.c
+index b9b6d1d75..8c2d84a77 100644
+--- a/drivers/staging/media/tegra-video/vi.c
++++ b/drivers/staging/media/tegra-video/vi.c
+@@ -454,6 +454,10 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
+ 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+ 		.target = V4L2_SEL_TGT_CROP_BOUNDS,
+ 	};
++	struct v4l2_subdev_selection active = {
++		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
++		.target = V4L2_SEL_TGT_CROP,
++	};
+ 	struct v4l2_rect *try_crop;
+ 	int ret = 0;
+ 
+@@ -491,6 +495,20 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
+ 	 */
+ 	try_crop = v4l2_subdev_state_get_crop(sd_state, 0);
+ 	fse.code = fmtinfo->code;
++
++	/*
++	 * A sensor that bins or skips relative to its crop rectangle has to be
++	 * tried against the crop it actually uses: tried against the largest
++	 * frame size instead, the format that comes back (and is then set) can
++	 * have a different binning factor from the one asked for.
++	 */
++	if (v4l2_subdev_has_op(subdev, pad, get_selection) &&
++	    !v4l2_subdev_call(subdev, pad, get_selection, NULL, &active)) {
++		try_crop->width = active.r.width;
++		try_crop->height = active.r.height;
++		goto set_fmt;
++	}
++
+ 	ret = v4l2_subdev_call(subdev, pad, enum_frame_size, sd_state, &fse);
+ 	if (ret) {
+ 		if (!v4l2_subdev_has_op(subdev, pad, get_selection) ||
+@@ -506,6 +524,7 @@ static int __tegra_channel_try_format(struct tegra_vi_channel *chan,
+ 		try_crop->height = fse.max_height;
+ 	}
+ 
++set_fmt:
+ 	ret = v4l2_subdev_call(subdev, pad, set_fmt, sd_state, &fmt);
+ 	if (ret < 0)
+ 		goto out_free;
+-- 
+2.34.1
+

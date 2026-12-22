@@ -1,0 +1,40 @@
+From ea8a59bff5021d43eadbabc64e76dd33f4aaa941 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 04:15:20 +0000
+Subject: [PATCH 121/121] media: tegra-vde: keep the coded size within the
+ macroblock limit
+
+Tegra124 advertises frame sizes up to 4096x4096 (the per-dimension limit)
+but decodes at most 32768 macroblocks per frame, so a 4096x2160 stream
+was accepted by S_FMT and then every decode failed with "Too many
+macroblocks". Shrink the height in TRY/S_FMT on the coded side so that
+the frame fits; applications then see the adjusted size and can fall
+back to software decoding up front.
+
+---
+ drivers/media/platform/nvidia/tegra-vde/v4l2.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/media/platform/nvidia/tegra-vde/v4l2.c b/drivers/media/platform/nvidia/tegra-vde/v4l2.c
+index 7b87d34e7..04de9a108 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/v4l2.c
++++ b/drivers/media/platform/nvidia/tegra-vde/v4l2.c
+@@ -689,6 +689,15 @@ static int tegra_try_coded_fmt(struct file *file, void *priv,
+ 				       &pix_mp->height,
+ 				       &desc->frmsize);
+ 
++	/* the per-dimension limits allow more macroblocks than the hardware */
++	if (soc->max_mbs) {
++		unsigned int mbs_w = DIV_ROUND_UP(pix_mp->width, 16);
++		unsigned int max_h = soc->max_mbs / mbs_w * 16;
++
++		if (pix_mp->height > max_h)
++			pix_mp->height = max_h;
++	}
++
+ 	pix_mp->plane_fmt[0].sizeimage = max(ALIGN(size, SXE_BUFFER), SZ_2M);
+ 	pix_mp->field = V4L2_FIELD_NONE;
+ 	pix_mp->num_planes = 1;
+-- 
+2.34.1
+

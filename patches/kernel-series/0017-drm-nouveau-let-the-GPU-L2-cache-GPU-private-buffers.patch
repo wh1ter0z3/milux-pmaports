@@ -1,0 +1,266 @@
+From aa3840e2d209367e1ba5096408ad04a0c9d4d829 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 06:58:54 +0000
+Subject: [PATCH 17/17] drm/nouveau: let the GPU L2 cache GPU-private buffers
+ on Tegra
+
+Tegra has no VRAM, so every buffer is system memory and nouveau maps all of them volatile: the GPU L2 keeps
+nothing, and texture and vertex fetches all go to DRAM. On a Tegra K1 (Mi Pad 1) a 4-tap 2048x2048 texture test
+ran at ~1340 Mtexel/s against 2295 with NVIDIA's driver; with the texture and render target L2-cacheable it ran
+at 2110.
+
+The CPU and the display read memory directly, so dirty L2 lines are only harmless in buffers nobody else reads.
+Tiled buffers (Mesa's textures and render targets) start L2-cacheable (nouveau_bo.l2_ok, passed to the GART
+resource); nouveau_bo_l2_off() turns a buffer volatile for good before it is exported (prime, e.g. scanout
+buffers for the display) or mapped by the CPU (mmap, vmap, kmap): wait for it to idle, unmap it, write back and
+invalidate the L2, map it volatile. L2-cached memory is written back and invalidated before it is freed or moved
+(nouveau_mem_fini()). Imported and linear buffers stay volatile. nouveau.tegra_l2cache=0 turns it off for new
+buffers.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_bo.c    | 55 +++++++++++++++++++++++++
+ drivers/gpu/drm/nouveau/nouveau_bo.h    |  7 ++++
+ drivers/gpu/drm/nouveau/nouveau_gem.c   |  2 +
+ drivers/gpu/drm/nouveau/nouveau_mem.c   | 23 ++++++++++-
+ drivers/gpu/drm/nouveau/nouveau_mem.h   |  3 ++
+ drivers/gpu/drm/nouveau/nouveau_prime.c |  3 ++
+ drivers/gpu/drm/nouveau/nouveau_ttm.c   |  1 +
+ 7 files changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 9ba492a5f..79d72bef7 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -207,6 +207,17 @@ nouveau_bo_fixup_align(struct nouveau_bo *nvbo, int *align, u64 *size)
+ 	*size = roundup_64(*size, PAGE_SIZE);
+ }
+ 
++/*
++ * Tegra has no VRAM, so every buffer is system memory and nouveau maps it volatile: the GPU L2 does not keep it,
++ * and every texture or vertex fetch goes to DRAM (texturing ran at ~60 % of NVIDIA's driver on a Tegra K1). The CPU
++ * and the display read memory directly, so data the GPU leaves in its L2 is only safe in buffers nobody else
++ * sees: tiled buffers start L2-cacheable, and nouveau_bo_l2_off() switches a buffer to volatile before it is
++ * exported or mapped by the CPU. Freed or moved L2-cached memory is written back first (nouveau_mem_fini()).
++ */
++static int nouveau_tegra_l2cache = 1;
++MODULE_PARM_DESC(tegra_l2cache, "Let the GPU L2 cache GPU-private tiled buffers on Tegra (default 1; affects new buffers)");
++module_param_named(tegra_l2cache, nouveau_tegra_l2cache, int, 0644);
++
+ struct nouveau_bo *
+ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 		 u32 tile_mode, u32 tile_flags, bool internal)
+@@ -254,6 +265,8 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 		}
+ 
+ 		nvbo->comp = mmu->kind[nvbo->kind] != nvbo->kind;
++		nvbo->l2_ok = nouveau_tegra_l2cache && nvbo->kind &&
++			      cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
+ 	} else if (cli->device.info.family >= NV_DEVICE_INFO_V0_TESLA) {
+ 		nvbo->kind = (tile_flags & 0x00007f00) >> 8;
+ 		nvbo->comp = (tile_flags & 0x00030000) >> 16;
+@@ -666,6 +679,47 @@ int nouveau_bo_unpin(struct nouveau_bo *nvbo)
+ 	return 0;
+ }
+ 
++void
++nouveau_bo_l2_off(struct nouveau_bo *nvbo, bool locked)
++{
++	struct ttm_buffer_object *bo = &nvbo->bo;
++	struct nouveau_vma *vma;
++	struct nouveau_mem *mem;
++
++	if (!READ_ONCE(nvbo->l2_ok))
++		return;
++
++	if (!locked)
++		dma_resv_lock(bo->base.resv, NULL);
++
++	if (!nvbo->l2_ok)
++		goto out;
++	nvbo->l2_ok = false;
++
++	if (!bo->resource || bo->resource->mem_type != TTM_PL_TT)
++		goto out;
++	mem = nouveau_mem(bo->resource);
++	mem->l2_ok = false;
++	if (!mem->l2_cached)
++		goto out;
++
++	/* idle the buffer, drop its cacheable mappings and L2 lines, then map it volatile */
++	dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
++	list_for_each_entry(vma, &nvbo->vma_list, head) {
++		if (vma->mem == mem)
++			nouveau_vma_unmap(vma);
++	}
++	nouveau_mem_l2_flush(mem);
++	mem->l2_cached = false;
++	list_for_each_entry(vma, &nvbo->vma_list, head) {
++		if (!vma->mem && vma->addr != ~0ULL && mem->mem.page == nvbo->page)
++			WARN_ON(nouveau_vma_map(vma, mem));
++	}
++out:
++	if (!locked)
++		dma_resv_unlock(bo->base.resv);
++}
++
+ int
+ nouveau_bo_map(struct nouveau_bo *nvbo)
+ {
+@@ -676,6 +730,7 @@ nouveau_bo_map(struct nouveau_bo *nvbo)
+ 		return ret;
+ 
+ 	nvbo->cpu_mapped = true;
++	nouveau_bo_l2_off(nvbo, true);
+ 	ret = ttm_bo_kmap(&nvbo->bo, 0, PFN_UP(nvbo->bo.base.size), &nvbo->kmap);
+ 
+ 	ttm_bo_unreserve(&nvbo->bo);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 9a136d764..071bedf50 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -24,6 +24,12 @@ struct nouveau_bo {
+ 	 */
+ 	bool cpu_mapped;
+ 	bool cpu_dirty;
++	/*
++	 * Tegra (no VRAM): GPU mappings of system memory are volatile (bypass the GPU L2) unless l2_ok, which is set
++	 * at allocation for GPU-private tiled buffers and cleared for good once the buffer is exported or CPU-mapped
++	 * (nouveau_bo_l2_off()).
++	 */
++	bool l2_ok;
+ 	struct ttm_bo_kmap_obj kmap;
+ 	struct list_head head;
+ 	struct list_head io_reserve_lru;
+@@ -83,6 +89,7 @@ void nouveau_bo_unpin_locked(struct nouveau_bo *nvbo);
+ int  nouveau_bo_pin(struct nouveau_bo *, u32 flags, bool contig);
+ int  nouveau_bo_unpin(struct nouveau_bo *);
+ int  nouveau_bo_map(struct nouveau_bo *);
++void nouveau_bo_l2_off(struct nouveau_bo *, bool locked);
+ void nouveau_bo_unmap(struct nouveau_bo *);
+ void nouveau_bo_placement_set(struct nouveau_bo *, u32 type, u32 busy);
+ void nouveau_bo_wr16(struct nouveau_bo *, unsigned index, u16 val);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_gem.c b/drivers/gpu/drm/nouveau/nouveau_gem.c
+index a4152ff3e..1edfc45a1 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_gem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_gem.c
+@@ -69,12 +69,14 @@ static vm_fault_t nouveau_ttm_fault(struct vm_fault *vmf)
+ static int nouveau_gem_object_mmap(struct drm_gem_object *gem, struct vm_area_struct *vma)
+ {
+ 	nouveau_gem_object(gem)->cpu_mapped = true;
++	nouveau_bo_l2_off(nouveau_gem_object(gem), false);
+ 	return drm_gem_ttm_mmap(gem, vma);
+ }
+ 
+ static int nouveau_gem_object_vmap(struct drm_gem_object *gem, struct iosys_map *map)
+ {
+ 	nouveau_gem_object(gem)->cpu_mapped = true;
++	nouveau_bo_l2_off(nouveau_gem_object(gem), true);	/* drm_gem_vmap_locked() holds the resv */
+ 	return drm_gem_ttm_vmap(gem, map);
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.c b/drivers/gpu/drm/nouveau/nouveau_mem.c
+index b26c52116..910acc21c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.c
+@@ -27,12 +27,23 @@
+ 
+ 
+ #include <nvif/class.h>
++#include <subdev/ltc.h>
+ #include <nvif/if000a.h>
+ #include <nvif/if500b.h>
+ #include <nvif/if500d.h>
+ #include <nvif/if900b.h>
+ #include <nvif/if900d.h>
+ 
++/* write back and drop the GPU L2, before L2-cached memory is remapped volatile or its pages are reused */
++void
++nouveau_mem_l2_flush(struct nouveau_mem *mem)
++{
++	struct nvkm_ltc *ltc = nvxx_device(mem->drm)->ltc;
++
++	nvkm_ltc_flush(ltc);
++	nvkm_ltc_invalidate(ltc);
++}
++
+ int
+ nouveau_mem_map(struct nouveau_mem *mem,
+ 		struct nvif_vmm *vmm, struct nvif_vma *vma)
+@@ -58,10 +69,14 @@ nouveau_mem_map(struct nouveau_mem *mem,
+ 	case NVIF_CLASS_VMM_GM200:
+ 	case NVIF_CLASS_VMM_GP100:
+ 		args.gf100.version = 0;
+-		if (mem->mem.type & NVIF_MEM_VRAM)
++		if (mem->mem.type & NVIF_MEM_VRAM) {
++			args.gf100.vol = 0;
++		} else if (mem->l2_ok) {
+ 			args.gf100.vol = 0;
+-		else
++			mem->l2_cached = true;
++		} else {
+ 			args.gf100.vol = 1;
++		}
+ 		args.gf100.ro = 0;
+ 		args.gf100.priv = 0;
+ 		args.gf100.kind = mem->kind;
+@@ -80,6 +95,10 @@ nouveau_mem_fini(struct nouveau_mem *mem)
+ {
+ 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[1]);
+ 	nvif_vmm_put(&mem->drm->client.vmm.vmm, &mem->vma[0]);
++	if (mem->l2_cached) {
++		nouveau_mem_l2_flush(mem);
++		mem->l2_cached = false;
++	}
+ 	mutex_lock(&mem->drm->client_mutex);
+ 	nvif_mem_dtor(&mem->mem);
+ 	mutex_unlock(&mem->drm->client_mutex);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.h b/drivers/gpu/drm/nouveau/nouveau_mem.h
+index a070ee049..f296bdac4 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.h
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.h
+@@ -11,6 +11,8 @@ struct nouveau_mem {
+ 	struct nouveau_drm *drm;
+ 	u8 kind;
+ 	u8 comp;
++	bool l2_ok;		/* may be mapped L2-cacheable (from nouveau_bo.l2_ok) */
++	bool l2_cached;		/* is mapped L2-cacheable */
+ 	struct nvif_mem mem;
+ 	struct nvif_vma vma[2];
+ };
+@@ -34,6 +36,7 @@ bool nouveau_mem_compatible(struct ttm_resource *res,
+ int nouveau_mem_vram(struct ttm_resource *, bool contig, u8 page);
+ int nouveau_mem_host(struct ttm_resource *, struct ttm_tt *);
+ void nouveau_mem_fini(struct nouveau_mem *);
++void nouveau_mem_l2_flush(struct nouveau_mem *);
+ int nouveau_mem_map(struct nouveau_mem *, struct nvif_vmm *, struct nvif_vma *);
+ int
+ nouveau_mem_map_fixed(struct nouveau_mem *mem,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_prime.c b/drivers/gpu/drm/nouveau/nouveau_prime.c
+index caab60fc6..980f9d534 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_prime.c
++++ b/drivers/gpu/drm/nouveau/nouveau_prime.c
+@@ -120,6 +120,9 @@ struct dma_buf *nouveau_gem_prime_export(struct drm_gem_object *gobj,
+ 	if (nvbo->no_share)
+ 		return ERR_PTR(-EPERM);
+ 
++	/* other devices (the display) read memory directly, not through the GPU L2 */
++	nouveau_bo_l2_off(nvbo, false);
++
+ 	ret = ttm_bo_setup_export(&nvbo->bo, &ctx);
+ 	if (ret)
+ 		return ERR_PTR(ret);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_ttm.c b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+index cfc0868e2..b23eec5d4 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+@@ -110,6 +110,7 @@ nouveau_gart_manager_new(struct ttm_resource_manager *man,
+ 	if (ret)
+ 		return ret;
+ 
++	nouveau_mem(*res)->l2_ok = nvbo->l2_ok;
+ 	ttm_resource_init(bo, place, *res);
+ 	(*res)->start = 0;
+ 	return 0;
+-- 
+2.34.1
+

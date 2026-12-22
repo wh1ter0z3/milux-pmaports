@@ -1,0 +1,405 @@
+From 69edd1c4474ea61219e41589ef6e78225736756f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 20:20:44 +0000
+Subject: [PATCH 32/32] drm/nouveau: map large buffers with big GPU pages on
+ Tegra
+
+Tegra has no VRAM, so nouveau maps every buffer with 4 KiB GPU pages and the GPU TLBs cover little of a large
+texture or render target: on a Tegra K1 (Mi Pad 1) a 4-tap texture test fell from ~4200 Mtexel/s with a 256x256
+texture to ~2600 with 2048x2048. NVIDIA's driver maps everything with 128 KiB pages.
+
+User buffers of at least nouveau.tegra_bigpage bytes now get the VMM's big page size. Their host memory objects
+are built from the TTM DMA address array as one node per big page: a physically contiguous, aligned block maps
+directly, any other block is made contiguous through the Tegra IOMMU (address bit iommu_bit), like gk20a instmem.
+TTM's pool is asked for big-page sized chunks (TTM_ALLOCATION_POOL_BENEFICIAL_ORDER), so the IOMMU is rarely
+needed. Only enabled when the Tegra IOMMU is available; imported (sg) and kernel-internal buffers keep 4 KiB pages.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_bo.c          |  23 ++-
+ drivers/gpu/drm/nouveau/nouveau_drv.h         |   1 +
+ drivers/gpu/drm/nouveau/nouveau_mem.c         |  12 +-
+ drivers/gpu/drm/nouveau/nouveau_mem.h         |   1 +
+ drivers/gpu/drm/nouveau/nouveau_ttm.c         |  16 ++
+ drivers/gpu/drm/nouveau/nvkm/subdev/mmu/mem.c | 164 +++++++++++++++++-
+ 6 files changed, 210 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 481d5f50b..51be88218 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -235,6 +235,25 @@ nouveau_bo_l2_allowed(struct nouveau_cli *cli)
+ 	return nouveau_tegra_l2cache && cli->device.info.platform == NV_DEVICE_INFO_V0_SOC;
+ }
+ 
++/*
++ * Tegra has no VRAM, so nouveau maps every buffer with 4 KiB GPU pages, and the GPU's TLBs cover little of a large
++ * texture or render target: on a Tegra K1 (Mi Pad 1) a 4-tap texture test fell from ~4200 Mtexel/s with a 256x256
++ * texture to ~2600 with a 2048x2048 one. NVIDIA's driver maps everything with 128 KiB pages. User buffers of at
++ * least tegra_bigpage bytes get big GPU pages here; TTM's pool is asked for big-page sized chunks
++ * (nouveau_ttm_init()), and nvkm maps any block that is not physically contiguous through the IOMMU.
++ */
++static unsigned int nouveau_tegra_bigpage;
++MODULE_PARM_DESC(tegra_bigpage, "Tegra: smallest user buffer (bytes) mapped with big GPU pages (default 0 = never; new buffers)");
++module_param_named(tegra_bigpage, nouveau_tegra_bigpage, uint, 0644);
++
++static bool
++nouveau_bo_host_bigpage(struct nouveau_drm *drm, u64 size, bool internal)
++{
++	unsigned int min = READ_ONCE(nouveau_tegra_bigpage);
++
++	return drm->ttm.host_bigpage && !internal && min && size >= min;
++}
++
+ struct nouveau_bo *
+ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 		 u32 tile_mode, u32 tile_flags, bool internal)
+@@ -309,7 +328,9 @@ nouveau_bo_alloc(struct nouveau_cli *cli, u64 *size, int *align, u32 domain,
+ 			    (domain & NOUVEAU_GEM_DOMAIN_VRAM) && !vmm->page[i].vram)
+ 				continue;
+ 			if ((domain & NOUVEAU_GEM_DOMAIN_GART) &&
+-			    (!vmm->page[i].host || vmm->page[i].shift > PAGE_SHIFT))
++			    (!vmm->page[i].host ||
++			     (vmm->page[i].shift > PAGE_SHIFT &&
++			      !nouveau_bo_host_bigpage(drm, *size, internal))))
+ 				continue;
+ 
+ 			/* Select this page size if it's the first that supports
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 5fc75dc75..72a6547d8 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -246,6 +246,7 @@ struct nouveau_drm {
+ 		int type_vram;
+ 		int type_host[2];
+ 		int type_ncoh[2];
++		bool host_bigpage;	/* Tegra: big GPU pages for large GART buffers */
+ 		struct mutex io_reserve_mutex;
+ 		struct list_head io_reserve_lru;
+ 	} ttm;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.c b/drivers/gpu/drm/nouveau/nouveau_mem.c
+index b78222954..dfb75c6bc 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.c
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.c
+@@ -118,7 +118,7 @@ nouveau_mem_host(struct ttm_resource *reg, struct ttm_tt *tt)
+ 	struct nouveau_drm *drm = mem->drm;
+ 	struct nvif_mmu *mmu = &drm->mmu;
+ 	struct nvif_mem_ram_v0 args = {};
+-	u8 type;
++	u8 type, page = PAGE_SHIFT;
+ 	int ret;
+ 
+ 	if (!nouveau_drm_use_coherent_gpu_mapping(drm))
+@@ -134,13 +134,17 @@ nouveau_mem_host(struct ttm_resource *reg, struct ttm_tt *tt)
+ 		mem->comp = 0;
+ 	}
+ 
+-	if (tt->sg)
++	if (tt->sg) {
+ 		args.sgl = tt->sg->sgl;
+-	else
++	} else {
+ 		args.dma = tt->dma_address;
++		/* Tegra big pages (nouveau_bo_alloc()): nvkm checks each block for contiguity */
++		if (mem->page > PAGE_SHIFT)
++			page = mem->page;
++	}
+ 
+ 	mutex_lock(&drm->client_mutex);
+-	ret = nvif_mem_ctor_type(mmu, "ttmHostMem", mmu->mem, type, PAGE_SHIFT,
++	ret = nvif_mem_ctor_type(mmu, "ttmHostMem", mmu->mem, type, page,
+ 				 reg->size,
+ 				 &args, sizeof(args), &mem->mem);
+ 	mutex_unlock(&drm->client_mutex);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_mem.h b/drivers/gpu/drm/nouveau/nouveau_mem.h
+index 516e82c48..94aa715a0 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_mem.h
++++ b/drivers/gpu/drm/nouveau/nouveau_mem.h
+@@ -13,6 +13,7 @@ struct nouveau_mem {
+ 	u8 comp;
+ 	bool l2_ok;		/* may be mapped L2-cacheable (from nouveau_bo.l2_ok) */
+ 	bool l2_cached;		/* is mapped L2-cacheable */
++	u8 page;		/* GPU page shift of the buffer's mappings (from nouveau_bo.page) */
+ 	struct nvif_mem mem;
+ 	struct nvif_vma vma[2];
+ };
+diff --git a/drivers/gpu/drm/nouveau/nouveau_ttm.c b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+index b23eec5d4..f4f65317a 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+@@ -111,6 +111,7 @@ nouveau_gart_manager_new(struct ttm_resource_manager *man,
+ 		return ret;
+ 
+ 	nouveau_mem(*res)->l2_ok = nvbo->l2_ok;
++	nouveau_mem(*res)->page = nvbo->page;
+ 	ttm_resource_init(bo, place, *res);
+ 	(*res)->start = 0;
+ 	return 0;
+@@ -274,6 +275,7 @@ nouveau_ttm_init(struct nouveau_drm *drm)
+ 	struct nvkm_pci *pci = device->pci;
+ 	struct nvif_mmu *mmu = &drm->client.mmu;
+ 	struct drm_device *dev = drm->dev;
++	unsigned int alloc_flags = 0;
+ 	int typei, ret;
+ 
+ 	ret = nouveau_ttm_init_host(drm, 0);
+@@ -308,9 +310,23 @@ nouveau_ttm_init(struct nouveau_drm *drm)
+ 		drm->agp.cma = pci->agp.cma;
+ 	}
+ 
++	/*
++	 * Tegra: big GPU pages for large buffers (nouveau_bo_alloc()) need an IOMMU for blocks that are not
++	 * physically contiguous; ask TTM's pool to try harder for big-page sized chunks so that is rare.
++	 */
++	if (drm->client.device.info.platform == NV_DEVICE_INFO_V0_SOC && device->func->tegra) {
++		struct nvkm_device_tegra *tdev = device->func->tegra(device);
++
++		drm->ttm.host_bigpage = tdev && tdev->iommu.domain && tdev->iommu.pgshift == PAGE_SHIFT &&
++					device->fb && device->fb->page > PAGE_SHIFT;
++		if (drm->ttm.host_bigpage)
++			alloc_flags |= TTM_ALLOCATION_POOL_BENEFICIAL_ORDER(device->fb->page - PAGE_SHIFT);
++	}
++
+ 	ret = ttm_device_init(&drm->ttm.bdev, &nouveau_bo_driver, drm->dev->dev,
+ 				  dev->anon_inode->i_mapping,
+ 				  dev->vma_offset_manager,
++				  alloc_flags |
+ 				  (drm_need_swiotlb(drm->client.mmu.dmabits) ?
+ 				   TTM_ALLOCATION_POOL_USE_DMA_ALLOC : 0) |
+ 				  (drm->client.mmu.dmabits <= 32 ?
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/mem.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/mem.c
+index 81fecf852..4bf6e6440 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/mem.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/mem.c
+@@ -23,6 +23,7 @@
+ #include "mem.h"
+ 
+ #include <core/memory.h>
++#include <core/tegra.h>
+ 
+ #include <nvif/if000a.h>
+ #include <nvif/unpack.h>
+@@ -37,6 +38,15 @@ struct nvkm_mem {
+ 		struct scatterlist *sgl;
+ 		dma_addr_t *dma;
+ 	};
++	/*
++	 * Big-page memory (page > PAGE_SHIFT, from a DMA address array): one node per big page giving its GPU
++	 * address, chained through ->next for the VMM's memory-node iterator. A block whose pages are not physically
++	 * contiguous and aligned is made contiguous through the Tegra IOMMU (iova[] holds those allocations).
++	 */
++	u8 page;
++	u32 nr_big;
++	struct nvkm_mm_node *big;
++	struct nvkm_mm_node **iova;
+ };
+ 
+ static enum nvkm_memory_target
+@@ -48,7 +58,7 @@ nvkm_mem_target(struct nvkm_memory *memory)
+ static u8
+ nvkm_mem_page(struct nvkm_memory *memory)
+ {
+-	return PAGE_SHIFT;
++	return nvkm_mem(memory)->page;
+ }
+ 
+ static u64
+@@ -79,10 +89,47 @@ nvkm_mem_map_dma(struct nvkm_memory *memory, u64 offset, struct nvkm_vmm *vmm,
+ 	return nvkm_vmm_map(vmm, vma, argv, argc, &map);
+ }
+ 
++static struct nvkm_device_tegra *
++nvkm_mem_tegra_iommu(struct nvkm_mmu *mmu)
++{
++	struct nvkm_device *device = mmu->subdev.device;
++	struct nvkm_device_tegra *tdev;
++
++	if (!device->func->tegra || !(tdev = device->func->tegra(device)))
++		return NULL;
++	if (!tdev->iommu.domain || tdev->iommu.pgshift != PAGE_SHIFT)
++		return NULL;
++	return tdev;
++}
++
++static void
++nvkm_mem_big_fini(struct nvkm_mem *mem)
++{
++	const u32 n = 1 << (mem->page - PAGE_SHIFT);
++	struct nvkm_device_tegra *tdev;
++	u32 b;
++
++	if (mem->iova && (tdev = nvkm_mem_tegra_iommu(mem->mmu))) {
++		for (b = 0; b < mem->nr_big; b++) {
++			struct nvkm_mm_node *r = mem->iova[b];
++			if (!r)
++				continue;
++			iommu_unmap(tdev->iommu.domain, (unsigned long)r->offset << PAGE_SHIFT, n << PAGE_SHIFT);
++			mutex_lock(&tdev->iommu.mutex);
++			nvkm_mm_free(&tdev->iommu.mm, &r);
++			mutex_unlock(&tdev->iommu.mutex);
++		}
++	}
++	kvfree(mem->iova);
++	kvfree(mem->big);
++}
++
+ static void *
+ nvkm_mem_dtor(struct nvkm_memory *memory)
+ {
+ 	struct nvkm_mem *mem = nvkm_mem(memory);
++	if (mem->big)
++		nvkm_mem_big_fini(mem);
+ 	if (mem->mem) {
+ 		while (mem->pages--) {
+ 			dma_unmap_page(mem->mmu->subdev.device->dev,
+@@ -119,6 +166,110 @@ nvkm_mem_map_sgl(struct nvkm_memory *memory, u64 offset, struct nvkm_vmm *vmm,
+ 	return nvkm_vmm_map(vmm, vma, argv, argc, &map);
+ }
+ 
++static int
++nvkm_mem_map_big(struct nvkm_memory *memory, u64 offset, struct nvkm_vmm *vmm,
++		 struct nvkm_vma *vma, void *argv, u32 argc)
++{
++	struct nvkm_mem *mem = nvkm_mem(memory);
++	struct nvkm_vmm_map map = {
++		.memory = &mem->memory,
++		.offset = offset,
++		.mem = mem->big,
++	};
++	return nvkm_vmm_map(vmm, vma, argv, argc, &map);
++}
++
++static const struct nvkm_memory_func
++nvkm_mem_big = {
++	.dtor = nvkm_mem_dtor,
++	.target = nvkm_mem_target,
++	.page = nvkm_mem_page,
++	.addr = nvkm_mem_addr,
++	.size = nvkm_mem_size,
++	.map = nvkm_mem_map_big,
++};
++
++/* map block b's pages to a contiguous, big-page aligned range of the Tegra IOMMU's address space */
++static int
++nvkm_mem_big_iommu(struct nvkm_mem *mem, u32 b)
++{
++	const u32 n = 1 << (mem->page - PAGE_SHIFT);
++	struct nvkm_device_tegra *tdev = nvkm_mem_tegra_iommu(mem->mmu);
++	struct nvkm_mm_node *r;
++	u32 i;
++	int ret;
++
++	if (!tdev)
++		return -ENODEV;
++	if (!mem->iova && !(mem->iova = kvcalloc(mem->nr_big, sizeof(*mem->iova), GFP_KERNEL)))
++		return -ENOMEM;
++
++	mutex_lock(&tdev->iommu.mutex);
++	ret = nvkm_mm_head(&tdev->iommu.mm, 0, 1, n, n, n, &r);
++	mutex_unlock(&tdev->iommu.mutex);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < n; i++) {
++		ret = iommu_map(tdev->iommu.domain, ((unsigned long)r->offset + i) << PAGE_SHIFT,
++				mem->dma[b * n + i], PAGE_SIZE, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
++		if (ret) {
++			if (i)
++				iommu_unmap(tdev->iommu.domain, (unsigned long)r->offset << PAGE_SHIFT,
++					    i << PAGE_SHIFT);
++			mutex_lock(&tdev->iommu.mutex);
++			nvkm_mm_free(&tdev->iommu.mm, &r);
++			mutex_unlock(&tdev->iommu.mutex);
++			return ret;
++		}
++	}
++
++	mem->iova[b] = r;
++	mem->big[b].offset = r->offset | BIT(tdev->func->iommu_bit - PAGE_SHIFT);
++	return 0;
++}
++
++static int
++nvkm_mem_new_big(struct nvkm_mem *mem, u8 page)
++{
++	const u32 n = 1 << (page - PAGE_SHIFT);
++	u32 b, i, viommu = 0;
++	int ret;
++
++	if (!IS_ALIGNED(mem->pages, n))
++		return -EINVAL;
++
++	mem->page = page;
++	mem->nr_big = mem->pages / n;
++	if (!(mem->big = kvcalloc(mem->nr_big, sizeof(*mem->big), GFP_KERNEL)))
++		return -ENOMEM;
++	mem->memory.func = &nvkm_mem_big;
++
++	for (b = 0; b < mem->nr_big; b++) {
++		const dma_addr_t *dma = &mem->dma[b * n];
++		struct nvkm_mm_node *node = &mem->big[b];
++
++		for (i = 1; i < n; i++) {
++			if (dma[i] != dma[0] + i * PAGE_SIZE)
++				break;
++		}
++		if (i == n && IS_ALIGNED(dma[0], 1ULL << page) && !upper_32_bits((u64)dma[0] >> PAGE_SHIFT)) {
++			node->offset = dma[0] >> PAGE_SHIFT;
++		} else {
++			ret = nvkm_mem_big_iommu(mem, b);
++			if (ret)
++				return ret;
++			viommu++;
++		}
++		node->length = n;
++		node->next = b + 1 < mem->nr_big ? node + 1 : NULL;
++	}
++
++	if (viommu)
++		nvkm_trace(&mem->mmu->subdev, "big pages: %u of %u through the IOMMU\n", viommu, mem->nr_big);
++	return 0;
++}
++
+ static const struct nvkm_memory_func
+ nvkm_mem_sgl = {
+ 	.dtor = nvkm_mem_dtor,
+@@ -160,13 +311,14 @@ nvkm_mem_new_host(struct nvkm_mmu *mmu, int type, u8 page, u64 size,
+ 	else
+ 		target = NVKM_MEM_TARGET_NCOH;
+ 
+-	if (page != PAGE_SHIFT)
++	if (page < PAGE_SHIFT)
+ 		return -EINVAL;
+ 
+ 	if (!(mem = kzalloc_obj(*mem)))
+ 		return -ENOMEM;
+ 	mem->target = target;
+ 	mem->mmu = mmu;
++	mem->page = PAGE_SHIFT;
+ 	*pmemory = &mem->memory;
+ 
+ 	if (!(ret = nvif_unpack(ret, &argv, &argc, args->v0, 0, 0, false))) {
+@@ -181,6 +333,12 @@ nvkm_mem_new_host(struct nvkm_mmu *mmu, int type, u8 page, u64 size,
+ 		if (!IS_ALIGNED(size, PAGE_SIZE))
+ 			return -EINVAL;
+ 		mem->pages = size >> PAGE_SHIFT;
++		if (page > PAGE_SHIFT) {
++			/* big pages: only from DMA address arrays */
++			if (!args->v0.dma)
++				return -EINVAL;
++			return nvkm_mem_new_big(mem, page);
++		}
+ 		return 0;
+ 	} else
+ 	if ( (ret = nvif_unvers(ret, &argv, &argc, args->vn))) {
+@@ -189,6 +347,8 @@ nvkm_mem_new_host(struct nvkm_mmu *mmu, int type, u8 page, u64 size,
+ 	}
+ 
+ 	nvkm_memory_ctor(&nvkm_mem_dma, &mem->memory);
++	if (page != PAGE_SHIFT)
++		return -EINVAL;
+ 	size = ALIGN(size, PAGE_SIZE) >> PAGE_SHIFT;
+ 
+ 	if (!(mem->mem = kvmalloc_objs(*mem->mem, size)))
+-- 
+2.34.1
+

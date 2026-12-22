@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 16:43:37 +0000
+Subject: [PATCH] drm/nouveau: tegra: opt-in GPU rail gating when idle
+
+The stock Android kernel of the Xiaomi Mi Pad 1 leaves the GK20A rail
+(vdd_gpu, Palmas SMPS45) off while the GPU is idle: the regulator reads
+disabled and SMPS45_CTRL 0x10 when nothing renders. Mainline nouveau
+powers the Tegra GPU up at probe and never down again; nouveau's runtime
+PM is PCI-only.
+
+Add nouveau.tegra_railgate (boot/module parameter, default off). With it,
+the nouveau platform device gets runtime PM with autosuspend
+(tegra_railgate_ms, default 2000 ms); the existing get/put around ioctls
+and file operations keep it awake while userspace uses it. Runtime
+suspend stops gk20a devfreq polling, saves the GPU state as nouveau does
+for a runtime suspend (Tegra's "VRAM" is system memory and is not
+evicted), then holds the GPU in reset, clamps its outputs
+(new tegra_pmc_powergate_clamp(), PMC_GPU_RG_CNTRL = 1, as NVIDIA's GK20A
+rail gating does), stops its clocks and releases vdd_gpu. Runtime resume
+powers it up the existing way (rail, clocks, reset, clamps off) and
+restores the state. A failed rail gate resumes the GPU and stays awake.
+
+vdd_gpu only really turns off if the regulator is not always-on: the
+mocha DT keeps regulator-always-on (default boot unchanged), so with only
+the parameter the GPU's clocks are gated and the rail stays up; dropping
+always-on is a test DTB for now.
+
+---
+ .../gpu/drm/nouveau/include/nvkm/core/tegra.h |  1 +
+ drivers/gpu/drm/nouveau/nouveau_drm.c         | 90 +++++++++++++++++--
+ drivers/gpu/drm/nouveau/nouveau_drv.h         |  2 +
+ drivers/gpu/drm/nouveau/nouveau_platform.c    | 57 ++++++++++--
+ .../drm/nouveau/nvkm/engine/device/tegra.c    | 33 +++++++
+ drivers/soc/tegra/pmc.c                       | 23 +++++
+ include/soc/tegra/pmc.h                       |  7 ++
+ 7 files changed, 202 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index 6aaa30ef1..e777d0600 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -52,6 +52,7 @@ struct nvkm_device_tegra_func {
+ 	bool require_vdd;
+ };
+ 
++int nvkm_device_tegra_railgate(struct nvkm_device *, bool gate);
+ int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
+ 			  struct platform_device *,
+ 			  const char *cfg, const char *dbg,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 2c7077a49..d79f88ee5 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -111,6 +111,24 @@ MODULE_PARM_DESC(runpm, "disable (0), force enable (1), optimus only default (-1
+ static int nouveau_runtime_pm = -1;
+ module_param_named(runpm, nouveau_runtime_pm, int, 0400);
+ 
++/*
++ * Tegra (GK20A): power the GPU down when it has been idle for tegra_railgate_ms
++ * (runtime PM of the platform device: state saved as for a runtime suspend, then
++ * reset, clamps, clocks off and vdd_gpu released). Off by default.
++ */
++static bool nouveau_tegra_railgate;
++module_param_named(tegra_railgate, nouveau_tegra_railgate, bool, 0400);
++MODULE_PARM_DESC(tegra_railgate, "Tegra GPU: power down (clamps, clocks, vdd_gpu) when idle (default off)");
++static int nouveau_tegra_railgate_ms = 2000;
++module_param_named(tegra_railgate_ms, nouveau_tegra_railgate_ms, int, 0400);
++MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms, default 2000)");
++
++static bool
++nouveau_platform_runpm(struct device *dev)
++{
++	return nouveau_tegra_railgate && !dev_is_pci(dev);
++}
++
+ static struct drm_driver driver_stub;
+ static struct drm_driver driver_pci;
+ static struct drm_driver driver_platform;
+@@ -582,7 +600,12 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
+ 	struct drm_device *dev = drm->dev;
+ 	struct nouveau_cli *cli, *temp_cli;
+ 
+-	if (nouveau_pmops_runtime()) {
++	if (nouveau_platform_runpm(dev->dev)) {
++		pm_runtime_get_sync(dev->dev);
++		pm_runtime_disable(dev->dev);
++		pm_runtime_dont_use_autosuspend(dev->dev);
++		pm_runtime_put_noidle(dev->dev);
++	} else if (nouveau_pmops_runtime()) {
+ 		pm_runtime_get_sync(dev->dev);
+ 		pm_runtime_forbid(dev->dev);
+ 		pm_runtime_dont_use_autosuspend(dev->dev);
+@@ -681,7 +704,17 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
+ 	nouveau_dmem_init(drm);
+ 	nouveau_led_init(dev);
+ 
+-	if (nouveau_pmops_runtime()) {
++	if (nouveau_platform_runpm(dev->dev)) {
++		/* the platform bus enables nothing: the device is active here */
++		pm_runtime_set_active(dev->dev);
++		pm_runtime_use_autosuspend(dev->dev);
++		pm_runtime_set_autosuspend_delay(dev->dev, nouveau_tegra_railgate_ms);
++		pm_runtime_get_noresume(dev->dev);
++		pm_runtime_enable(dev->dev);
++		pm_runtime_mark_last_busy(dev->dev);
++		pm_runtime_put_autosuspend(dev->dev);
++		NV_INFO(drm, "rail gating after %d ms idle\n", nouveau_tegra_railgate_ms);
++	} else if (nouveau_pmops_runtime()) {
+ 		pm_runtime_use_autosuspend(dev->dev);
+ 		pm_runtime_set_autosuspend_delay(dev->dev, 5000);
+ 		pm_runtime_set_active(dev->dev);
+@@ -958,10 +991,13 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ 			return ret;
+ 	}
+ 
+-	NV_DEBUG(drm, "evicting buffers...\n");
++	/* Tegra: "VRAM" is system memory, which keeps its contents across rail gating */
++	if (!(runtime && !dev_is_pci(dev->dev))) {
++		NV_DEBUG(drm, "evicting buffers...\n");
+ 
+-	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
+-	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
++		man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
++		ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
++	}
+ 
+ 	NV_DEBUG(drm, "waiting for kernel channels to go idle...\n");
+ 	if (drm->cechan) {
+@@ -1215,6 +1251,50 @@ nouveau_pmops_runtime_resume(struct device *dev)
+ 	return ret;
+ }
+ 
++/* Tegra rail gating (nouveau_platform.c runtime PM ops) */
++int
++nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
++{
++	int ret;
++
++	if (!nouveau_platform_runpm(drm->dev->dev))
++		return -EBUSY;
++
++	ret = nouveau_do_suspend(drm, true);
++	if (ret)
++		return ret;
++
++	ret = nvkm_device_tegra_railgate(drm->nvkm, true);
++	if (ret) {
++		NV_ERROR(drm, "rail gate: %d\n", ret);
++		nouveau_do_resume(drm, true);
++		return -EBUSY;
++	}
++
++	return 0;
++}
++
++int
++nouveau_platform_runtime_resume(struct nouveau_drm *drm)
++{
++	int ret;
++
++	if (!nouveau_platform_runpm(drm->dev->dev))
++		return 0;
++
++	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
++	if (ret) {
++		NV_ERROR(drm, "rail ungate: %d\n", ret);
++		return ret;
++	}
++
++	ret = nouveau_do_resume(drm, true);
++	if (ret)
++		NV_ERROR(drm, "resume after rail gating: %d\n", ret);
++
++	return ret;
++}
++
+ static int
+ nouveau_pmops_runtime_idle(struct device *dev)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 72a6547d8..fd0b0d408 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -335,6 +335,8 @@ bool nouveau_pmops_runtime(void);
+ 
+ #include <nvkm/core/tegra.h>
+ 
++int nouveau_platform_runtime_suspend(struct nouveau_drm *);
++int nouveau_platform_runtime_resume(struct nouveau_drm *);
+ struct drm_device *
+ nouveau_platform_device_create(const struct nvkm_device_tegra_func *,
+ 			       struct platform_device *, struct nvkm_device **);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 9fd351273..1254fd1ee 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -21,6 +21,8 @@
+  */
+ #include "nouveau_platform.h"
+ 
++#include <linux/pm_runtime.h>
++
+ #include <nvkm/subdev/clk/gk20a_devfreq.h>
+ 
+ static int nouveau_platform_probe(struct platform_device *pdev)
+@@ -42,19 +44,62 @@ static void nouveau_platform_remove(struct platform_device *pdev)
+ 	nouveau_drm_device_remove(drm);
+ }
+ 
+-#ifdef CONFIG_PM_SLEEP
+-static int nouveau_platform_suspend(struct device *dev)
++#ifdef CONFIG_PM
++/*
++ * Rail gated (runtime suspended with runtime PM in use): devfreq is already stopped. Without
++ * nouveau.tegra_railgate runtime PM is never enabled for the platform device, whose status
++ * then reads "suspended" all the time: check both.
++ */
++static bool nouveau_platform_rail_gated(struct device *dev)
++{
++	return pm_runtime_enabled(dev) && pm_runtime_status_suspended(dev);
++}
++
++static int __maybe_unused nouveau_platform_suspend(struct device *dev)
+ {
++	if (nouveau_platform_rail_gated(dev))
++		return 0;
+ 	return gk20a_devfreq_suspend(dev);
+ }
+ 
+-static int nouveau_platform_resume(struct device *dev)
++static int __maybe_unused nouveau_platform_resume(struct device *dev)
+ {
++	if (nouveau_platform_rail_gated(dev))
++		return 0;
+ 	return gk20a_devfreq_resume(dev);
+ }
+ 
+-static SIMPLE_DEV_PM_OPS(nouveau_pm_ops, nouveau_platform_suspend,
+-			 nouveau_platform_resume);
++/* rail gating (nouveau.tegra_railgate=1): devfreq must not touch a powered-down GPU */
++static int nouveau_platform_rpm_suspend(struct device *dev)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	int ret;
++
++	if (!drm)
++		return -EBUSY;
++	gk20a_devfreq_suspend(dev);
++	ret = nouveau_platform_runtime_suspend(drm);
++	if (ret)
++		gk20a_devfreq_resume(dev);
++	return ret;
++}
++
++static int nouveau_platform_rpm_resume(struct device *dev)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++	int ret;
++
++	if (!drm)
++		return 0;
++	ret = nouveau_platform_runtime_resume(drm);
++	gk20a_devfreq_resume(dev);
++	return ret;
++}
++
++static const struct dev_pm_ops nouveau_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
++	SET_RUNTIME_PM_OPS(nouveau_platform_rpm_suspend, nouveau_platform_rpm_resume, NULL)
++};
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_OF)
+@@ -98,7 +143,7 @@ struct platform_driver nouveau_platform_driver = {
+ 	.driver = {
+ 		.name = "nouveau",
+ 		.of_match_table = of_match_ptr(nouveau_platform_match),
+-#ifdef CONFIG_PM_SLEEP
++#ifdef CONFIG_PM
+ 		.pm = &nouveau_pm_ops,
+ #endif
+ 	},
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index 3c8d08788..366e54f90 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -225,6 +225,33 @@ nvkm_device_tegra_irq(struct nvkm_device *device)
+ 	return platform_get_irq_byname(tdev->pdev, "stall");
+ }
+ 
++/*
++ * Rail gating (nouveau.tegra_railgate): with the GPU idle and its state saved by
++ * nouveau, hold it in reset, clamp its outputs, stop its clocks and release vdd_gpu
++ * (the rail only goes off if the regulator is not always-on); power_up undoes it.
++ */
++int
++nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
++{
++	struct nvkm_device_tegra *tdev;
++
++	if (!device->func->tegra)
++		return -ENODEV;
++	tdev = device->func->tegra(device);
++
++	if (!gate)
++		return nvkm_device_tegra_power_up(tdev);
++
++	if (!tdev->pdev->dev.pm_domain) {
++		reset_control_assert(tdev->rst);
++		udelay(10);
++		tegra_pmc_powergate_clamp(tdev->pmc, TEGRA_POWERGATE_3D);
++		udelay(10);
++	}
++
++	return nvkm_device_tegra_power_down(tdev);
++}
++
+ static void *
+ nvkm_device_tegra_dtor(struct nvkm_device *device)
+ {
+@@ -348,6 +375,12 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 	return ret;
+ }
+ #else
++int
++nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
++{
++	return -ENOSYS;
++}
++
+ int
+ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		      struct platform_device *pdev,
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index e3e06292c..b98dc539f 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -1132,6 +1132,29 @@ int tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id)
+ }
+ EXPORT_SYMBOL(tegra_pmc_powergate_remove_clamping);
+ 
++/**
++ * tegra_pmc_powergate_clamp() - clamp the outputs of the GPU partition
++ * @pmc: power management controller
++ * @id: partition ID (only TEGRA_POWERGATE_3D on SoCs with GPU clamps)
++ *
++ * Counterpart of tegra_pmc_powergate_remove_clamping() for a GPU whose rail is
++ * about to be turned off by its driver (Tegra124: PMC_GPU_RG_CNTRL = 1, as
++ * NVIDIA's GK20A rail gating does before it disables vdd_gpu).
++ */
++int tegra_pmc_powergate_clamp(struct tegra_pmc *pmc, unsigned int id)
++{
++	if (id != TEGRA_POWERGATE_3D || !pmc->soc->has_gpu_clamps)
++		return -EINVAL;
++
++	mutex_lock(&pmc->powergates_lock);
++	tegra_pmc_writel(pmc, 1, GPU_RG_CNTRL);
++	tegra_pmc_readl(pmc, GPU_RG_CNTRL);
++	mutex_unlock(&pmc->powergates_lock);
++
++	return 0;
++}
++EXPORT_SYMBOL(tegra_pmc_powergate_clamp);
++
+ /**
+  * tegra_pmc_powergate_sequence_power_up() - power up partition
+  * @pmc: power management controller
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index 856742134..75d1866de 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -151,6 +151,7 @@ struct tegra_pmc *devm_tegra_pmc_get(struct device *dev);
+ int tegra_pmc_powergate_power_on(struct tegra_pmc *pmc, unsigned int id);
+ int tegra_pmc_powergate_power_off(struct tegra_pmc *pmc, unsigned int id);
+ int tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id);
++int tegra_pmc_powergate_clamp(struct tegra_pmc *pmc, unsigned int id);
+ 
+ /* Must be called with clk disabled, and returns with clk enabled */
+ int tegra_pmc_powergate_sequence_power_up(struct tegra_pmc *pmc,
+@@ -183,6 +184,12 @@ tegra_pmc_powergate_remove_clamping(struct tegra_pmc *pmc, unsigned int id)
+ 	return -ENOSYS;
+ }
+ 
++static inline int
++tegra_pmc_powergate_clamp(struct tegra_pmc *pmc, unsigned int id)
++{
++	return -ENOSYS;
++}
++
+ /* Must be called with clk disabled, and returns with clk enabled */
+ static inline int
+ tegra_pmc_powergate_sequence_power_up(struct tegra_pmc *pmc, unsigned int id,
+-- 
+2.34.1
+

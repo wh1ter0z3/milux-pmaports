@@ -1,0 +1,74 @@
+From 360620364632f368637d939bae23e805bc12c040 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 15:04:58 +0000
+Subject: [PATCH 74/74] driver core: release the old glue directory in
+ device_move()
+
+device_move() takes a reference on the new parent's glue directory
+through get_device_parent() but never drops the one held on the glue
+directory the device leaves, unlike device_del() which calls
+cleanup_glue_dir(). The old glue directory therefore stays on the
+class glue_dirs list with ->parent pointing at the old parent.
+
+On the Mi Pad (mocha) this breaks USB device mode after every OTG host
+session. f_ncm moves its net_device away from the gadget on unbind
+(gether_detach_gadget(), to /sys/devices/virtual/net) and back under the
+gadget on bind (gether_attach_gadget()). The ChipIdea UDC deletes its
+gadget when switching to host and re-adds the same embedded struct
+device when switching back. get_device_parent() then finds the stale
+"net" glue directory whose ->parent matches the re-added gadget's
+kobject, its kernfs node was removed with the old gadget, and
+kernfs_rename_ns() fails:
+
+  udc ci_hdrc.0: failed to start g1: -2
+  configfs-gadget.g1 gadget.0: probe with driver configfs-gadget.g1 failed with error -2
+
+Drop the old glue directory's reference after a successful move, and
+remove it when empty, as device_del() does.
+
+---
+ drivers/base/core.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/base/core.c b/drivers/base/core.c
+index 4c0c37399..317c43804 100644
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -4673,13 +4673,14 @@ int device_move(struct device *dev, struct device *new_parent,
+ {
+ 	int error;
+ 	struct device *old_parent;
+-	struct kobject *new_parent_kobj;
++	struct kobject *new_parent_kobj, *old_parent_kobj;
+ 
+ 	dev = get_device(dev);
+ 	if (!dev)
+ 		return -EINVAL;
+ 
+ 	device_pm_lock();
++	old_parent_kobj = dev->kobj.parent;
+ 	new_parent = get_device(new_parent);
+ 	new_parent_kobj = get_device_parent(dev, new_parent);
+ 	if (IS_ERR(new_parent_kobj)) {
+@@ -4726,6 +4727,18 @@ int device_move(struct device *dev, struct device *new_parent,
+ 			goto out;
+ 		}
+ 	}
++
++	/*
++	 * Drop the reference get_device_parent() took on the glue directory the
++	 * device lived in, as device_del() does, and remove it if it is now empty.
++	 * Left behind, it stayed on the class glue_dirs list pointing at the old
++	 * parent's kobject: once that parent was deleted and a new device was
++	 * registered at the same address (an embedded struct device that is
++	 * re-added, e.g. a UDC's gadget), get_device_parent() handed out the dead
++	 * glue directory and a later move under it failed with -ENOENT.
++	 */
++	cleanup_glue_dir(dev, old_parent_kobj);
++
+ 	switch (dpm_order) {
+ 	case DPM_ORDER_NONE:
+ 		break;
+-- 
+2.34.1
+

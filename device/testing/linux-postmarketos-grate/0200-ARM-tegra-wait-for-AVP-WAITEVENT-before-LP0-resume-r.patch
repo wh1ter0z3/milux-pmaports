@@ -1,0 +1,77 @@
+From d042b5665437892473a6a7a9c14afc3c315b4a5f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 21 Dec 2026 18:38:06 +0000
+Subject: [PATCH 200/202] ARM: tegra: wait for AVP WAITEVENT before LP0 resume
+ restore
+
+WB0 executes on the AVP (COP) and can release CPU0 before finishing its
+Palmas I2C5 transfer, reset, and clock gate. Poll FLOW_CTRL_HALT_COP_EVENTS
+(TRM 15.2.2) for FLOW_CTRL_WAITEVENT (up to 10 ms) after restoring TSC
+and before overwriting IRAM and CAR registers, and log the raw values
+and wait time on PM_POST_SUSPEND.
+
+Reference: SmokeMainline tlk-lp0/0002
+---
+ arch/arm/mach-tegra/pm.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index dedaad520..ef8121f98 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -409,6 +409,8 @@ static void tegra_lp0_trace_arm(void)
+ /* after the whole system resumed: stop the resume watchdog unless tegra_wdt took it over */
+ static void tegra_lp0_dpm_probe(void *data, struct device *dev, const char *pm_ops, int event);
+ 
++static u32 tegra_lp0_cop_start, tegra_lp0_cop_end, tegra_lp0_cop_wait_us;
++
+ static int tegra_lp0_pm_notify(struct notifier_block *nb, unsigned long event, void *data)
+ {
+ 	static bool dpm_probe_registered;
+@@ -424,6 +426,8 @@ static int tegra_lp0_pm_notify(struct notifier_block *nb, unsigned long event, v
+ 		return NOTIFY_OK;
+ 
+ 	tegra_lp0_trace_step(0x40);
++	pr_info("LP0: AVP HALT_COP_EVENTS %#x -> %#x (waited %u us)\n",
++		tegra_lp0_cop_start, tegra_lp0_cop_end, tegra_lp0_cop_wait_us);
+ 
+ 	cfg = readl(tmr + 0x100);
+ 	if ((((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_SECONDS ||
+@@ -578,6 +582,24 @@ static void tegra_suspend_enter_lp0(void)
+ 	tegra_lp0_trace_step(0x0f);
+ }
+ 
++static void tegra_lp0_wait_avp_halt(void)
++{
++	void __iomem *cop = IO_ADDRESS(TEGRA_FLOW_CTRL_BASE) + 0x4;
++	unsigned int us;
++	u32 val;
++
++	val = readl_relaxed(cop);
++	tegra_lp0_cop_start = val;
++	for (us = 0; us < 10000; us += 10) {
++		if ((val & GENMASK(31, 29)) == FLOW_CTRL_WAITEVENT)
++			break;
++		udelay(10);
++		val = readl_relaxed(cop);
++	}
++	tegra_lp0_cop_end = val;
++	tegra_lp0_cop_wait_us = us;
++}
++
+ static void tegra_suspend_exit_lp0(int err)
+ {
+ 	bool entered = !err;
+@@ -586,6 +608,9 @@ static void tegra_suspend_exit_lp0(int err)
+ 	tegra_lp0_trace_step(entered ? 0x20 : 0x2f);
+ 	/* the arch timer counter back on the oscillator before anything uses udelay() */
+ 	tegra_pmc_lp0_tsc_restore();
++	/* TRM 15.2.2: WB0 runs on the AVP; wait until it halts before rewriting IRAM/CAR */
++	if (entered)
++		tegra_lp0_wait_avp_halt();
+ 	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_BASE), tegra_lp0_iram, TEGRA_IRAM_SIZE);
+ 	tegra_lp0_trace_step(0x21);
+ 
+-- 
+2.34.1
+

@@ -1,0 +1,5 @@
+# Mi Pad 1 (mocha): no automatic suspend (s2idle is untested on this SoC), no automatic brightness
+[org.gnome.settings-daemon.plugins.power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
+ambient-enabled=false

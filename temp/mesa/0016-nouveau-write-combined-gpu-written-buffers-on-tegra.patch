@@ -1,0 +1,96 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau: write-combined GPU-written buffers and query results on Tegra
+
+Tegra's CPU caches are not coherent with the GPU, and the kernel invalidates them for a buffer object only on
+GEM_CPU_PREP, which suballocated GART buffers and query results are mapped without (Mesa waits on its own
+fences instead). A GPU-written buffer then reads back whatever the CPU cache still holds, and CPU writes near
+GPU-written data clobber it when the lines are cleaned at the next submission. On a Tegra K1, atomic counters a
+compute shader incremented read back as the zeros the CPU had written (piglit arb_compute_shader local-id,
+render-and-compute, indirect-compute, zero-dispatch-size; arb_shader_atomic_counters-unused-result).
+
+Without VRAM, take GART buffers, read staging and query results from the write-combined allocator (as NVIDIA's
+Tegra driver maps such memory), and give non-persistent read-back (STAGING) buffers a cached buffer object of
+their own, which every map synchronises through the kernel. Write-combined buffers also need no CPU cache
+maintenance on submission.
+
+---
+--- a/src/gallium/drivers/nouveau/nouveau_screen.h
++++ b/src/gallium/drivers/nouveau/nouveau_screen.h
+@@ -69,6 +69,7 @@
+    bool has_svm;
+    bool is_uma;
+    bool uma_private_vram; /* VRAM-domain buffers are GPU-private system memory (Tegra) */
++   bool wc_gart; /* GART buffers and query results come from mm_GART_wc (Tegra, see nouveau_buffer_allocate()) */
+    bool disable_fences;
+    void *svm_cutout;
+    size_t svm_cutout_size;
+--- a/src/gallium/drivers/nouveau/nouveau_screen.c
++++ b/src/gallium/drivers/nouveau/nouveau_screen.c
+@@ -468,6 +468,8 @@
+    if (screen->is_uma && !dev->vram_size) {
+       struct nouveau_bo *bo = NULL;
+ 
++      screen->wc_gart = screen->mm_GART_wc != NULL;
++
+       if (!nouveau_bo_new(dev, NOUVEAU_BO_VRAM, 0, 4096, NULL, &bo)) {
+          screen->uma_private_vram = true;
+          nouveau_bo_ref(NULL, &bo);
+--- a/src/gallium/drivers/nouveau/nouveau_buffer.c
++++ b/src/gallium/drivers/nouveau/nouveau_buffer.c
+@@ -59,8 +59,31 @@
+       NOUVEAU_DRV_STAT(screen, buf_obj_current_bytes_vid, buf->base.width0);
+    } else
+    if (domain == NOUVEAU_BO_GART) {
+-      buf->mm = nouveau_mm_allocate(screen->mm_GART, size,
+-                                    &buf->bo, &buf->offset);
++      struct nouveau_mman *mm = screen->mm_GART;
++
++      /* Tegra: the CPU caches are not coherent with the GPU and the kernel only invalidates them for a buffer
++       * object on GEM_CPU_PREP, which suballocated buffers are mapped without. A cached GART buffer the GPU wrote
++       * (shader storage, atomic counters, transform feedback) then reads back stale cache lines, and CPU writes
++       * next to GPU-written data clobber it when the lines are cleaned: atomic counters a compute shader
++       * incremented read back as their initial zeros. Take GART buffers from write-combined memory instead, as
++       * NVIDIA's Tegra driver does; read-back buffers get a cached buffer object of their own, which every map
++       * synchronises through the kernel.
++       */
++      if (screen->wc_gart) {
++         if (buf->base.usage == PIPE_USAGE_STAGING &&
++             !(buf->base.flags & (PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT)))
++            mm = NULL;
++         else
++            mm = screen->mm_GART_wc;
++      }
++      if (mm) {
++         buf->mm = nouveau_mm_allocate(mm, size, &buf->bo, &buf->offset);
++      } else {
++         buf->mm = NULL;
++         buf->offset = 0;
++         if (nouveau_bo_new(screen->device, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0, size, NULL, &buf->bo))
++            buf->bo = NULL;
++      }
+       if (!buf->bo)
+          return false;
+       NOUVEAU_DRV_STAT(screen, buf_obj_current_bytes_sys, buf->base.width0);
+@@ -172,6 +195,9 @@
+       struct nouveau_mman *mm = nv->screen->mm_GART;
+       if (permit_pb && nv->screen->mm_GART_wc)
+          mm = nv->screen->mm_GART_wc;
++      /* read staging too on Tegra: the GPU writes it, see nouveau_buffer_allocate() */
++      if (nv->screen->wc_gart)
++         mm = nv->screen->mm_GART_wc;
+       tx->mm =
+          nouveau_mm_allocate(mm, size, &tx->bo, &tx->offset);
+       if (tx->bo) {
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_query_hw.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_query_hw.c
+@@ -49,7 +49,9 @@
+       }
+    }
+    if (size) {
+-      hq->mm = nouveau_mm_allocate(screen->base.mm_GART, size, &hq->bo,
++      /* the GPU writes query results and the CPU polls them: write-combined on Tegra, see nouveau_buffer_allocate() */
++      hq->mm = nouveau_mm_allocate(screen->base.wc_gart ? screen->base.mm_GART_wc : screen->base.mm_GART,
++                                   size, &hq->bo,
+                                    &hq->base_offset);
+       if (!hq->bo)
+          return false;

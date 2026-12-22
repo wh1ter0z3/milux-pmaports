@@ -1,0 +1,162 @@
+From a364c4c9274029a5972b99b07854e721f76214b3 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 16 Dec 2026 17:28:23 +0000
+Subject: [PATCH] ARM: tegra: mocha: trace every step of the LP0 entry
+
+An LP0 run that the Palmas watchdog power-cycled kept DRAM, and the trace page showed that the
+previous boot stopped at step 0x01. That is after the trace was armed and before the secure
+monitor call: the kernel hangs somewhere in its own LP0 entry.
+
+Add trace steps for each part of the entry:
+- 0x03: clock controller state saved
+- 0x05: IRAM saved. The copy now goes in 4 KiB pieces with the offset in trace word 3, which the
+  next boot prints.
+- 0x06: LP1 code copied to IRAM
+- 0x07-0x0e: the PMC preparation, in order: wake registers, TSC, DPD sample, IO DPD request,
+  IO DPD2 request, timers and SCRATCH43, scratch 0/1/41, side-effect bit
+- 0x0f: before cpu_suspend()
+
+The PMC driver reaches the trace through a weak tegra_lp0_trace_step() that does nothing elsewhere.
+
+---
+ arch/arm/mach-tegra/pm.c | 24 +++++++++++++++++++++---
+ drivers/soc/tegra/pmc.c  | 13 +++++++++++++
+ include/soc/tegra/pmc.h  |  1 +
+ 3 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 01d32572e..0b5584ed1 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -364,7 +364,7 @@ static void *tegra_lp0_iram;
+ static unsigned int tegra_lp0_debug;
+ static u32 __iomem *tegra_lp0_trace;
+ 
+-static void tegra_lp0_trace_step(unsigned int step)
++void tegra_lp0_trace_step(unsigned int step)
+ {
+ 	if (!tegra_lp0_trace)
+ 		return;
+@@ -441,6 +441,7 @@ static void tegra_lp0_trace_report(void)
+ 
+ 	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
+ 		readl(tegra_lp0_trace + 1));
++	pr_warn("LP0:   detail word %#x (IRAM offset reached while saving)\n", readl(tegra_lp0_trace + 3));
+ 	pr_warn("LP0:   lp0_debug %#x, warm boot code markers %#x (entry) %#x (end, watchdog armed)\n", readl(tegra_lp0_trace + 2),
+ 		readl(tegra_lp0_trace + 4), readl(tegra_lp0_trace + 5));
+ 	pr_warn("LP0:   at entry: wake mask %#x %#x level %#x %#x status %#x %#x, PMC_CNTRL %#x, SCRATCH1 %#x\n",
+@@ -501,13 +502,30 @@ static void tegra_suspend_enter_lp0(void)
+ 	tegra_lp0_trace_arm();
+ 	tegra_lp0_trace_step(0x01);
+ 	tegra_cpu_car_ops->lp0_suspend();
++	tegra_lp0_trace_step(0x03);
+ 
+-	/* all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area */
+-	memcpy_fromio(tegra_lp0_iram, IO_ADDRESS(TEGRA_IRAM_BASE), TEGRA_IRAM_SIZE);
++	/*
++	 * all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area; the IRAM
++	 * copy goes in 4 KiB pieces with the offset in trace word 3, to find a stalling address
++	 */
++	{
++		unsigned int off;
++
++		for (off = 0; off < TEGRA_IRAM_SIZE; off += SZ_4K) {
++			if (tegra_lp0_trace)
++				writel(off, tegra_lp0_trace + 3);
++			memcpy_fromio(tegra_lp0_iram + off, IO_ADDRESS(TEGRA_IRAM_BASE) + off, SZ_4K);
++		}
++		if (tegra_lp0_trace)
++			writel(off, tegra_lp0_trace + 3);
++	}
++	tegra_lp0_trace_step(0x05);
+ 	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_LPx_RESUME_AREA), tegra_lp1_iram.start_addr,
+ 		    iram_save_size);
++	tegra_lp0_trace_step(0x06);
+ 
+ 	tegra_pmc_lp0_prepare(__pa_symbol(tegra_resume));
++	tegra_lp0_trace_step(0x0f);
+ }
+ 
+ static void tegra_suspend_exit_lp0(int err)
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 944005828..3c500cae9 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -5612,6 +5612,11 @@ void tegra_pmc_lp0_set_se_context(u32 phys)
+ }
+ EXPORT_SYMBOL_GPL(tegra_pmc_lp0_set_se_context);
+ 
++/* LP0 entry trace (arch/arm/mach-tegra/pm.c on the Mi Pad); nothing elsewhere */
++void __weak tegra_lp0_trace_step(unsigned int step)
++{
++}
++
+ /* called with interrupts off, right before the CPU_SUSPEND call to the secure monitor */
+ void tegra_pmc_lp0_prepare(u32 resume)
+ {
+@@ -5637,10 +5642,12 @@ void tegra_pmc_lp0_prepare(u32 resume)
+ 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_LEVEL), PMC_WAKE2_LEVEL);
+ 	tegra_pmc_writel(pmc, lower_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE_MASK);
+ 	tegra_pmc_writel(pmc, upper_32_bits(TEGRA124_LP0_WAKE_MASK), PMC_WAKE2_MASK);
++	tegra_lp0_trace_step(0x07);
+ 
+ 	/* keep the TSC (arch timer counter) running through the PMC */
+ 	value = tegra_pmc_readl(pmc, PMC_DPD_ENABLE);
+ 	tegra_pmc_writel(pmc, value | PMC_DPD_ENABLE_TSC_MULT, PMC_DPD_ENABLE);
++	tegra_lp0_trace_step(0x08);
+ 
+ 	/* pads hold their state in deep power down (vendor kernel values) */
+ 	if (!(tegra_pm_lp0_pmc & LP0_PMC_NO_DPD)) {
+@@ -5649,12 +5656,15 @@ void tegra_pmc_lp0_prepare(u32 resume)
+ 		if (tegra_pm_lp0_pmc & LP0_PMC_USB_NO_DPD)
+ 			dpd &= ~GENMASK(12, 9);
+ 		tegra_pmc_writel(pmc, DPD_SAMPLE_ENABLE, DPD_SAMPLE);
++	tegra_lp0_trace_step(0x09);
+ 		tegra_pmc_writel(pmc, dpd, PMC_IO_DPD_REQ_LP0);
+ 		tegra_pmc_readl(pmc, PMC_IO_DPD_REQ_LP0);
+ 		udelay(700);
++	tegra_lp0_trace_step(0x0a);
+ 		tegra_pmc_writel(pmc, 0x80001fff, PMC_IO_DPD2_REQ_LP0);
+ 		tegra_pmc_readl(pmc, PMC_IO_DPD2_REQ_LP0);
+ 		udelay(700);
++	tegra_lp0_trace_step(0x0b);
+ 	}
+ 
+ 	tegra_pmc_lp0_saved[0] = tegra_pmc_readl(pmc, PMC_COREPWRGOOD_TIMER);
+@@ -5678,11 +5688,13 @@ void tegra_pmc_lp0_prepare(u32 resume)
+ 		tegra_pmc_readl(pmc, PMC_CPUPWRGOOD_TIMER), tegra_pmc_readl(pmc, PMC_CPUPWROFF_TIMER),
+ 		tegra_pmc_readl(pmc, PMC_SCRATCH43));
+ 
++	tegra_lp0_trace_step(0x0c);
+ 	/* warm boot flag, warm boot code, resume address */
+ 	value = tegra_pmc_readl(pmc, pmc->soc->regs->scratch0);
+ 	tegra_pmc_32k_writel(value | PMC_SCRATCH0_WARMBOOT, pmc->soc->regs->scratch0);
+ 	tegra_pmc_32k_writel(tegra_pmc_lp0_wb_phys ?: pmc->lp0_vec_phys, PMC_SCRATCH1);
+ 	tegra_pmc_writel(pmc, resume, PMC_SCRATCH41);
++	tegra_lp0_trace_step(0x0d);
+ 
+ 	/*
+ 	 * LP0 when the CPU powers down. The bootloader already enabled the core power request output
+@@ -5692,6 +5704,7 @@ void tegra_pmc_lp0_prepare(u32 resume)
+ 	value = tegra_pmc_readl(pmc, PMC_CNTRL);
+ 	value |= PMC_CNTRL_SIDE_EFFECT_LP0 | PMC_CNTRL_CPU_PWRREQ_OE | PMC_CNTRL_SYSCLK_OE;
+ 	tegra_pmc_32k_writel(value, PMC_CNTRL);
++	tegra_lp0_trace_step(0x0e);
+ }
+ 
+ /*
+diff --git a/include/soc/tegra/pmc.h b/include/soc/tegra/pmc.h
+index be60bc1b0..de8076acd 100644
+--- a/include/soc/tegra/pmc.h
++++ b/include/soc/tegra/pmc.h
+@@ -223,6 +223,7 @@ enum tegra_suspend_mode tegra_pmc_get_suspend_mode(void);
+ void tegra_pmc_set_suspend_mode(enum tegra_suspend_mode mode);
+ void tegra_pmc_enter_suspend_mode(enum tegra_suspend_mode mode);
+ void tegra_pmc_lp0_prepare(u32 resume);
++void tegra_lp0_trace_step(unsigned int step);
+ void tegra_pmc_lp0_finish(bool entered);
+ void tegra_pmc_lp0_set_result(bool entered, bool emc_ok);
+ #else
+-- 
+2.34.1
+

@@ -1,0 +1,51 @@
+From d4646f7033c15fc0281f89257d65cf9df5815dbc Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 8 Dec 2026 19:15:57 +0000
+Subject: [PATCH] ARM: tegra: mocha: throttle in hardware on battery voltage
+ droop (soctherm OC4)
+
+The battery-rail INA231 (U902) drives SOC_THERM_OC4 with its ALERT output:
+with the alarm statistics enabled, each INA231 alert counts once on OC4 and
+on no other line. Configure OC4 as an active-low alarm without filtering
+that cuts the CPU by 75 % and the GPU to the high throttle level for 100 ms
+per alarm. Userspace arms the INA231 as a bus under-voltage alert (ina2xx
+in1_lcrit) in transparent mode, so a battery that sags under load throttles
+the SoC in hardware instead of browning the tablet out.
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 1402dcfe8..788363ef5 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2713,6 +2713,26 @@ vdd_3v3_hph: regulator-hph {
+ 		vin-supply = <&vdd_3v3_sys>;
+ 	};
+ 
++	thermal-sensor@700e2000 {
++		throttle-cfgs {
++			/*
++			 * U902 (INA231 on VDD_BAT) drives SOC_THERM_OC4 with its ALERT output: each alert counts
++			 * once on OC4 and on no other line. Armed as a bus under-voltage alert from userspace (the
++			 * ina2xx driver), a sagging battery then cuts the CPU and GPU clocks in hardware, within
++			 * microseconds, before a worn cell browns the tablet out. Xiaomi's sysedp named the line
++			 * battery_oc4 but never configured the INA231.
++			 */
++			oc4 {
++				nvidia,priority = <90>;
++				nvidia,polarity-active-low;
++				nvidia,alarm-filter = <0>;
++				nvidia,throttle-period-us = <100000>;
++				nvidia,cpu-throt-percent = <75>;
++				nvidia,gpu-throt-level = <TEGRA_SOCTHERM_THROT_LEVEL_HIGH>;
++			};
++		};
++	};
++
+ 	thermal-zones {
+ 		/*
+ 		 * TMP451 has two sensors:
+-- 
+2.34.1
+

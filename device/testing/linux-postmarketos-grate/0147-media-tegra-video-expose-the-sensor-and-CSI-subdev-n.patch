@@ -1,0 +1,231 @@
+From 7ddad27f4381e6a4b74283ae09ebd6cf636134a8 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 06:26:28 +0000
+Subject: [PATCH 147/147] media: tegra-video: expose the sensor and CSI subdev
+ nodes
+
+libcamera (simple pipeline handler) needs a subdev node for the camera
+sensor (controls, selection rectangles, formats) and for every subdev on
+the path to the video node, whose formats it propagates with
+VIDIOC_SUBDEV_[GS]_FMT, and it lists the video node formats per media
+bus code (VIDIOC_ENUM_FMT mbus_code, V4L2_CAP_IO_MC). tegra-video
+registers no subdev nodes, ignores mbus_code, and without the test
+pattern generator the CSI channel pad operations all return
+-ENOIOCTLCMD.
+
+Without CONFIG_VIDEO_TEGRA_TPG:
+- give the CSI channel pass-through pad operations: one format, set on
+  the sink pad and mirrored on the source pad, with a try state
+  initialised by .init_state;
+- flag the CSI channel subdev with V4L2_SUBDEV_FL_HAS_DEVNODE and
+  register the subdev nodes when a channel graph is complete;
+- set V4L2_CAP_IO_MC and filter VIDIOC_ENUM_FMT by media bus code.
+
+S_FMT on the video node still configures the sensor as before, so
+existing v4l2-ctl users keep working.
+
+---
+ drivers/staging/media/tegra-video/csi.c | 102 +++++++++++++++++++++++-
+ drivers/staging/media/tegra-video/vi.c  |  33 ++++++++
+ 2 files changed, 132 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/csi.c b/drivers/staging/media/tegra-video/csi.c
+index 916b38898..a6dc097eb 100644
+--- a/drivers/staging/media/tegra-video/csi.c
++++ b/drivers/staging/media/tegra-video/csi.c
+@@ -52,12 +52,103 @@ static const struct v4l2_frmsize_discrete tegra_csi_tpg_sizes[] = {
+ /*
+  * V4L2 Subdevice Pad Operations
+  */
++
++/*
++ * Without the TPG a CSI channel only forwards what the sensor sends. Give it
++ * a format on both pads (the source follows the sink) so that userspace
++ * pipelines (libcamera) can configure the media graph through its subdev node.
++ */
++static struct v4l2_mbus_framefmt *
++csi_chan_pad_format(struct tegra_csi_channel *csi_chan,
++		    struct v4l2_subdev_state *sd_state, unsigned int pad,
++		    enum v4l2_subdev_format_whence which)
++{
++	if (which == V4L2_SUBDEV_FORMAT_TRY)
++		return v4l2_subdev_state_get_format(sd_state, pad);
++
++	return &csi_chan->format;
++}
++
++static int csi_passthru_enum_bus_code(struct v4l2_subdev *subdev,
++				      struct v4l2_subdev_state *sd_state,
++				      struct v4l2_subdev_mbus_code_enum *code)
++{
++	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
++	struct v4l2_mbus_framefmt *fmt;
++
++	if (code->index > 0)
++		return -EINVAL;
++
++	fmt = csi_chan_pad_format(csi_chan, sd_state, code->pad, code->which);
++	code->code = fmt->code;
++
++	return 0;
++}
++
++static int csi_passthru_get_format(struct v4l2_subdev *subdev,
++				   struct v4l2_subdev_state *sd_state,
++				   struct v4l2_subdev_format *fmt)
++{
++	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
++
++	fmt->format = *csi_chan_pad_format(csi_chan, sd_state, fmt->pad,
++					   fmt->which);
++
++	return 0;
++}
++
++static int csi_passthru_set_format(struct v4l2_subdev *subdev,
++				   struct v4l2_subdev_state *sd_state,
++				   struct v4l2_subdev_format *fmt)
++{
++	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
++	struct v4l2_mbus_framefmt *format;
++	unsigned int i;
++
++	format = csi_chan_pad_format(csi_chan, sd_state, fmt->pad, fmt->which);
++
++	/* the source pad carries whatever the sink receives */
++	if (csi_chan->pads[fmt->pad].flags & MEDIA_PAD_FL_SOURCE) {
++		fmt->format = *format;
++		return 0;
++	}
++
++	fmt->format.field = V4L2_FIELD_NONE;
++	*format = fmt->format;
++
++	/* keep the try source pad in step with the try sink pad */
++	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
++		for (i = 0; i < csi_chan->numpads; i++)
++			if (csi_chan->pads[i].flags & MEDIA_PAD_FL_SOURCE)
++				*v4l2_subdev_state_get_format(sd_state, i) =
++					fmt->format;
++	}
++
++	return 0;
++}
++
++static int csi_passthru_init_state(struct v4l2_subdev *subdev,
++				   struct v4l2_subdev_state *sd_state)
++{
++	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
++	unsigned int i;
++
++	for (i = 0; i < csi_chan->numpads; i++)
++		*v4l2_subdev_state_get_format(sd_state, i) = csi_chan->format;
++
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops csi_passthru_internal_ops = {
++	.init_state = csi_passthru_init_state,
++};
++
+ static int csi_enum_bus_code(struct v4l2_subdev *subdev,
+ 			     struct v4l2_subdev_state *sd_state,
+ 			     struct v4l2_subdev_mbus_code_enum *code)
+ {
+ 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+-		return -ENOIOCTLCMD;
++		return csi_passthru_enum_bus_code(subdev, sd_state, code);
+ 
+ 	if (code->index >= ARRAY_SIZE(tegra_csi_tpg_fmts))
+ 		return -EINVAL;
+@@ -74,7 +165,7 @@ static int csi_get_format(struct v4l2_subdev *subdev,
+ 	struct tegra_csi_channel *csi_chan = to_csi_chan(subdev);
+ 
+ 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+-		return -ENOIOCTLCMD;
++		return csi_passthru_get_format(subdev, sd_state, fmt);
+ 
+ 	fmt->format = csi_chan->format;
+ 
+@@ -179,7 +270,7 @@ static int csi_set_format(struct v4l2_subdev *subdev,
+ 	unsigned int i;
+ 
+ 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+-		return -ENOIOCTLCMD;
++		return csi_passthru_set_format(subdev, sd_state, fmt);
+ 
+ 	sizes = v4l2_find_nearest_size(tegra_csi_tpg_sizes,
+ 				       ARRAY_SIZE(tegra_csi_tpg_sizes),
+@@ -631,6 +722,11 @@ static int tegra_csi_channel_init(struct tegra_csi_channel *chan)
+ 	subdev->fwnode = of_fwnode_handle(chan->of_node);
+ 	subdev->entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
+ 
++	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG)) {
++		subdev->internal_ops = &csi_passthru_internal_ops;
++		subdev->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	}
++
+ 	/* initialize media entity pads */
+ 	ret = media_entity_pads_init(&subdev->entity, chan->numpads,
+ 				     chan->pads);
+diff --git a/drivers/staging/media/tegra-video/vi.c b/drivers/staging/media/tegra-video/vi.c
+index 4ca421044..9ba6d2335 100644
+--- a/drivers/staging/media/tegra-video/vi.c
++++ b/drivers/staging/media/tegra-video/vi.c
+@@ -399,6 +399,23 @@ static int tegra_channel_enum_format(struct file *file, void *fh,
+ 	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
+ 		fmts_bitmap = chan->fmts_bitmap;
+ 
++	/* V4L2_CAP_IO_MC: only the formats the given media bus code gives */
++	if (f->mbus_code) {
++		unsigned int n = 0;
++
++		for_each_set_bit(i, fmts_bitmap, MAX_FORMAT_NUM) {
++			if (chan->vi->soc->video_formats[i].code != f->mbus_code)
++				continue;
++			if (n++ == f->index) {
++				f->pixelformat =
++					tegra_get_format_fourcc_by_idx(chan->vi, i);
++				return 0;
++			}
++		}
++
++		return -EINVAL;
++	}
++
+ 	if (f->index >= bitmap_weight(fmts_bitmap, MAX_FORMAT_NUM))
+ 		return -EINVAL;
+ 
+@@ -1162,6 +1179,9 @@ static int tegra_channel_init(struct tegra_vi_channel *chan)
+ 	chan->video.device_caps = V4L2_CAP_VIDEO_CAPTURE |
+ 				  V4L2_CAP_STREAMING |
+ 				  V4L2_CAP_READWRITE;
++	/* subdev nodes are exposed, see tegra_vi_graph_notify_complete() */
++	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG))
++		chan->video.device_caps |= V4L2_CAP_IO_MC;
+ 	video_set_drvdata(&chan->video, chan);
+ 
+ 	chan->queue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+@@ -1625,6 +1645,19 @@ static int tegra_vi_graph_notify_complete(struct v4l2_async_notifier *notifier)
+ 	subdev = tegra_channel_get_remote_source_subdev(chan);
+ 	v4l2_set_subdev_hostdata(subdev, chan);
+ 
++	/*
++	 * Expose the sensor and CSI channel subdevs, so that userspace camera
++	 * stacks (libcamera) can read the sensor controls and selection
++	 * rectangles and walk the pipeline. The video node keeps its
++	 * video-node-centric behaviour (S_FMT also sets the sensor format).
++	 */
++	if (!IS_ENABLED(CONFIG_VIDEO_TEGRA_TPG)) {
++		ret = v4l2_device_register_subdev_nodes(chan->video.v4l2_dev);
++		if (ret < 0)
++			dev_warn(vi->dev,
++				 "failed to register subdev nodes: %d\n", ret);
++	}
++
+ 	return 0;
+ 
+ unregister_video:
+-- 
+2.34.1
+

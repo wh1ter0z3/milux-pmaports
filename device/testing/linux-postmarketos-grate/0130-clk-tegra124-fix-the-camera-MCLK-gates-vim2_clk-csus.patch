@@ -1,0 +1,87 @@
+From c874e9004c4c4522390d7f8f0177fdd446cdec8d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 04:02:29 +0000
+Subject: [PATCH 130/132] clk: tegra124: fix the camera MCLK gates (vim2_clk,
+ csus)
+
+On Tegra124 vim2_clk is CLK_ENB_X bit 11 (clock 171), not CLK_ENB_L bit 11,
+which is I2S1: enabling or disabling the front camera clock toggled the
+left speaker I2S instead.  Register Tegra124-only gates for vim2_clk (bit
+171, fed by vi_sensor2) and csus (bit 92, fed by vi_sensor), with
+CLK_SET_RATE_PARENT, so a sensor driver can use the pin clock directly and
+set its rate.  Tegra210 keeps the shared definitions.
+
+The vim2_clk bit and parent follow Pisces-Moze (mocha-moze-linux,
+mocha-r8-sync-20261121) and NVIDIA downstream tegra12_clocks.c (clock 171).
+
+---
+ drivers/clk/tegra/clk-id.h           | 2 ++
+ drivers/clk/tegra/clk-tegra-periph.c | 9 +++++++++
+ drivers/clk/tegra/clk-tegra124.c     | 4 ++--
+ 3 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/tegra/clk-id.h b/drivers/clk/tegra/clk-id.h
+index 24413812e..6abba2206 100644
+--- a/drivers/clk/tegra/clk-id.h
++++ b/drivers/clk/tegra/clk-id.h
+@@ -52,6 +52,7 @@ enum clk_id {
+ 	tegra_clk_csite,
+ 	tegra_clk_csite_8,
+ 	tegra_clk_csus,
++	tegra_clk_csus_124,
+ 	tegra_clk_cve,
+ 	tegra_clk_dam0,
+ 	tegra_clk_dam1,
+@@ -277,6 +278,7 @@ enum clk_id {
+ 	tegra_clk_vic03,
+ 	tegra_clk_vic03_8,
+ 	tegra_clk_vim2_clk,
++	tegra_clk_vim2_clk_124,
+ 	tegra_clk_vimclk_sync,
+ 	tegra_clk_vi_sensor,
+ 	tegra_clk_vi_sensor_8,
+diff --git a/drivers/clk/tegra/clk-tegra-periph.c b/drivers/clk/tegra/clk-tegra-periph.c
+index 4dcf7f7cb..95258bc85 100644
+--- a/drivers/clk/tegra/clk-tegra-periph.c
++++ b/drivers/clk/tegra/clk-tegra-periph.c
+@@ -802,6 +802,15 @@ static struct tegra_periph_init_data gate_clks[] = {
+ 	GATE("ispa", "isp", 23, 0, tegra_clk_ispa, 0),
+ 	GATE("ispb", "isp", 3, 0, tegra_clk_ispb, 0),
+ 	GATE("vim2_clk", "clk_m", 11, 0, tegra_clk_vim2_clk, 0),
++	/*
++	 * Tegra124 camera MCLK gates: csus passes vi_sensor to the cam_mclk pin,
++	 * vim2_clk passes vi_sensor2 to the vimclk2 pin.  vim2_clk is bit 171
++	 * (CLK_ENB_X bit 11) there, not L bit 11, which is I2S1.
++	 */
++	GATE("csus", "vi_sensor", 92, TEGRA_PERIPH_NO_RESET, tegra_clk_csus_124,
++	     CLK_SET_RATE_PARENT),
++	GATE("vim2_clk", "vi_sensor2", 171, TEGRA_PERIPH_NO_RESET,
++	     tegra_clk_vim2_clk_124, CLK_SET_RATE_PARENT),
+ 	GATE("pcie", "clk_m", 70, 0, tegra_clk_pcie, 0),
+ 	GATE("gpu", "pll_ref", 184, 0, tegra_clk_gpu, 0),
+ 	GATE("pllg_ref", "pll_ref", 189, 0, tegra_clk_pll_g_ref, 0),
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index 0a6ab88e0..b4ad16e87 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -799,7 +799,7 @@ static struct tegra_clk tegra124_clks[tegra_clk_max] __initdata = {
+ 	[tegra_clk_tsec] = { .dt_id = TEGRA124_CLK_TSEC, .present = true },
+ 	[tegra_clk_xusb_host] = { .dt_id = TEGRA124_CLK_XUSB_HOST, .present = true },
+ 	[tegra_clk_msenc] = { .dt_id = TEGRA124_CLK_MSENC, .present = true },
+-	[tegra_clk_csus] = { .dt_id = TEGRA124_CLK_CSUS, .present = true },
++	[tegra_clk_csus_124] = { .dt_id = TEGRA124_CLK_CSUS, .present = true },
+ 	[tegra_clk_mselect] = { .dt_id = TEGRA124_CLK_MSELECT, .present = true },
+ 	[tegra_clk_tsensor] = { .dt_id = TEGRA124_CLK_TSENSOR, .present = true },
+ 	[tegra_clk_i2s3] = { .dt_id = TEGRA124_CLK_I2S3, .present = true },
+@@ -841,7 +841,7 @@ static struct tegra_clk tegra124_clks[tegra_clk_max] __initdata = {
+ 	[tegra_clk_adx] = { .dt_id = TEGRA124_CLK_ADX, .present = true },
+ 	[tegra_clk_xusb_ss] = { .dt_id = TEGRA124_CLK_XUSB_SS, .present = true },
+ 	[tegra_clk_i2c6] = { .dt_id = TEGRA124_CLK_I2C6, .present = true },
+-	[tegra_clk_vim2_clk] = { .dt_id = TEGRA124_CLK_VIM2_CLK, .present = true },
++	[tegra_clk_vim2_clk_124] = { .dt_id = TEGRA124_CLK_VIM2_CLK, .present = true },
+ 	[tegra_clk_hdmi_audio] = { .dt_id = TEGRA124_CLK_HDMI_AUDIO, .present = true },
+ 	[tegra_clk_clk72Mhz] = { .dt_id = TEGRA124_CLK_CLK72MHZ, .present = true },
+ 	[tegra_clk_vic03] = { .dt_id = TEGRA124_CLK_VIC03, .present = true },
+-- 
+2.34.1
+

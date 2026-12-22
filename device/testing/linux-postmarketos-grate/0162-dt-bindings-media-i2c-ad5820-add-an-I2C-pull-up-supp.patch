@@ -1,0 +1,50 @@
+From 4ec6df66157d70539701b289405c35a5971a0331 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 08:27:52 +0000
+Subject: [PATCH 162/164] dt-bindings: media: i2c: ad5820: add an I2C pull-up
+ supply for the AD5823
+
+On camera modules such as the Xiaomi Mi Pad 1 rear camera the I2C bus
+pull-ups of the lens driver are on the module 1.8 V I/O rail, which is
+switched together with the image sensor. Without it every transfer to the
+AD5823 times out. Allow an optional vio-supply for the AD5823.
+
+---
+ .../bindings/media/i2c/adi,ad5820.yaml           | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/media/i2c/adi,ad5820.yaml b/Documentation/devicetree/bindings/media/i2c/adi,ad5820.yaml
+index 0c8f24f69..34dc95c20 100644
+--- a/Documentation/devicetree/bindings/media/i2c/adi,ad5820.yaml
++++ b/Documentation/devicetree/bindings/media/i2c/adi,ad5820.yaml
+@@ -32,11 +32,27 @@ properties:
+   VANA-supply:
+     description: supply of voltage for VANA pin
+ 
++  vio-supply:
++    description:
++      Supply of the I2C bus pull-ups, when they are on a camera module rail
++      that is switched with the sensor.
++
+ required:
+   - compatible
+   - reg
+   - VANA-supply
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          not:
++            contains:
++              const: adi,ad5823
++    then:
++      properties:
++        vio-supply: false
++
+ additionalProperties: false
+ 
+ examples:
+-- 
+2.34.1
+

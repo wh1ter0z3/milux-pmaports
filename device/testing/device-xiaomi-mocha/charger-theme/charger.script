@@ -1,0 +1,135 @@
+
+#========================================
+# Mi Pad charger view (mocha-charger): "plymouth update --status=charger:<percent>:<1 charging|0>" shows a
+# battery with the charge level, a pulsing segment while charging and the percentage; "--status=boot" goes back
+# to the logo. Appended to the postmarketOS "spin" script.
+#========================================
+
+global.charger_mode = 0;
+global.charger_pct = -1;
+global.charger_on = 0;
+global.charger_t = 0;
+
+battery_image = Image("battery.png");
+global.bk = (Window.GetWidth() * 0.5) / battery_image.GetWidth();
+battery_image = battery_image.Scale(battery_image.GetWidth() * bk, battery_image.GetHeight() * bk);
+global.batt_x = Window.GetX() + Window.GetWidth() / 2 - battery_image.GetWidth() / 2;
+global.batt_y = Window.GetY() + Window.GetHeight() * 0.42 - battery_image.GetHeight() / 2;
+battery_sprite = Sprite(battery_image);
+battery_sprite.SetPosition(batt_x, batt_y, 20);
+battery_sprite.SetOpacity(0);
+
+global.fill_x = batt_x + 30 * bk;
+global.fill_y = batt_y + 30 * bk;
+global.fill_w = 580 * bk;
+global.fill_h = 240 * bk;
+
+bar_green = Image("bar-green.png");
+bar_orange = Image("bar-orange.png");
+bar_red = Image("bar-red.png");
+bar_pulse = Image("bar-pulse.png");
+fill_sprite = Sprite();
+fill_sprite.SetPosition(fill_x, fill_y, 21);
+pulse_sprite = Sprite();
+pulse_sprite.SetPosition(fill_x, fill_y, 22);
+pulse_sprite.SetOpacity(0);
+
+bolt_image = Image("bolt.png");
+bolt_image = bolt_image.Scale(bolt_image.GetWidth() * fill_h * 0.8 / bolt_image.GetHeight(), fill_h * 0.8);
+bolt_sprite = Sprite(bolt_image);
+bolt_sprite.SetPosition(fill_x + fill_w / 2 - bolt_image.GetWidth() / 2, fill_y + fill_h / 2 - bolt_image.GetHeight() / 2, 23);
+bolt_sprite.SetOpacity(0);
+
+pct_sprite = Sprite();
+pct_sprite.SetPosition(0, 0, 24);
+global.pct_font = "Sans Bold " + Math.Int(Window.GetWidth() / 11);
+
+# "0".."9" -> 0..9, anything else -> -1
+fun digit(c)
+{
+    for (i = 0; i < 10; i++)
+        if (c == "0123456789".CharAt(i))
+            return i;
+    return -1;
+}
+
+fun set_charger(pct, on)
+{
+    if (pct != charger_pct)
+    {
+        if (pct <= 10)
+            bar = bar_red;
+        else if (pct <= 20)
+            bar = bar_orange;
+        else
+            bar = bar_green;
+        w = Math.Max(1, fill_w * pct / 100);
+        fill_sprite.SetImage(bar.Scale(w, fill_h));
+        text = Image.Text(pct + "%", 1, 1, 1, 1, pct_font, "center");
+        pct_sprite.SetImage(text);
+        pct_sprite.SetPosition(Window.GetX() + Window.GetWidth() / 2 - text.GetWidth() / 2,
+                               batt_y + battery_image.GetHeight() + fill_h * 0.5, 24);
+        global.charger_pct = pct;
+    }
+    global.charger_on = on;
+}
+
+fun show_charger(visible)
+{
+    battery_sprite.SetOpacity(visible);
+    fill_sprite.SetOpacity(visible);
+    pct_sprite.SetOpacity(visible);
+    if (!visible)
+    {
+        pulse_sprite.SetOpacity(0);
+        bolt_sprite.SetOpacity(0);
+    }
+    right_sprite.SetOpacity(1 - visible);
+    top_sprite.SetOpacity(1 - visible);
+    left_sprite.SetOpacity(1 - visible);
+}
+
+# called from the refresh callback while in charger mode: a glowing segment ahead of the charge level and a
+# breathing bolt, like a phone's charging screen
+fun charger_animate()
+{
+    global.charger_t += 0.02;
+    if (!charger_on || charger_pct >= 100)
+    {
+        pulse_sprite.SetOpacity(0);
+        bolt_sprite.SetOpacity(charger_on * 0.9);
+        return;
+    }
+    level_w = fill_w * charger_pct / 100;
+    seg = Math.Min(fill_w * 0.08, fill_w - level_w);
+    if (seg >= 1)
+    {
+        pulse_sprite.SetImage(bar_pulse.Scale(seg, fill_h));
+        pulse_sprite.SetX(fill_x + level_w);
+        pulse_sprite.SetOpacity(0.15 + 0.45 * (1 + Math.Sin(charger_t * 3)) / 2);
+    }
+    bolt_sprite.SetOpacity(0.65 + 0.35 * (1 + Math.Sin(charger_t * 3)) / 2);
+}
+
+# charger:<percent>:<on>
+fun charger_status(s)
+{
+    pct = 0;
+    i = 8;
+    d = digit(s.CharAt(i));
+    while (d >= 0 && i < 11)
+    {
+        pct = pct * 10 + d;
+        i++;
+        d = digit(s.CharAt(i));
+    }
+    on = 0;
+    if (s.CharAt(i + 1) == "1")
+        on = 1;
+    set_charger(Math.Min(pct, 100), on);
+    if (!charger_mode)
+    {
+        global.charger_mode = 1;
+        show_charger(1);
+    }
+}

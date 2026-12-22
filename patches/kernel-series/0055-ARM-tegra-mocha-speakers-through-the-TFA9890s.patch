@@ -1,0 +1,60 @@
+From 908d274775b7cf7d46053ceea31a38adfd6ba799 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 07:16:32 +0000
+Subject: [PATCH 55/55] ARM: tegra: mocha: speakers through the TFA9890s
+
+Link the two TFA9890 amplifiers (0x37 left, 0x34 right) to the sound card
+on the ALC5671s AIF2 and route them to the Speakers widget.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index ed49c76ab..a031e3d6f 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1142,7 +1142,7 @@ rt5671: audio-codec@1c {
+ 			reg = <0x1c>;
+ 		};
+ 
+-		audio-codec@34 {
++		tfa9890_r: audio-codec@34 {
+ 			compatible = "nxp,tfa9890";
+ 			reg = <0x34>;
+ 
+@@ -1152,7 +1152,7 @@ audio-codec@34 {
+ 			#sound-dai-cells = <0>;
+ 		};
+ 
+-		audio-codec@37 {
++		tfa9890_l: audio-codec@37 {
+ 			compatible = "nxp,tfa9890";
+ 			reg = <0x37>;
+ 
+@@ -3070,17 +3070,21 @@ sound {
+ 
+ 		/*
+ 		 * Headphones: HPOL/HPOR -> MAX97220 (U702), enabled by its SHDN line (PX1, high = on) while the
+-		 * headphone path is powered. Headset mic: IN1 with MICBIAS1.
++		 * headphone path is powered. Headset mic: IN1 with MICBIAS1. Speakers: the two TFA9890s (DSP bypass)
++		 * on the codec's AIF2, linked codec to codec.
+ 		 */
+ 		nvidia,audio-routing =
+ 			"Headphone", "HPOR",
+ 			"Headphone", "HPOL",
++			"Speakers", "Speaker Left OUT",
++			"Speakers", "Speaker Right OUT",
+ 			"Headset Mic", "MICBIAS1",
+ 			"IN1P", "Headset Mic",
+ 			"IN1N", "Headset Mic";
+ 
+ 		nvidia,i2s-controller = <&tegra_i2s0>;
+ 		nvidia,audio-codec = <&rt5671>;
++		nvidia,speaker-amps = <&tfa9890_l>, <&tfa9890_r>;
+ 
+ 		nvidia,hp-mute-gpios = <&gpio TEGRA_GPIO(X, 1) GPIO_ACTIVE_LOW>;
+ 
+-- 
+2.34.1
+

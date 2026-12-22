@@ -1,0 +1,51 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nvc0: reject wrapped offsets in the bounds checks of buffer accesses
+
+Buffer loads, stores and atomics (and indirect UBO loads through global memory) are guarded with
+"offset + size > length", computed in 32 bits. For a negative or huge index the end offset wraps (index -1 and
+index 0x7fffffff both give 0xfffffffc, + 4 = 0), the check passes and the access goes to the buffer address plus
+~4 GiB: a GPU page fault that kills the channel. piglit arb_shader_atomic_counter_ops
+atomic-counter-array-out-of-bounds-access faulted at 0x1_0024b000 on a Tegra K1.
+
+Clamp the dynamic index to the buffer length before adding it: a valid access is unchanged, an index past the
+length now always fails the check. (A second compare OR-ed into the predicate also fixed it, but made
+arb_compute_shader-local-id lose atomic increments after a code segment resize; the clamp adds one MIN and no
+predicate read-modify-write.)
+
+---
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_lowering_nvc0.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_lowering_nvc0.cpp
+@@ -1697,8 +1697,10 @@
+       Value *offset = bld.loadImm(NULL, atom->getSrc(0)->reg.data.offset + typeSizeof(atom->sType));
+       Value *length = loadBufLength32(ind, atom->getSrc(0)->reg.fileIndex * 16);
+       Value *pred = new_LValue(func, FILE_PREDICATE);
++      // clamp the index to the length: "offset + size > length" wraps around 32 bits for negative or huge indices
+       if (ptr)
+-         bld.mkOp2(OP_ADD, TYPE_U32, offset, offset, ptr);
++         bld.mkOp2(OP_ADD, TYPE_U32, offset, offset,
++                   bld.mkOp2v(OP_MIN, TYPE_U32, bld.getSSA(), ptr, length));
+       bld.mkCmp(OP_SET, CC_GT, TYPE_U32, pred, TYPE_U32, offset, length);
+       atom->setPredicate(CC_NOT_P, pred);
+       if (atom->defExists(0)) {
+@@ -2848,7 +2850,9 @@
+          Value *pred = new_LValue(func, FILE_PREDICATE);
+          if (i->src(0).isIndirect(0)) {
+             bld.mkOp2(OP_ADD, TYPE_U64, ptr, ptr, i->getIndirect(0, 0));
+-            bld.mkOp2(OP_ADD, TYPE_U32, offset, offset, i->getIndirect(0, 0));
++            // clamp the index to the length: "offset + size > length" wraps around 32 bits for negative or huge indices
++            bld.mkOp2(OP_ADD, TYPE_U32, offset, offset,
++                      bld.mkOp2v(OP_MIN, TYPE_U32, bld.getSSA(), i->getIndirect(0, 0), length));
+          }
+          i->getSrc(0)->reg.file = FILE_MEMORY_GLOBAL;
+          i->setIndirect(0, 1, NULL);
+@@ -2889,7 +2893,9 @@
+       Value *pred = new_LValue(func, FILE_PREDICATE);
+       if (i->src(0).isIndirect(0)) {
+          bld.mkOp2(OP_ADD, TYPE_U64, ptr, ptr, i->getIndirect(0, 0));
+-         bld.mkOp2(OP_ADD, TYPE_U32, offset, offset, i->getIndirect(0, 0));
++         // clamp the index to the length: "offset + size > length" wraps around 32 bits for negative or huge indices
++         bld.mkOp2(OP_ADD, TYPE_U32, offset, offset,
++                   bld.mkOp2v(OP_MIN, TYPE_U32, bld.getSSA(), i->getIndirect(0, 0), length));
+       }
+       i->setIndirect(0, 1, NULL);
+       i->setIndirect(0, 0, ptr);

@@ -1,0 +1,102 @@
+From 5698e5d5a83f2cf4e378d2a09c717294909b46ce Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 18:15:15 +0000
+Subject: [PATCH] drm/nouveau: maintain the whole CPU cache for large buffers
+ on 32-bit ARM
+
+nouveau_bo_sync_for_cpu/device() sync a buffer through the DMA API, page by page. On 32-bit ARM every highmem
+page is kmapped for cache maintenance by virtual address, and with 2 GiB of RAM most buffers live in highmem:
+profiling a 12 MiB glReadPixels loop on the Mi Pad 1 (Tegra K1) showed 28 % of the CPU time in
+kmap_local/kunmap_local, more than in the copy itself (18 %).
+
+From 1 MiB on, clean and invalidate the whole hierarchy by set/way instead (every CPU's L1, then the shared
+L2), as NVIDIA's nvmap does above its cache_maint_inner_threshold. That covers the buffer whatever its size.
+
+---
+ arch/arm/mm/proc-syms.c              |  1 +
+ drivers/gpu/drm/nouveau/nouveau_bo.c | 43 ++++++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/arch/arm/mm/proc-syms.c b/arch/arm/mm/proc-syms.c
+index e21249548..2d12519bf 100644
+--- a/arch/arm/mm/proc-syms.c
++++ b/arch/arm/mm/proc-syms.c
+@@ -23,6 +23,7 @@ EXPORT_SYMBOL(processor);
+ 
+ #ifndef MULTI_CACHE
+ EXPORT_SYMBOL(__cpuc_flush_kern_all);
++EXPORT_SYMBOL(__cpuc_flush_kern_louis);
+ EXPORT_SYMBOL(__cpuc_flush_user_all);
+ EXPORT_SYMBOL(__cpuc_flush_user_range);
+ EXPORT_SYMBOL(__cpuc_coherent_kern_range);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 69ec059f3..65baa4488 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -767,6 +767,43 @@ nouveau_bo_unmap(struct nouveau_bo *nvbo)
+ 	ttm_bo_kunmap(&nvbo->kmap);
+ }
+ 
++#if IS_ENABLED(CONFIG_ARM) && !IS_ENABLED(CONFIG_ARM64)
++#include <asm/cacheflush.h>
++
++/*
++ * 32-bit ARM SoCs (Tegra K1): from this size on, clean and invalidate the whole CPU cache hierarchy by set/way
++ * instead of syncing page by page, as NVIDIA's nvmap does above its cache_maint_inner_threshold (1 MiB). Every
++ * highmem page of a buffer is kmapped for maintenance by VA: a 12 MiB readback spent more CPU time in
++ * kmap/kunmap than in the copy itself, while a full flush of the 32 KiB L1s and the 2 MiB L2 takes well under
++ * a millisecond.
++ */
++#define NOUVEAU_CACHE_ALL_THRESHOLD SZ_1M
++
++static void
++nouveau_flush_cache_louis(void *unused)
++{
++	flush_cache_louis();
++}
++
++static bool
++nouveau_bo_sync_cache_all(struct nouveau_bo *nvbo)
++{
++	if (nvbo->bo.base.size < NOUVEAU_CACHE_ALL_THRESHOLD)
++		return false;
++
++	/* the L1 of every CPU (set/way operations are local), then the shared L2 */
++	on_each_cpu(nouveau_flush_cache_louis, NULL, 1);
++	flush_cache_all();
++	return true;
++}
++#else
++static bool
++nouveau_bo_sync_cache_all(struct nouveau_bo *nvbo)
++{
++	return false;
++}
++#endif
++
+ void
+ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
+ {
+@@ -794,6 +831,9 @@ nouveau_bo_sync_for_device(struct nouveau_bo *nvbo)
+ 		return;
+ 	nvbo->cpu_dirty = false;
+ 
++	if (nouveau_bo_sync_cache_all(nvbo))
++		return;
++
+ 	i = 0;
+ 	while (i < ttm_dma->num_pages) {
+ 		struct page *p = ttm_dma->pages[i];
+@@ -830,6 +870,9 @@ nouveau_bo_sync_for_cpu(struct nouveau_bo *nvbo)
+ 	if (nvbo->force_coherent)
+ 		return;
+ 
++	if (nouveau_bo_sync_cache_all(nvbo))
++		return;
++
+ 	i = 0;
+ 	while (i < ttm_dma->num_pages) {
+ 		struct page *p = ttm_dma->pages[i];
+-- 
+2.34.1
+

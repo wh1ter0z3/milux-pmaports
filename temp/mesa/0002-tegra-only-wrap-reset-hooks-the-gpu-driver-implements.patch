@@ -1,0 +1,19 @@
+diff --git a/src/gallium/drivers/tegra/tegra_context.c b/src/gallium/drivers/tegra/tegra_context.c
+index aa8091b7..edd78c26 100644
+--- a/src/gallium/drivers/tegra/tegra_context.c
++++ b/src/gallium/drivers/tegra/tegra_context.c
+@@ -1357,8 +1357,12 @@ tegra_screen_context_create(struct pipe_screen *pscreen, void *priv,
+    context->base.flush_resource = tegra_flush_resource;
+    context->base.invalidate_resource = tegra_invalidate_resource;
+ 
+-   context->base.get_device_reset_status = tegra_get_device_reset_status;
+-   context->base.set_device_reset_callback = tegra_set_device_reset_callback;
++   /* optional hooks: only wrap what the GPU driver implements (nouveau has no reset callback, and calling
++    * through a NULL pointer crashed every compositor that asks for robustness, e.g. wlroots) */
++   if (context->gpu->get_device_reset_status)
++      context->base.get_device_reset_status = tegra_get_device_reset_status;
++   if (context->gpu->set_device_reset_callback)
++      context->base.set_device_reset_callback = tegra_set_device_reset_callback;
+    context->base.dump_debug_state = tegra_dump_debug_state;
+    context->base.emit_string_marker = tegra_emit_string_marker;
+ 

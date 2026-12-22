@@ -1,0 +1,314 @@
+From daed9bd8e60740e80536cfb03209cb569869af36 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 15:02:53 +0000
+Subject: [PATCH 73/74] extcon: palmas: level-based ID detection; bq24190: stop
+ the OTG boost on external VBUS
+
+Tested on the Mi Pad (mocha): plugging an OTG adapter switched to host,
+but unplugging it was never seen. Role, USB-HOST and the bq24192 boost
+stayed on, and a charger plugged in afterwards did not stop the boost.
+After the unplug the Palmas read ID_INT_SRC = FLOAT but
+ID_INT_LATCH_SET = GND: the GND latch was left set (the old handler only
+clears the bit of the branch it takes, and the VBUS handler overwrote
+the shared linkstat when the boost raised VBUS), so the ID interrupt
+was not raised again for the FLOAT edge.
+
+extcon-palmas:
+- ID interrupt: clear every latched ID event, then decide from the ID
+  level (ID_INT_SRC) after a 50 ms debounce: GND = USB-HOST, anything
+  else (float, ACA resistances) = not host.
+- While USB-HOST is set, re-read the ID level every second, so a lost
+  edge cannot leave the boost running.
+- VBUS: follow the line state, independent of the ID state.
+
+bq24190:
+- While boosting, a power-good input (VBUS_STAT USB host/adapter) stops
+  the boost (next to the boost-fault path). A 5 V charger behind the
+  boost is not visible to the chip until it leaves boost (above 5.3 V),
+  so the ID re-check above is the main protection.
+- extcon USB is set to 0 when the boost starts and re-read when it
+  stops; the chip may not raise INT for entering boost, which left a
+  stale USB=1.
+- BOOST_LIM is written when the limit is set and after register resets,
+  not only at boost start, so REG01 reads 0x1a (charge, 500 mA boost
+  limit) from boot on instead of 0x1b before and 0x1a after a boost.
+
+---
+ drivers/extcon/extcon-palmas.c         | 129 ++++++++++++++-----------
+ drivers/power/supply/bq24190_charger.c |  43 ++++++++-
+ include/linux/mfd/palmas.h             |   1 +
+ 3 files changed, 112 insertions(+), 61 deletions(-)
+
+diff --git a/drivers/extcon/extcon-palmas.c b/drivers/extcon/extcon-palmas.c
+index d339b8680..76e72a59d 100644
+--- a/drivers/extcon/extcon-palmas.c
++++ b/drivers/extcon/extcon-palmas.c
+@@ -44,70 +44,76 @@ static irqreturn_t palmas_vbus_irq_handler(int irq, void *_palmas_usb)
+ 	struct extcon_dev *edev = palmas_usb->edev;
+ 	unsigned int vbus_line_state;
+ 
+-	palmas_read(palmas_usb->palmas, PALMAS_INTERRUPT_BASE,
+-		PALMAS_INT3_LINE_STATE, &vbus_line_state);
+-
+-	if (vbus_line_state & PALMAS_INT3_LINE_STATE_VBUS) {
+-		if (palmas_usb->linkstat != PALMAS_USB_STATE_VBUS) {
+-			palmas_usb->linkstat = PALMAS_USB_STATE_VBUS;
+-			extcon_set_state_sync(edev, EXTCON_USB, true);
+-			dev_dbg(palmas_usb->dev, "USB cable is attached\n");
+-		} else {
+-			dev_dbg(palmas_usb->dev,
+-				"Spurious connect event detected\n");
+-		}
+-	} else if (!(vbus_line_state & PALMAS_INT3_LINE_STATE_VBUS)) {
+-		if (palmas_usb->linkstat == PALMAS_USB_STATE_VBUS) {
+-			palmas_usb->linkstat = PALMAS_USB_STATE_DISCONNECT;
+-			extcon_set_state_sync(edev, EXTCON_USB, false);
+-			dev_dbg(palmas_usb->dev, "USB cable is detached\n");
+-		} else {
+-			dev_dbg(palmas_usb->dev,
+-				"Spurious disconnect event detected\n");
+-		}
+-	}
++	bool vbus;
++
++	if (palmas_read(palmas_usb->palmas, PALMAS_INTERRUPT_BASE,
++			PALMAS_INT3_LINE_STATE, &vbus_line_state))
++		return IRQ_HANDLED;
++
++	/*
++	 * Follow the VBUS level. The ID handler used to share linkstat with this one,
++	 * so a VBUS edge (the OTG boost coming up) made the next ID change look
++	 * spurious, and the reverse; extcon drops unchanged states by itself.
++	 */
++	vbus = vbus_line_state & PALMAS_INT3_LINE_STATE_VBUS;
++	palmas_usb->linkstat = vbus ? PALMAS_USB_STATE_VBUS : PALMAS_USB_STATE_DISCONNECT;
++	extcon_set_state_sync(edev, EXTCON_USB, vbus);
++	dev_dbg(palmas_usb->dev, "VBUS %s\n", vbus ? "present" : "absent");
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
+-static irqreturn_t palmas_id_irq_handler(int irq, void *_palmas_usb)
++/* ID re-check period while an A plug (OTG adapter) is in: a lost edge must not leave the boost on */
++#define PALMAS_ID_POLL_MS	1000
++#define PALMAS_ID_DEBOUNCE_MS	50
++
++static void palmas_id_update(struct work_struct *work)
+ {
+-	unsigned int set, id_src;
+-	struct palmas_usb *palmas_usb = _palmas_usb;
+-	struct extcon_dev *edev = palmas_usb->edev;
++	struct palmas_usb *palmas_usb = container_of(to_delayed_work(work),
++						     struct palmas_usb, id_work);
++	unsigned int id_src;
++	bool host;
+ 
+-	palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
+-		PALMAS_USB_ID_INT_LATCH_SET, &set);
+-	palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
+-		PALMAS_USB_ID_INT_SRC, &id_src);
++	if (palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
++			PALMAS_USB_ID_INT_SRC, &id_src))
++		return;
+ 
+-	if ((set & PALMAS_USB_ID_INT_SRC_ID_GND) &&
+-				(id_src & PALMAS_USB_ID_INT_SRC_ID_GND)) {
+-		palmas_write(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
+-			PALMAS_USB_ID_INT_LATCH_CLR,
+-			PALMAS_USB_ID_INT_EN_HI_CLR_ID_GND);
+-		palmas_usb->linkstat = PALMAS_USB_STATE_ID;
+-		extcon_set_state_sync(edev, EXTCON_USB_HOST, true);
+-		dev_dbg(palmas_usb->dev, "USB-HOST cable is attached\n");
+-	} else if ((set & PALMAS_USB_ID_INT_SRC_ID_FLOAT) &&
+-				(id_src & PALMAS_USB_ID_INT_SRC_ID_FLOAT)) {
++	/* only a grounded ID is an A plug; float and the ACA resistances are not */
++	host = id_src & PALMAS_USB_ID_INT_SRC_ID_GND;
++	extcon_set_state_sync(palmas_usb->edev, EXTCON_USB_HOST, host);
++	dev_dbg(palmas_usb->dev, "ID 0x%02x: USB-HOST %d\n", id_src, host);
++
++	if (host)
++		queue_delayed_work(system_power_efficient_wq, &palmas_usb->id_work,
++				   msecs_to_jiffies(PALMAS_ID_POLL_MS));
++}
++
++/* clear every latched ID event, or the ID interrupt is not raised again */
++static void palmas_id_clear_latch(struct palmas_usb *palmas_usb)
++{
++	unsigned int set;
++
++	if (palmas_read(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
++			PALMAS_USB_ID_INT_LATCH_SET, &set))
++		return;
++
++	if (set)
+ 		palmas_write(palmas_usb->palmas, PALMAS_USB_OTG_BASE,
+-			PALMAS_USB_ID_INT_LATCH_CLR,
+-			PALMAS_USB_ID_INT_EN_HI_CLR_ID_FLOAT);
+-		palmas_usb->linkstat = PALMAS_USB_STATE_DISCONNECT;
+-		extcon_set_state_sync(edev, EXTCON_USB_HOST, false);
+-		dev_dbg(palmas_usb->dev, "USB-HOST cable is detached\n");
+-	} else if ((palmas_usb->linkstat == PALMAS_USB_STATE_ID) &&
+-				(!(set & PALMAS_USB_ID_INT_SRC_ID_GND))) {
+-		palmas_usb->linkstat = PALMAS_USB_STATE_DISCONNECT;
+-		extcon_set_state_sync(edev, EXTCON_USB_HOST, false);
+-		dev_dbg(palmas_usb->dev, "USB-HOST cable is detached\n");
+-	} else if ((palmas_usb->linkstat == PALMAS_USB_STATE_DISCONNECT) &&
+-				(id_src & PALMAS_USB_ID_INT_SRC_ID_GND)) {
+-		palmas_usb->linkstat = PALMAS_USB_STATE_ID;
+-		extcon_set_state_sync(edev, EXTCON_USB_HOST, true);
+-		dev_dbg(palmas_usb->dev, "USB-HOST cable is attached\n");
+-	}
++			     PALMAS_USB_ID_INT_LATCH_CLR, set);
++}
++
++/*
++ * The latch only says that some ID edge happened: clear all of it (a GND latch
++ * left set kept the interrupt from firing for the FLOAT edge on unplug, leaving
++ * USB-HOST and the OTG boost on) and decide from the debounced ID level.
++ */
++static irqreturn_t palmas_id_irq_handler(int irq, void *_palmas_usb)
++{
++	struct palmas_usb *palmas_usb = _palmas_usb;
++
++	palmas_id_clear_latch(palmas_usb);
++	mod_delayed_work(system_power_efficient_wq, &palmas_usb->id_work,
++			 msecs_to_jiffies(PALMAS_ID_DEBOUNCE_MS));
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -167,7 +173,8 @@ static void palmas_enable_irq(struct palmas_usb *palmas_usb)
+ 	/* cold plug for host mode needs this delay */
+ 	if (palmas_usb->enable_id_detection) {
+ 		msleep(30);
+-		palmas_id_irq_handler(palmas_usb->id_irq, palmas_usb);
++		palmas_id_clear_latch(palmas_usb);
++		palmas_id_update(&palmas_usb->id_work.work);
+ 	}
+ }
+ 
+@@ -243,6 +250,12 @@ static int palmas_usb_probe(struct platform_device *pdev)
+ 	if (status)
+ 		return status;
+ 
++	status = devm_delayed_work_autocancel(&pdev->dev,
++					      &palmas_usb->id_work,
++					      palmas_id_update);
++	if (status)
++		return status;
++
+ 	palmas->usb = palmas_usb;
+ 	palmas_usb->palmas = palmas;
+ 
+@@ -400,6 +413,8 @@ static int palmas_usb_resume(struct device *dev)
+ 	if (palmas_usb->enable_gpio_vbus_detection)
+ 		palmas_vbus_irq_handler(palmas_usb->gpio_vbus_irq, palmas_usb);
+ 	palmas_gpio_id_detect(&palmas_usb->wq_detectid.work);
++	if (palmas_usb->enable_id_detection)
++		mod_delayed_work(system_power_efficient_wq, &palmas_usb->id_work, 0);
+ 
+ 	return 0;
+ };
+diff --git a/drivers/power/supply/bq24190_charger.c b/drivers/power/supply/bq24190_charger.c
+index 1c87b575f..861dea3d4 100644
+--- a/drivers/power/supply/bq24190_charger.c
++++ b/drivers/power/supply/bq24190_charger.c
+@@ -579,12 +579,19 @@ static int bq24190_start_otg_boost(struct bq24190_dev_info *bdi)
+ 				 BQ24190_REG_POC_CHG_CONFIG_MASK,
+ 				 BQ24190_REG_POC_CHG_CONFIG_SHIFT,
+ 				 BQ24190_REG_POC_CHG_CONFIG_OTG);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		bdi->otg_vbus_enabled = false;
++		return ret;
++	}
+ 
+-	return ret;
++	/* boosting: nothing is attached as an input (the chip may not raise INT for this) */
++	extcon_set_state_sync(bdi->edev, EXTCON_USB, false);
++
++	return 0;
+ }
+ 
++static int bq24190_configure_usb_otg(struct bq24190_dev_info *bdi, u8 ss_reg);
++
+ static int bq24190_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
+ {
+ 	union power_supply_propval val = { .intval = bdi->charge_type };
+@@ -600,8 +607,13 @@ static int bq24190_set_otg_vbus(struct bq24190_dev_info *bdi, bool enable)
+ 	if (enable) {
+ 		ret = bq24190_start_otg_boost(bdi);
+ 	} else {
++		u8 ss_reg;
++
+ 		bdi->otg_vbus_enabled = false;
+ 		ret = bq24190_charger_set_charge_type(bdi, &val);
++		/* VBUS_STAT may still read OTG (no input) here; a real input raises INT */
++		if (!bq24190_read(bdi, BQ24190_REG_SS, &ss_reg))
++			bq24190_configure_usb_otg(bdi, ss_reg);
+ 	}
+ 
+ 	pm_runtime_put_autosuspend(bdi->dev);
+@@ -739,9 +751,8 @@ static int bq24190_vbus_set_current_limit(struct regulator_dev *dev, int min_uA,
+ 		return -EINVAL;
+ 
+ 	bdi->otg_boost_lim = lim;
+-	if (!bdi->otg_vbus_enabled)
+-		return 0;
+ 
++	/* written now too, so that REG01 reads the same before and after a boost */
+ 	ret = pm_runtime_resume_and_get(bdi->dev);
+ 	if (ret < 0)
+ 		return ret;
+@@ -949,6 +960,15 @@ static int bq24190_set_config(struct bq24190_dev_info *bdi)
+ 			return ret;
+ 	}
+ 
++	if (bdi->otg_boost_lim) {
++		ret = bq24190_write_mask(bdi, BQ24190_REG_POC,
++					 BQ24190_REG_POC_BOOST_LIM_MASK,
++					 BQ24190_REG_POC_BOOST_LIM_SHIFT,
++					 bdi->otg_boost_lim > 500000);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	return bq24190_set_input_limits(bdi);
+ }
+ 
+@@ -1970,6 +1990,21 @@ static void bq24190_check_status(struct bq24190_dev_info *bdi)
+ 		}
+ 	}
+ 
++	/*
++	 * An external source showed up at VBUS while boosting (the chip only reports it once
++	 * the source is above 5.3 V, as a boost fault, or after leaving boost): stop the boost.
++	 */
++	if (bdi->otg_vbus_enabled && bdi->info->set_otg_vbus &&
++	    (ss_reg & BQ24190_REG_SS_PG_STAT_MASK)) {
++		u8 vbus_stat = (ss_reg & BQ24190_REG_SS_VBUS_STAT_MASK) >>
++			       BQ24190_REG_SS_VBUS_STAT_SHIFT;
++
++		if (vbus_stat == 0x1 || vbus_stat == 0x2) {
++			dev_warn(bdi->dev, "external VBUS while boosting, OTG boost stopped\n");
++			bdi->info->set_otg_vbus(bdi, false);
++		}
++	}
++
+ 	if (ss_reg != bdi->ss_reg) {
+ 		/*
+ 		 * The device is in host mode so when PG_STAT goes from 1->0
+diff --git a/include/linux/mfd/palmas.h b/include/linux/mfd/palmas.h
+index dabcc0dea..fd6e4624b 100644
+--- a/include/linux/mfd/palmas.h
++++ b/include/linux/mfd/palmas.h
+@@ -572,6 +572,7 @@ struct palmas_usb {
+ 	struct gpio_desc *vbus_gpiod;
+ 	unsigned long sw_debounce_jiffies;
+ 	struct delayed_work wq_detectid;
++	struct delayed_work id_work;		/* ID comparator: debounce and re-check */
+ 
+ 	enum palmas_usb_state linkstat;
+ 	int wakeup;
+-- 
+2.34.1
+

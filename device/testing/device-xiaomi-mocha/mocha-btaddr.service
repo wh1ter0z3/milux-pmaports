@@ -1,0 +1,12 @@
+[Unit]
+Description=Mi Pad Bluetooth address from the BKB partition
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/mocha-btaddr
+RemainAfterExit=yes
+
+[Install]
+WantedBy=bluetooth.target

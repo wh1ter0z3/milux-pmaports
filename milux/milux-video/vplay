@@ -1,0 +1,16 @@
+#!/bin/sh
+# vplay: play a video with the Tegra VDE hardware H.264 decoder.
+#
+# v4l2slh264dec (Tegra VDE) hands NB12 frames (YUV420, NVIDIA block-linear)
+# out as dmabufs; nb12glconvert samples them in place on the GPU (detile +
+# YUV->RGB in one shader pass, no copy) and glimagesink shows them.
+#
+# usage: vplay [gst-play-1.0 options] file...  (space pause, arrows seek, q quit)
+#        VPLAY_SW=1 vplay file    software decoding (any codec) for comparison
+if [ -n "$VPLAY_SW" ]; then
+	exec gst-play-1.0 --videosink=glimagesink "$@"
+fi
+export GST_PLUGIN_FEATURE_RANK="v4l2slh264dec:MAX${GST_PLUGIN_FEATURE_RANK:+,$GST_PLUGIN_FEATURE_RANK}"
+# the queues decouple decoding, the GPU convert and the display clock (1080p dropped ~2 % without the second;
+# 1440p30 dropped 85 % without the first: decode and convert ran back to back)
+exec gst-play-1.0 --videosink="queue max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! nb12glconvert ! queue max-size-buffers=3 max-size-time=0 max-size-bytes=0 ! glimagesink" "$@"

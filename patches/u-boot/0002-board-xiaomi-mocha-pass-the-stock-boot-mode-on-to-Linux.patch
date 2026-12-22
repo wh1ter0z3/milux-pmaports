@@ -1,0 +1,102 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] board: xiaomi: mocha: pass the stock boot mode on to Linux
+
+The stock bootloader hands its Android command line to U-Boot in r2 (ATAGs). When the tablet was switched on
+by plugging in a charger it contains androidboot.mode=charger. Read it in nvidia_board_late_init() and set
+${mocha_bootargs} to mocha.bootmode=<mode>, which extlinux.conf expands in its append line, so Linux can
+start in a charger mode instead of the desktop.
+
+---
+diff --git a/arch/arm/mach-tegra/board2.c b/arch/arm/mach-tegra/board2.c
+index e13f5bc3..f2e9d8a6 100644
+--- a/arch/arm/mach-tegra/board2.c
++++ b/arch/arm/mach-tegra/board2.c
+@@ -402,6 +402,56 @@ static ulong tegra_prev_bl_ram_size(void)
+ 	return mem;
+ }
+ 
++/*
++ * Copy the value of "<name>=" from the chainloading bootloader's kernel command line (r2 ATAGs or FDT) into buf.
++ * Returns the length, 0 when there is no such argument.
++ */
++int tegra_prev_bl_cmdline_arg(const char *name, char *buf, int size)
++{
++	ulong r2 = tegra_prev_bl_r2;
++	const char *s = NULL, *p, *end;
++	int len = 0, n = strlen(name);
++	const u32 *tag;
++
++	if (!IS_ENABLED(CONFIG_ARM) || IS_ENABLED(CONFIG_ARM64) || (r2 & 3) ||
++	    r2 < CFG_SYS_SDRAM_BASE || r2 >= CFG_SYS_SDRAM_BASE + SZ_256M)
++		return 0;
++
++	tag = (const u32 *)r2;
++	if (fdt_magic(tag) == FDT_MAGIC) {
++		int node;
++
++		if (fdt_check_header(tag))
++			return 0;
++		node = fdt_path_offset(tag, "/chosen");
++		s = node < 0 ? NULL : fdt_getprop(tag, node, "bootargs", &len);
++	} else if (tag[0] >= 2 && tag[1] == ATAG_CORE) {
++		int i;
++
++		for (i = 0; i < 64 && tag[0] >= 2 && tag[0] < SZ_16K; i++, tag += tag[0]) {
++			if (tag[1] == ATAG_CMDLINE) {
++				s = (const char *)&tag[2];
++				len = (tag[0] - 2) * 4;
++				break;
++			}
++		}
++	}
++	if (!s)
++		return 0;
++
++	for (p = s, end = s + len; p + n + 1 < end && *p; p++) {
++		if ((p != s && p[-1] != ' ') || strncmp(p, name, n) || p[n] != '=')
++			continue;
++		p += n + 1;
++		for (len = 0; len < size - 1 && p + len < end && p[len] && p[len] != ' '; len++)
++			buf[len] = p[len];
++		buf[len] = 0;
++		return len;
++	}
++
++	return 0;
++}
++
+ /*
+  * Determine the amount of usable RAM below 4GiB, taking into account any
+  * carve-out that may be assigned.
+diff --git a/board/xiaomi/mocha/mocha.c b/board/xiaomi/mocha/mocha.c
+index 5026d541..273310d4 100644
+--- a/board/xiaomi/mocha/mocha.c
++++ b/board/xiaomi/mocha/mocha.c
+@@ -7,7 +7,27 @@
+ #include <dm.h>
+ #include <fdt_support.h>
+ #include <i2c.h>
++#include <env.h>
+ #include <log.h>
++#include <vsprintf.h>
++
++int tegra_prev_bl_cmdline_arg(const char *name, char *buf, int size);
++
++/*
++ * The stock bootloader starts us with its Android boot mode on the command line it hands over (r2):
++ * androidboot.mode=charger when the tablet was switched on by plugging in a charger. Pass it on to Linux as
++ * mocha.bootmode=<mode>: extlinux.conf references ${mocha_bootargs} in its append line.
++ */
++void nvidia_board_late_init(void)
++{
++	char mode[32], args[64];
++
++	if (tegra_prev_bl_cmdline_arg("androidboot.mode", mode, sizeof(mode)) > 0) {
++		env_set("stock_bootmode", mode);
++		snprintf(args, sizeof(args), "mocha.bootmode=%s", mode);
++		env_set("mocha_bootargs", args);
++	}
++}
+ 
+ #ifdef CONFIG_MMC_SDHCI_TEGRA
+ 

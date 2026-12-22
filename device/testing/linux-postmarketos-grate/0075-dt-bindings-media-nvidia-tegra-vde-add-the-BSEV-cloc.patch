@@ -1,0 +1,52 @@
+From 827382136f5f9b5da65c0cbde39e573e7feeb18a Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 14:18:01 +0000
+Subject: [PATCH 75/78] dt-bindings: media: nvidia,tegra-vde: add the BSEV
+ clock and reset
+
+Tegra114 and later gate the video bitstream engine (BSEV) with a clock and
+a reset of its own (CAR bit 63 on Tegra124). Without them running, any
+BSEV register access hangs the CPU. Allow an optional "bsev" entry in
+clock-names and reset-names.
+
+---
+ .../bindings/media/nvidia,tegra-vde.yaml         | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/media/nvidia,tegra-vde.yaml b/Documentation/devicetree/bindings/media/nvidia,tegra-vde.yaml
+index 4ecdee1be..c2ffb4eaa 100644
+--- a/Documentation/devicetree/bindings/media/nvidia,tegra-vde.yaml
++++ b/Documentation/devicetree/bindings/media/nvidia,tegra-vde.yaml
+@@ -41,15 +41,27 @@ properties:
+       - const: frameid
+ 
+   clocks:
+-    maxItems: 1
++    minItems: 1
++    items:
++      - description: VDE clock
++      - description: BSEV clock (Tegra114 and later)
++
++  clock-names:
++    minItems: 1
++    items:
++      - const: vde
++      - const: bsev
+ 
+   resets:
+-    maxItems: 2
++    minItems: 2
++    maxItems: 3
+ 
+   reset-names:
++    minItems: 2
+     items:
+       - const: vde
+       - const: mc
++      - const: bsev
+ 
+   interrupts:
+     maxItems: 3
+-- 
+2.34.1
+

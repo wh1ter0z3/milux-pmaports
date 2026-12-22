@@ -1,0 +1,12 @@
+[Unit]
+Description=MiLux automatic screen brightness (ambient light sensor)
+Documentation=file:///usr/libexec/milux-autobrightness
+
+[Service]
+ExecStart=/usr/libexec/milux-autobrightness
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=default.target

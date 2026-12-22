@@ -1,0 +1,85 @@
+From 393ba08a767ba29c4aad77a0ab58e7096de7d69f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 04:02:53 +0000
+Subject: [PATCH 132/132] ARM: tegra: mocha: enable the camera I2C bus and the
+ front OV5693
+
+Enable I2C3 (cam_i2c, 400 kHz) with the front OV5693 (0x36, one lane on
+CSI-E, 24 MHz from vi_sensor2 through vim2_clk, reset PCC1, powerdown PBB6,
+LDO4 / Palmas GPIO1 1.8 V / GPIO2 1.2 V).  The endpoint has no remote yet:
+there is no Tegra124 VI driver, so this only probes the sensor.
+
+Add i2c aliases so the new bus does not renumber the existing ones
+(userspace uses i2c-1 for the charger and i2c-3 for the PMIC).
+
+Wiring from Pisces-Moze's bring-up, checked against Xiaomi's board file
+(board-ardbeg-sensors.c and board-ardbeg.h of its Mi Pad 1 kernel
+release: OV5693 at 0x36, CAM2_RSTN PCC1, CAM2_PWDN PBB6, mclk2) and our
+capture of the stock MIUI front camera (CIL E, one lane).
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 41 +++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 6152facd4..6ef2312a7 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -31,6 +31,13 @@ aliases {
+ 
+ 		serial0 = &uartd; /* Console */
+ 		serial1 = &uartc; /* Bluetooth */
++
++		/* Keep the bus numbers userspace uses (i2c-1 charger, i2c-3 PMIC) */
++		i2c0 = &gen1_i2c;
++		i2c1 = &gen2_i2c;
++		i2c2 = "/i2c@7000c700";
++		i2c3 = "/i2c@7000d000";
++		i2c4 = &cam_i2c;
+ 	};
+ 
+ 	chosen {
+@@ -1324,6 +1331,40 @@ usb_otg_vbus: usb-otg-vbus {
+ 		};
+ 	};
+ 
++	/* Camera bus: only the two sensors and the rear lens actuator */
++	cam_i2c: i2c@7000c500 {
++		status = "okay";
++		clock-frequency = <400000>;
++
++		/* Front camera, one lane on CSI-E (Xiaomi board file, stock VI capture) */
++		front_camera: camera@36 {
++			compatible = "ovti,ov5693";
++			reg = <0x36>;
++
++			clocks = <&tegra_car TEGRA124_CLK_VIM2_CLK>;
++			clock-names = "xvclk";
++			assigned-clocks = <&tegra_car TEGRA124_CLK_VI_SENSOR2>;
++			assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
++			assigned-clock-rates = <24000000>;
++
++			avdd-supply = <&avdd_2v7_cam>;
++			dovdd-supply = <&iovdd_1v8_cam>;
++			dvdd-supply = <&dvdd_1v2_cam>;
++
++			reset-gpios = <&gpio TEGRA_GPIO(CC, 1) GPIO_ACTIVE_LOW>;
++			powerdown-gpios = <&gpio TEGRA_GPIO(BB, 6) GPIO_ACTIVE_LOW>;
++
++			orientation = <0>;	/* front */
++
++			port {
++				front_camera_out: endpoint {
++					data-lanes = <1>;
++					link-frequencies = /bits/ 64 <416000000>;
++				};
++			};
++		};
++	};
++
+ 	i2c@7000c700 {
+ 		status = "okay";
+ 		clock-frequency = <400000>;
+-- 
+2.34.1
+

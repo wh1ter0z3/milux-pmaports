@@ -1,0 +1,178 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nvc0: reuse texture transfer staging buffers on shared-memory GPUs
+
+Every texture transfer allocated a new GART staging buffer and freed it after the copy. On Tegra the kernel then
+allocates, clears and cache-maintains the pages and the CPU faults each of them in: profiling a 1024x1024 upload
+and a full-screen glReadPixels loop on the Mi Pad 1 showed page clearing, highmem kmaps and page faults taking more
+CPU time than the copies.
+
+Keep the staging buffers of finished transfers (up to four per context) and reuse one with the same flags that is
+idle and at most twice the size needed. A reused buffer still goes through BO_MAP, which waits for the GPU copy
+of a read transfer and invalidates the CPU cache.
+
+---
+diff -u -r orig8/src/gallium/drivers/nouveau/nvc0/nvc0_context.c mesa-26.3.1/src/gallium/drivers/nouveau/nvc0/nvc0_context.c
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_context.c	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_context.c	2026-12-09 18:20:09.442818847 +0000
+@@ -258,6 +258,7 @@
+    nouveau_pushbuf_bufctx(nvc0->base.pushbuf, NULL);
+    PUSH_KICK(nvc0->base.pushbuf);
+ 
++   nvc0_staging_release(nvc0);
+    nvc0_context_unreference_resources(nvc0);
+    nvc0_blitctx_destroy(nvc0);
+ 
+diff -u -r orig8/src/gallium/drivers/nouveau/nvc0/nvc0_context.h mesa-26.3.1/src/gallium/drivers/nouveau/nvc0/nvc0_context.h
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_context.h	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_context.h	2026-12-09 18:20:09.442818847 +0000
+@@ -284,8 +284,18 @@
+    struct util_dynarray global_residents;
+ 
+    uint64_t compute_invocations;
++
++   /* staging buffers of finished texture transfers, kept for reuse on shared-memory GPUs (nvc0_transfer.c) */
++   struct {
++      struct nouveau_bo *bo;
++      struct nouveau_fence *fence;
++      uint32_t flags;
++   } staging[4];
++   unsigned staging_next;
+ };
+ 
++void nvc0_staging_release(struct nvc0_context *);
++
+ static inline struct nvc0_context *
+ nvc0_context(struct pipe_context *pipe)
+ {
+diff -u -r orig8/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c mesa-26.3.1/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c	2026-12-09 06:33:58.931945712 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_transfer.c	2026-12-09 18:20:09.442818847 +0000
+@@ -9,8 +9,69 @@
+    uint32_t nblocksx;
+    uint16_t nblocksy;
+    uint16_t nlayers;
++   uint32_t staging_flags; /* nonzero: rect[1].bo goes back to the context's staging cache */
+ };
+ 
++/* Shared-memory GPUs (Tegra): a new staging buffer per transfer costs more than the copy through it. The kernel
++ * allocates, clears and cache-maintains its pages and the CPU faults every one of them in; a 1024x1024 upload
++ * or a full-screen readback does that for 4-12 MiB per frame. Keep the buffers of finished transfers and hand
++ * out one that is idle and at most twice the size needed.
++ */
++static struct nouveau_bo *
++nvc0_staging_get(struct nvc0_context *nvc0, uint32_t flags, uint32_t size)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(nvc0->staging); i++) {
++      struct nouveau_bo *bo = nvc0->staging[i].bo;
++
++      if (!bo || nvc0->staging[i].flags != flags || bo->size < size || bo->size > 2 * (uint64_t)size)
++         continue;
++      if (nvc0->staging[i].fence && !nouveau_fence_signalled(nvc0->staging[i].fence))
++         continue;
++      nouveau_fence_ref(NULL, &nvc0->staging[i].fence, &nvc0->screen->base);
++      nvc0->staging[i].bo = NULL;
++      return bo;
++   }
++   return NULL;
++}
++
++static void
++nvc0_staging_drop(struct nvc0_context *nvc0, unsigned i)
++{
++   if (!nvc0->staging[i].bo)
++      return;
++   if (nvc0->staging[i].fence)
++      nouveau_fence_work(nvc0->staging[i].fence, nouveau_fence_unref_bo, nvc0->staging[i].bo);
++   else
++      nouveau_bo_ref(NULL, &nvc0->staging[i].bo);
++   nouveau_fence_ref(NULL, &nvc0->staging[i].fence, &nvc0->screen->base);
++   nvc0->staging[i].bo = NULL;
++}
++
++/* takes over the reference to bo; fence: the last GPU use of bo, NULL if it is idle */
++static void
++nvc0_staging_put(struct nvc0_context *nvc0, struct nouveau_bo *bo, uint32_t flags, struct nouveau_fence *fence)
++{
++   unsigned i;
++
++   for (i = 0; i < ARRAY_SIZE(nvc0->staging); i++)
++      if (!nvc0->staging[i].bo)
++         break;
++   if (i == ARRAY_SIZE(nvc0->staging)) {
++      i = nvc0->staging_next++ % ARRAY_SIZE(nvc0->staging);
++      nvc0_staging_drop(nvc0, i);
++   }
++   nvc0->staging[i].bo = bo;
++   nvc0->staging[i].flags = flags;
++   nouveau_fence_ref(fence, &nvc0->staging[i].fence, &nvc0->screen->base);
++}
++
++void
++nvc0_staging_release(struct nvc0_context *nvc0)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(nvc0->staging); i++)
++      nvc0_staging_drop(nvc0, i);
++}
++
+ static void
+ nvc0_m2mf_transfer_rect(struct nvc0_context *nvc0,
+                         const struct nv50_m2mf_rect *dst,
+@@ -446,12 +507,20 @@
+        nvc0->screen->base.drm->version >= 0x01000202)
+       bo_flags |= NOUVEAU_BO_COHERENT;
+ 
+-   ret = nouveau_bo_new(dev, bo_flags, 0,
+-                        size * tx->nlayers, NULL, &tx->rect[1].bo);
+-   if (ret) {
+-      pipe_resource_reference(&tx->base.resource, NULL);
+-      FREE(tx);
+-      return NULL;
++   bool reused = false;
++   if (nvc0->screen->base.is_uma) {
++      tx->staging_flags = bo_flags;
++      tx->rect[1].bo = nvc0_staging_get(nvc0, bo_flags, size * tx->nlayers);
++      reused = tx->rect[1].bo != NULL;
++   }
++   if (!reused) {
++      ret = nouveau_bo_new(dev, bo_flags, 0,
++                           size * tx->nlayers, NULL, &tx->rect[1].bo);
++      if (ret) {
++         pipe_resource_reference(&tx->base.resource, NULL);
++         FREE(tx);
++         return NULL;
++      }
+    }
+ 
+    tx->rect[1].cpp = tx->rect[0].cpp;
+@@ -479,7 +548,8 @@
+       tx->rect[1].base = 0;
+    }
+ 
+-   if (tx->rect[1].bo->map) {
++   /* a reused buffer is mapped already, but BO_MAP also waits for the GPU (the read copy above) */
++   if (tx->rect[1].bo->map && !reused) {
+       *ptransfer = &tx->base;
+       return tx->rect[1].bo->map;
+    }
+@@ -529,11 +599,17 @@
+       }
+       NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_transfers_wr, 1);
+ 
+-      /* Allow the copies above to finish executing before freeing the source */
+-      nouveau_fence_work(nvc0->base.fence,
+-                         nouveau_fence_unref_bo, tx->rect[1].bo);
++      /* Allow the copies above to finish executing before freeing or reusing the source */
++      if (tx->staging_flags)
++         nvc0_staging_put(nvc0, tx->rect[1].bo, tx->staging_flags, nvc0->base.fence);
++      else
++         nouveau_fence_work(nvc0->base.fence,
++                            nouveau_fence_unref_bo, tx->rect[1].bo);
+    } else {
+-      nouveau_bo_ref(NULL, &tx->rect[1].bo);
++      if (tx->staging_flags)
++         nvc0_staging_put(nvc0, tx->rect[1].bo, tx->staging_flags, NULL);
++      else
++         nouveau_bo_ref(NULL, &tx->rect[1].bo);
+    }
+    if (tx->base.usage & PIPE_MAP_READ)
+       NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_transfers_rd, 1);

@@ -1,0 +1,44 @@
+From 479acef7e93769bdcce20279ff732110c458cb09 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 09:24:43 +0000
+Subject: [PATCH 68/69] ARM: tegra: mocha: name the LP5521 channels
+ red/green/blue:status
+
+The lp55xx driver names its LEDs from chan-name and ignores color/function,
+so userspace saw lp5521:channel0..2 and could not tell the colours apart.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 08f13de19..b6fae630b 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1136,6 +1136,7 @@ led@0 {
+ 				led-cur = /bits/ 8 <0x14>;
+ 				max-cur = /bits/ 8 <0xff>;
+ 
++				chan-name = "red:status";
+ 				color = <LED_COLOR_ID_RED>;
+ 				function = LED_FUNCTION_STATUS;
+ 			};
+@@ -1146,6 +1147,7 @@ led@1 {
+ 				led-cur = /bits/ 8 <0x14>;
+ 				max-cur = /bits/ 8 <0xff>;
+ 
++				chan-name = "green:status";
+ 				color = <LED_COLOR_ID_GREEN>;
+ 				function = LED_FUNCTION_STATUS;
+ 			};
+@@ -1156,6 +1158,7 @@ led@2 {
+ 				led-cur = /bits/ 8 <0x14>;
+ 				max-cur = /bits/ 8 <0xff>;
+ 
++				chan-name = "blue:status";
+ 				color = <LED_COLOR_ID_BLUE>;
+ 				function = LED_FUNCTION_STATUS;
+ 			};
+-- 
+2.34.1
+

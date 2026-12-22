@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Mi Pad charger
+Description=postmarketOS logo "spin" with a charging screen for mocha-charger
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/mocha-charge
+ScriptFile=/usr/share/plymouth/themes/mocha-charge/mocha-charge.script

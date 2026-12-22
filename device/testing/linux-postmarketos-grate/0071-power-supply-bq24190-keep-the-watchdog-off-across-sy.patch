@@ -1,0 +1,38 @@
+From e598e9983c5b24efeafe005fae77ae9295d36764 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 10:07:19 +0000
+Subject: [PATCH] power: supply: bq24190: keep the watchdog off across system
+ suspend
+
+bq24190_pm_suspend() resets the chip registers, which re-enables its I2C
+watchdog. Nothing services it while the system sleeps, so after about 40 s
+it expires, resets the charge parameters and pulses INT; as the IRQ is a
+wakeup source, suspend to RAM never lasts longer than a minute (seen on the
+Xiaomi Mi Pad, Tegra124 LP1). Re-apply the configuration after the reset,
+as resume already does, which also disables the watchdog again.
+
+---
+ drivers/power/supply/bq24190_charger.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/power/supply/bq24190_charger.c b/drivers/power/supply/bq24190_charger.c
+index d743877a0..3c5e865e1 100644
+--- a/drivers/power/supply/bq24190_charger.c
++++ b/drivers/power/supply/bq24190_charger.c
+@@ -2345,6 +2345,13 @@ static __maybe_unused int bq24190_pm_suspend(struct device *dev)
+ 		dev_warn(bdi->dev, "pm_runtime_get failed: %i\n", error);
+ 
+ 	bq24190_register_reset(bdi);
++	/*
++	 * The reset re-arms the chip's I2C watchdog (40 s), which nobody kicks
++	 * while the system sleeps: it would expire, reset the charge settings
++	 * again and pulse INT, waking the system after a minute. Put the
++	 * configuration (watchdog off, board input limits) back.
++	 */
++	bq24190_set_config(bdi);
+ 
+ 	if (error >= 0) {
+ 		pm_runtime_put_autosuspend(bdi->dev);
+-- 
+2.34.1
+

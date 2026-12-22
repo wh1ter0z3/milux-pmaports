@@ -1,0 +1,45 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau: import dmabuf planes at an offset
+
+Multi-planar dmabufs (a YUV420 camera frame: Y, U and V in one buffer)
+are imported per plane with an offset. nouveau refused any non-zero
+offset, so EGL dmabuf import of such frames failed (EGL_BAD_ALLOC) and
+the compositor could not show them. Import the buffer at offset 0 and
+start the texture at the plane offset (256-byte aligned bases only).
+---
+--- a/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
++++ b/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
+@@ -402,6 +402,7 @@
+                          struct winsys_handle *whandle)
+ {
+    struct nv50_miptree *mt;
++   struct winsys_handle wh = *whandle;
+    unsigned stride;
+ 
+    /* only supports 2D, non-mipmapped textures for the moment */
+@@ -416,13 +417,23 @@
+    if (!mt)
+       return NULL;
+ 
+-   mt->base.bo = nouveau_screen_bo_from_handle(pscreen, whandle, &stride);
++   /*
++    * Planes of a multi-planar dmabuf (e.g. a YUV420 camera frame) share one
++    * buffer at different offsets: import the buffer once and start the
++    * texture at the plane offset. The GPU wants 256-byte aligned bases.
++    */
++   if (wh.offset & 0xff) {
++      FREE(mt);
++      return NULL;
++   }
++   wh.offset = 0;
++   mt->base.bo = nouveau_screen_bo_from_handle(pscreen, &wh, &stride);
+    if (mt->base.bo == NULL) {
+       FREE(mt);
+       return NULL;
+    }
+    mt->base.domain = mt->base.bo->flags & NOUVEAU_BO_APER;
+-   mt->base.address = mt->base.bo->offset;
++   mt->base.address = mt->base.bo->offset + whandle->offset;
+ 
+    mt->base.base = *templ;
+    pipe_reference_init(&mt->base.base.reference, 1);

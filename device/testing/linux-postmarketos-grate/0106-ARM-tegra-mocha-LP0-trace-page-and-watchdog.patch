@@ -1,0 +1,251 @@
+From d9f3b2af2f18dd939c39cb9620a909e3283b7db2 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 14 Dec 2026 13:01:11 +0000
+Subject: [PATCH 106/106] ARM: tegra: mocha: LP0 trace page and watchdog
+
+The first LP0 attempt never came back and left nothing: the power-key hold that recovers the
+tablet cuts DRAM and the PMC always-on domain (the Tegra RTC restarts from 0), and the journal was
+not flushed. Make the next one diagnosable without the hold:
+
+- A trace page at 0xfd6ff000 (in the no-map region, below the bootloader nvdumper page) records the
+  last step and the microsecond timer at each: 0x01 armed, 0x02 secure monitor call, 0x10
+  tegra_resume (written by the assembly with the MMU off), 0x20 back in the kernel (0x2f refused),
+  0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all devices resumed. The next boot
+  prints an unfinished trace ("LP0: previous boot stopped in LP0 at step ...").
+- Watchdog 0 (timer 5, programmed as tegra_wdt does) is armed for 60 s right before the secure
+  monitor call, for a hang before the SoC powers down, and for 20 s by tegra_resume when the trace
+  is armed, for a hang in the resume path. Its reset keeps DRAM, so the trace (and ramoops)
+  survive. After the whole system resumed it is stopped again unless tegra_wdt took it over.
+
+---
+ arch/arm/mach-tegra/pm.c            | 107 +++++++++++++++++++++++++++-
+ arch/arm/mach-tegra/reset-handler.S |  24 +++++++
+ arch/arm/mach-tegra/sleep.h         |  14 ++++
+ 3 files changed, 144 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/mach-tegra/pm.c b/arch/arm/mach-tegra/pm.c
+index 470ed268c..a447b24ff 100644
+--- a/arch/arm/mach-tegra/pm.c
++++ b/arch/arm/mach-tegra/pm.c
+@@ -353,10 +353,100 @@ static void tegra_suspend_exit_lp1(void)
+  * drivers (tegra_pmc_lp0_entered()).
+  */
+ static void *tegra_lp0_iram;
++static u32 __iomem *tegra_lp0_trace;
++
++static void tegra_lp0_trace_step(unsigned int step)
++{
++	if (!tegra_lp0_trace)
++		return;
++
++	writel(step, tegra_lp0_trace + 1);
++	writel(readl(IO_ADDRESS(TEGRA_TMRUS_BASE)), tegra_lp0_trace + 16 + step);
++	wmb();
++}
++
++/* watchdog 0 on timer 5, as tegra_wdt programs it: resets the SoC after @seconds */
++static void tegra_lp0_wdt_arm(unsigned int seconds)
++{
++	void __iomem *tmr = IO_ADDRESS(TEGRA_TMR1_BASE);
++
++	writel(BIT(31) | BIT(30) | 250000, tmr + 0x88);
++	writel(5 | (seconds << 4) | BIT(15), tmr + 0x100);
++	writel(1, tmr + 0x108);
++}
++
++static void tegra_lp0_trace_arm(void)
++{
++	unsigned int i;
++
++	if (!tegra_lp0_trace)
++		return;
++
++	for (i = 1; i < 16 + 0x48; i++)
++		writel(0, tegra_lp0_trace + i);
++	writel(TEGRA_LP0_TRACE_MAGIC, tegra_lp0_trace);
++	wmb();
++}
++
++/* after the whole system resumed: stop the resume watchdog unless tegra_wdt took it over */
++static int tegra_lp0_pm_notify(struct notifier_block *nb, unsigned long event, void *data)
++{
++	void __iomem *tmr = IO_ADDRESS(TEGRA_TMR1_BASE);
++	u32 cfg;
++
++	if (event != PM_POST_SUSPEND || !tegra_lp0_trace ||
++	    readl(tegra_lp0_trace) != TEGRA_LP0_TRACE_MAGIC)
++		return NOTIFY_OK;
++
++	tegra_lp0_trace_step(0x40);
++
++	cfg = readl(tmr + 0x100);
++	if ((((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_SECONDS ||
++	     ((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_ENTRY_SECONDS) && (cfg & 0xf) == 5) {
++		writel(0xc45a, tmr + 0x10c);
++		writel(2, tmr + 0x108);
++		writel(0, tmr + 0x88);
++	}
++
++	writel(0, tegra_lp0_trace);
++	pr_info("LP0: trace complete, resume watchdog %s\n",
++		(cfg & 0xf) == 5 && (((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_SECONDS ||
++				     ((cfg >> 4) & 0xff) == TEGRA_LP0_WDT_ENTRY_SECONDS) ?
++		"stopped" : "left to tegra_wdt");
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block tegra_lp0_pm_nb = {
++	.notifier_call = tegra_lp0_pm_notify,
++};
++
++/* an LP0 transition of the previous boot that never completed */
++static void tegra_lp0_trace_report(void)
++{
++	unsigned int i;
++	u32 v;
++
++	if (readl(tegra_lp0_trace) != TEGRA_LP0_TRACE_MAGIC)
++		return;
++
++	pr_warn("LP0: previous boot stopped in LP0 at step %#x (0x01 armed, 0x02 secure monitor call, 0x10 tegra_resume, 0x20 back in the kernel, 0x21 IRAM, 0x22 clocks, 0x23 PMC, 0x24 CPU complex, 0x40 all resumed)\n",
++		readl(tegra_lp0_trace + 1));
++	for (i = 0; i < 0x48; i++) {
++		v = readl(tegra_lp0_trace + 16 + i);
++		if (v)
++			pr_warn("LP0:   step %#04x at %u us\n", i, v);
++	}
++	writel(0, tegra_lp0_trace);
++}
+ 
+ static int tegra_sleep_core_lp0(unsigned long v2p)
+ {
+-	int err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
++	int err;
++
++	tegra_lp0_trace_step(0x02);
++	tegra_lp0_wdt_arm(TEGRA_LP0_WDT_ENTRY_SECONDS);
++	err = tegra30_sleep_core_tlk(__pa_symbol(tegra_resume), TEGRA_TLK_PSCI_LP0);
+ 
+ 	pr_err("TLK refused LP0: %d\n", err);
+ 	return err ?: -EIO;
+@@ -370,6 +460,8 @@ static bool tegra_lp0_possible(void)
+ 
+ static void tegra_suspend_enter_lp0(void)
+ {
++	tegra_lp0_trace_arm();
++	tegra_lp0_trace_step(0x01);
+ 	tegra_cpu_car_ops->lp0_suspend();
+ 
+ 	/* all of IRAM, then the SDRAM self-refresh code that TLK enters into the LPx area */
+@@ -385,13 +477,17 @@ static void tegra_suspend_exit_lp0(int err)
+ 	bool entered = !err;
+ 	bool emc_ok = true;
+ 
++	tegra_lp0_trace_step(entered ? 0x20 : 0x2f);
+ 	memcpy_toio(IO_ADDRESS(TEGRA_IRAM_BASE), tegra_lp0_iram, TEGRA_IRAM_SIZE);
++	tegra_lp0_trace_step(0x21);
+ 
+ 	if (entered)
+ 		emc_ok = tegra_cpu_car_ops->lp0_resume();
++	tegra_lp0_trace_step(0x22);
+ 
+ 	tegra_pmc_lp0_finish(entered);
+ 	tegra_pmc_lp0_set_result(entered, emc_ok);
++	tegra_lp0_trace_step(0x23);
+ }
+ 
+ static const char *lp_state[TEGRA_MAX_SUSPEND_MODE] = {
+@@ -465,6 +561,9 @@ static int tegra_suspend_enter(suspend_state_t state)
+ 	}
+ 	restore_cpu_complex();
+ 
++	if (mode == TEGRA_SUSPEND_LP0)
++		tegra_lp0_trace_step(0x24);
++
+ 	local_fiq_enable();
+ 
+ 	call_firmware_op(prepare_idle, TF_PM_MODE_NONE);
+@@ -513,6 +612,12 @@ void tegra_pm_init_suspend(void)
+ 		tegra_lp0_iram = vmalloc(TEGRA_IRAM_SIZE);
+ 		if (!tegra_lp0_iram)
+ 			pr_warn("LP0: no memory for the IRAM copy, LP0 unavailable\n");
++
++		tegra_lp0_trace = ioremap(TEGRA_LP0_TRACE_PHYS, PAGE_SIZE);
++		if (tegra_lp0_trace) {
++			tegra_lp0_trace_report();
++			register_pm_notifier(&tegra_lp0_pm_nb);
++		}
+ 	}
+ 
+ 	suspend_set_ops(&tegra_suspend_ops);
+diff --git a/arch/arm/mach-tegra/reset-handler.S b/arch/arm/mach-tegra/reset-handler.S
+index 0ea456264..a03d580c9 100644
+--- a/arch/arm/mach-tegra/reset-handler.S
++++ b/arch/arm/mach-tegra/reset-handler.S
+@@ -41,6 +41,30 @@ ENTRY(tegra_resume)
+  THUMB(	it	ne )
+ 	bne	cpu_resume			@ no
+ 
++	/*
++	 * Mi Pad LP0 trace: if an LP0 transition is in flight, note that the resume got here and arm
++	 * watchdog 0 (timer 5, as tegra_wdt does) so a later hang resets the SoC and keeps DRAM.
++	 */
++	mov32	r1, TEGRA_LP0_TRACE_PHYS
++	ldr	r2, [r1]
++	mov32	r3, TEGRA_LP0_TRACE_MAGIC
++	cmp	r2, r3
++	bne	1f
++	mov	r2, #0x10
++	str	r2, [r1, #4]
++	mov32	r3, TEGRA_TMRUS_BASE
++	ldr	r2, [r3]
++	str	r2, [r1, #(4 * (16 + 0x10))]
++	mov32	r3, TEGRA_TMR1_BASE
++	mov32	r2, (1 << 31) | (1 << 30) | 250000	@ timer 5: enabled, periodic, 250 ms
++	str	r2, [r3, #0x88]
++	mov32	r2, 5 | (TEGRA_LP0_WDT_SECONDS << 4) | (1 << 15)	@ 4 x 250 ms x N, reset
++	str	r2, [r3, #0x100]
++	mov	r2, #1				@ start
++	str	r2, [r3, #0x108]
++	dsb
++1:
++
+ 	tegra_get_soc_id TEGRA_APB_MISC_BASE, r6
+ 	/* Are we on Tegra20? */
+ 	cmp	r6, #TEGRA20
+diff --git a/arch/arm/mach-tegra/sleep.h b/arch/arm/mach-tegra/sleep.h
+index 892c5cdec..9ae50f105 100644
+--- a/arch/arm/mach-tegra/sleep.h
++++ b/arch/arm/mach-tegra/sleep.h
+@@ -28,6 +28,19 @@
+ #define PMC_SCRATCH39	0x138
+ #define PMC_SCRATCH41	0x140
+ 
++/*
++ * LP0 trace page (Mi Pad): a page of the no-map region below the bootloader nvdumper page, kept
++ * across a watchdog (warm) reset. Word 0 holds TEGRA_LP0_TRACE_MAGIC while an LP0 transition is in
++ * flight, word 1 the last step reached, words 16 + step the microsecond timer at each step.
++ * Watchdog 0 is armed before the secure monitor call (TEGRA_LP0_WDT_ENTRY_SECONDS, in case LP0 is
++ * never reached) and again by tegra_resume when it sees the magic, so a hang in either path
++ * resets the SoC (PMC reset status: watchdog) without losing DRAM.
++ */
++#define TEGRA_LP0_TRACE_PHYS	0xfd6ff000
++#define TEGRA_LP0_TRACE_MAGIC	0x4c503054
++#define TEGRA_LP0_WDT_SECONDS	20
++#define TEGRA_LP0_WDT_ENTRY_SECONDS	60
++
+ #ifdef CONFIG_ARCH_TEGRA_2x_SOC
+ #define CPU_RESETTABLE		2
+ #define CPU_RESETTABLE_SOON	1
+@@ -130,6 +143,7 @@ void tegra30_tear_down_core(void);
+ int tegra30_sleep_core_tlk(unsigned long resume, unsigned long power_state);
+ #define TEGRA_TLK_PSCI_LP1	0x01010002
+ #define TEGRA_TLK_PSCI_LP0	0x01010001
++
+ extern u32 tegra_tlk_lp1_resume;
+ 
+ #endif
+-- 
+2.34.1
+

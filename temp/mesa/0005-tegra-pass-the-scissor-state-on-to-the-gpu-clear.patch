@@ -1,0 +1,26 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] tegra: pass the scissor state on to the GPU driver's clear
+
+tegra_clear() dropped the scissor_state it was given and called the GPU
+driver's clear with NULL, so every scissored glClear() cleared the whole
+framebuffer. The state tracker relies on scissored clears whenever the
+driver reports PIPE_CAP_CLEAR_SCISSORED (nouveau does), and GTK 4's GL
+renderer clears small rectangles all the time (opaque regions, occlusion
+culling), so its windows were wiped down to their last cleared box: empty
+or half-drawn windows that flicker as content is redrawn.
+
+---
+diff --git a/src/gallium/drivers/tegra/tegra_context.c b/src/gallium/drivers/tegra/tegra_context.c
+--- a/src/gallium/drivers/tegra/tegra_context.c
++++ b/src/gallium/drivers/tegra/tegra_context.c
+@@ -735,7 +761,9 @@ tegra_clear(struct pipe_context *pcontext, unsigned buffers,
+ {
+    struct tegra_context *context = to_tegra_context(pcontext);
+ 
+-   context->gpu->clear(context->gpu, buffers, color_clear_mask, stencil_clear_mask, NULL, color, depth, stencil);
++   context->gpu->clear(context->gpu, buffers, color_clear_mask,
++                       stencil_clear_mask, scissor_state, color, depth,
++                       stencil);
+ }
+ 
+ static void

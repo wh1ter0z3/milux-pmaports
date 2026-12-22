@@ -1,0 +1,54 @@
+From 09bbe0972b8c25270b54d83601935e9b1d174768 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 22 Dec 2026 05:06:38 +0000
+Subject: [PATCH 206/207] clk: tegra124: restore idle PLLC4 dividers across LP0
+
+When PLL_C4 is idle during LP0 (__clk_get_enable_count == 0),
+tegra_clk_pll_restore_context() leaves PLLC4_BASE at its POR reset
+dividers while Linux clk_core still caches the pre-LP0 rate (e.g.
+600 MHz for ISP/VI). Subsequent clk_set_rate(600 MHz) becomes a no-op
+and PLL_C4 locks at the wrong frequency after resume.
+
+Save and restore idle PLLC4_BASE (0x5a4) and PLLC4_MISC (0x5a8) in
+tegra124_clk_lp0_suspend/resume() before clk_restore_context().
+---
+ drivers/clk/tegra/clk-tegra124.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index d171aba86..f2696f8f6 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -1285,6 +1285,7 @@ static void tegra124_cpu_clock_resume(void)
+ static u32 tegra124_lp0_emc_src, tegra124_lp0_pllm_base;
+ static u32 tegra124_lp0_spare_reg, tegra124_lp0_misc_clk_enb, tegra124_lp0_clk_mask_arm;
+ static u32 tegra124_lp0_pllc_base, tegra124_lp0_pllc_misc, tegra124_lp0_pllc_misc2;
++static u32 tegra124_lp0_pllc4_base, tegra124_lp0_pllc4_misc;
+ static u32 tegra124_lp0_pllp_outa, tegra124_lp0_pllp_outb, tegra124_lp0_pllp_outc;
+ static u32 tegra124_lp0_sclk_pol, tegra124_lp0_sys_rate, tegra124_lp0_disp1, tegra124_lp0_disp2;
+ 
+@@ -1318,6 +1319,8 @@ static void tegra124_clk_lp0_suspend(void)
+ 	tegra124_lp0_pllc_base = readl_relaxed(clk_base + PLLC_BASE);
+ 	tegra124_lp0_pllc_misc = readl_relaxed(clk_base + PLLC_MISC);
+ 	tegra124_lp0_pllc_misc2 = readl_relaxed(clk_base + PLLC_MISC2);
++	tegra124_lp0_pllc4_base = readl_relaxed(clk_base + PLLC4_BASE);
++	tegra124_lp0_pllc4_misc = readl_relaxed(clk_base + PLLC4_MISC);
+ 	tegra124_lp0_pllp_outa = readl_relaxed(clk_base + TEGRA124_PLLP_OUTA);
+ 	tegra124_lp0_pllp_outb = readl_relaxed(clk_base + TEGRA124_PLLP_OUTB);
+ 	tegra124_lp0_pllp_outc = readl_relaxed(clk_base + TEGRA124_PLLP_OUTC);
+@@ -1364,6 +1367,12 @@ static bool tegra124_clk_lp0_resume(void)
+ 	writel_relaxed(tegra124_lp0_misc_clk_enb, clk_base + TEGRA124_MISC_CLK_ENB);
+ 	writel_relaxed(tegra124_lp0_clk_mask_arm, clk_base + TEGRA124_CLK_MASK_ARM);
+ 
++	/* Restore idle PLLC4 divider/IDDQ/lock settings before clk_restore_context() */
++	if (!((tegra124_lp0_pllc4_base | readl_relaxed(clk_base + PLLC4_BASE)) & BIT(30))) {
++		writel_relaxed(tegra124_lp0_pllc4_misc, clk_base + PLLC4_MISC);
++		writel_relaxed(tegra124_lp0_pllc4_base & ~BIT(30), clk_base + PLLC4_BASE);
++	}
++
+ 	/* Restore idle PLLC divider/ramp/IDDQ/lock settings before clk_restore_context() */
+ 	if (!((tegra124_lp0_pllc_base | readl_relaxed(clk_base + PLLC_BASE)) & BIT(30))) {
+ 		u32 v;
+-- 
+2.34.1
+

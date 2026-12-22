@@ -1,0 +1,173 @@
+From 93d490595626360a7acb510c071ab6a67f572876 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 14 Dec 2026 12:00:43 +0000
+Subject: [PATCH 104/106] memory: tegra124-emc: hold the boot EMC rate across
+ LP0
+
+The boot ROM restores the SDRAM with the BCT settings, at the rate the bootloader ran. With LP0
+armed, go to that rate (recorded at probe) through the rate requests (OPP, so the core voltage
+follows) before suspend, re-read the EMC registers as the last timing afterwards and release the
+request. If the EMC clock came back different, keep the request so no timing change runs from a
+wrong state. If the rate cannot be held, veto LP0 for this suspend (LP1 instead).
+
+---
+ drivers/memory/tegra/tegra-emc-common.c | 25 ++++++++++
+ drivers/memory/tegra/tegra-emc-common.h |  6 +++
+ drivers/memory/tegra/tegra124-emc.c     | 61 +++++++++++++++++++++++++
+ 3 files changed, 92 insertions(+)
+
+diff --git a/drivers/memory/tegra/tegra-emc-common.c b/drivers/memory/tegra/tegra-emc-common.c
+index bbe86cb49..de769dc1a 100644
+--- a/drivers/memory/tegra/tegra-emc-common.c
++++ b/drivers/memory/tegra/tegra-emc-common.c
+@@ -141,3 +141,28 @@ EXPORT_SYMBOL_GPL(tegra_emc_set_max_rate);
+ 
+ MODULE_DESCRIPTION("NVIDIA Tegra EMC common code");
+ MODULE_LICENSE("GPL");
++
++/**
++ * tegra_emc_set_rate_range() - Update both rate requests of a request type at once
++ * @reqs: rate request tracking state
++ * @min_rate: new minimum rate in Hz requested by @type
++ * @max_rate: new maximum rate in Hz requested by @type
++ * @type: type of request
++ *
++ * Context: Sleeps.
++ *
++ * Return: as tegra_emc_set_min_rate().
++ */
++int tegra_emc_set_rate_range(struct tegra_emc_rate_requests *reqs,
++			     unsigned long min_rate, unsigned long max_rate,
++			     enum tegra_emc_rate_request_type type)
++{
++	int ret;
++
++	mutex_lock(&reqs->rate_lock);
++	ret = tegra_emc_request_rate(reqs, min_rate, max_rate, type);
++	mutex_unlock(&reqs->rate_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(tegra_emc_set_rate_range);
+diff --git a/drivers/memory/tegra/tegra-emc-common.h b/drivers/memory/tegra/tegra-emc-common.h
+index 157e27024..9ef328af4 100644
+--- a/drivers/memory/tegra/tegra-emc-common.h
++++ b/drivers/memory/tegra/tegra-emc-common.h
+@@ -11,12 +11,14 @@
+  * @TEGRA_EMC_RATE_DEVFREQ: rate requested by devfreq governor
+  * @TEGRA_EMC_RATE_DEBUG: rate requested through debugfs knobs
+  * @TEGRA_EMC_RATE_ICC: rate requested by ICC framework
++ * @TEGRA_EMC_RATE_SUSPEND: rate pinned across Tegra124 LP0
+  * @TEGRA_EMC_RATE_TYPE_MAX: number of valid request types
+  */
+ enum tegra_emc_rate_request_type {
+ 	TEGRA_EMC_RATE_DEVFREQ,
+ 	TEGRA_EMC_RATE_DEBUG,
+ 	TEGRA_EMC_RATE_ICC,
++	TEGRA_EMC_RATE_SUSPEND,
+ 	TEGRA_EMC_RATE_TYPE_MAX,
+ };
+ 
+@@ -43,4 +45,8 @@ int tegra_emc_set_max_rate(struct tegra_emc_rate_requests *reqs,
+ 			   unsigned long rate,
+ 			   enum tegra_emc_rate_request_type type);
+ 
++int tegra_emc_set_rate_range(struct tegra_emc_rate_requests *reqs,
++			     unsigned long min_rate, unsigned long max_rate,
++			     enum tegra_emc_rate_request_type type);
++
+ #endif /* TEGRA_EMC_COMMON_H */
+diff --git a/drivers/memory/tegra/tegra124-emc.c b/drivers/memory/tegra/tegra124-emc.c
+index 1bce3fc5e..8792bac20 100644
+--- a/drivers/memory/tegra/tegra124-emc.c
++++ b/drivers/memory/tegra/tegra124-emc.c
+@@ -495,6 +495,9 @@ struct tegra_emc {
+ 	struct icc_provider provider;
+ 
+ 	struct tegra_emc_rate_requests reqs;
++
++	unsigned long lp0_rate;		/* rate the bootloader left, which LP0 exit restores */
++	bool lp0_pinned;
+ };
+ 
+ /* Timing change sequence functions */
+@@ -1389,6 +1392,8 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(emc->clk),
+ 				     "failed to get EMC clock\n");
+ 
++	emc->lp0_rate = clk_get_rate(emc->clk);
++
+ 	err = tegra124_emc_opp_table_init(emc);
+ 	if (err == -EPROBE_DEFER)
+ 		return err;
+@@ -1426,11 +1431,67 @@ static int tegra124_emc_probe(struct platform_device *pdev)
+ 	return 0;
+ };
+ 
++/*
++ * Tegra124 LP0 (Mi Pad, tegra_pm.lp0): the boot ROM brings the SDRAM back at the BCT settings, which
++ * the bootloader also ran at. Go to that rate before LP0, so the clock framework, the EMC
++ * registers and this driver's last timing agree afterwards; stay there if the EMC clock came back
++ * different (tegra_pmc_lp0_emc_ok()), since a timing change from a wrong state could hang the DRAM.
++ */
++static int tegra124_emc_suspend(struct device *dev)
++{
++	struct tegra_emc *emc = dev_get_drvdata(dev);
++	int err;
++
++	if (!tegra_pmc_lp0_armed() || !emc->lp0_rate)
++		return 0;
++
++	err = tegra_emc_set_rate_range(&emc->reqs, emc->lp0_rate, emc->lp0_rate,
++				       TEGRA_EMC_RATE_SUSPEND);
++	if (err) {
++		dev_warn(dev, "LP0: cannot hold the EMC at %lu Hz (%d), suspending in LP1\n",
++			 emc->lp0_rate, err);
++		tegra_pmc_lp0_veto(true);
++		return 0;
++	}
++
++	emc->lp0_pinned = true;
++	dev_info(dev, "LP0: EMC at %lu Hz (now %lu)\n", emc->lp0_rate, clk_get_rate(emc->clk));
++
++	return 0;
++}
++
++static int tegra124_emc_resume(struct device *dev)
++{
++	struct tegra_emc *emc = dev_get_drvdata(dev);
++
++	tegra_pmc_lp0_veto(false);
++
++	if (!emc->lp0_pinned)
++		return 0;
++
++	if (tegra_pmc_lp0_entered()) {
++		if (!tegra_pmc_lp0_emc_ok()) {
++			dev_warn(dev, "LP0: EMC clock changed, keeping it at %lu Hz\n", emc->lp0_rate);
++			return 0;
++		}
++
++		emc_read_current_timing(emc, &emc->last_timing);
++	}
++
++	emc->lp0_pinned = false;
++	tegra_emc_set_rate_range(&emc->reqs, 0, ULONG_MAX, TEGRA_EMC_RATE_SUSPEND);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(tegra124_emc_pm_ops, tegra124_emc_suspend, tegra124_emc_resume);
++
+ static struct platform_driver tegra124_emc_driver = {
+ 	.probe = tegra124_emc_probe,
+ 	.driver = {
+ 		.name = "tegra-emc",
+ 		.of_match_table = tegra124_emc_of_match,
++		.pm = pm_sleep_ptr(&tegra124_emc_pm_ops),
+ 		.suppress_bind_attrs = true,
+ 		.sync_state = icc_sync_state,
+ 	},
+-- 
+2.34.1
+

@@ -1,0 +1,44 @@
+From 06976d72ce8e2faca8b40dd6d28218db1794cfaf Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 17:30:06 +0000
+Subject: [PATCH] drm/nouveau: map the channel semaphore uncached on
+ non-coherent SoCs
+
+Since the GET pointers moved to a semaphore the GPU releases after each submission (nvif_chan906f_gpfifo_post()),
+the CPU polls that page in nvif_chan_gpfifo_wait() and nvif_chan_dma_wait(). It is allocated from plain GART,
+which nouveau maps CPU-cached unless the buffer is marked coherent (nouveau_sgdma.c), while the push buffer
+next to it is GART | COHERENT. On Tegra the GPU does not snoop the CPU caches, so the poll can keep reading a
+stale line: the GPU sits idle with GP_GET == GP_PUT while the kernel waits for space, up to its one second
+timeout ("nv50cal_space: -110", "kernel rejected pushbuf: Operation timed out").
+
+Seen on the Xiaomi Mi Pad 1 (GK20A) in GLES benchmarks: up to 17 timeouts per run and stalls of up to 7 s,
+with the GPU's own PBDMA registers showing all work consumed during every stall.
+
+Allocate the semaphore like the push buffer.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_chan.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_chan.c b/drivers/gpu/drm/nouveau/nouveau_chan.c
+index f142f6310..bfcdde908 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@ -199,7 +199,13 @@ nouveau_channel_prep(struct nouveau_cli *cli,
+ 		chan->push.addr = chan->push.vma->addr;
+ 
+ 		if (device->info.family >= NV_DEVICE_INFO_V0_FERMI) {
+-			return nouveau_bo_new_map_gpu(cli, NOUVEAU_GEM_DOMAIN_GART, PAGE_SIZE,
++			/*
++			 * The CPU polls this semaphore for the GPU's GET pointers (nvif_chan_*_read_get()).
++			 * Like the push buffer it must not be CPU-cached where the GPU does not snoop the
++			 * CPU caches (Tegra), or the CPU keeps reading a stale GET from a cache line.
++			 */
++			return nouveau_bo_new_map_gpu(cli, NOUVEAU_GEM_DOMAIN_GART |
++							   NOUVEAU_GEM_DOMAIN_COHERENT, PAGE_SIZE,
+ 						      &chan->sema.bo, &chan->sema.vma);
+ 		}
+ 
+-- 
+2.34.1
+

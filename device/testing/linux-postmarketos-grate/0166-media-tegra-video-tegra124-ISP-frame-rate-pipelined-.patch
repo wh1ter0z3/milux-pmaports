@@ -1,0 +1,757 @@
+From 33279f9f30da5c0b47ec2be194de5e0ac4e2b557 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 12:03:49 +0000
+Subject: [PATCH] media: tegra-video: tegra124: ISP frame rate - pipelined
+ frames, 600 MHz, short blanking
+
+The inline ISP needs about 32 of its clocks per pixel of every line (measured
+at 640, 1280 and 2592 wide; nothing in the VI routing, the 0x0fc write, the
+VI DVFS word, ISPINTF, memory bandwidth or the work buffer word changes it),
+so the frame rate is set by the ISP clock and the number of sensor lines.
+
+- ISP clock: 600 MHz from PLL_C4 by default (tegra_video.isp_clk_src=1,
+  falls back to isp_clk_hz on PLL_P). NVIDIA's Tegra124 DVFS table allows
+  the ISP 600 MHz from 950 mV, the PMC core DVFS minimum on this board.
+  Needs "clk: tegra: tegra124: let PLL_C4 use its post divider".
+- Sensor blanking: while the lines are stretched for the ISP, VBLANK goes
+  down to isp_vblank_lines (default max(16, width / 64): 4 lines failed at
+  1280 wide, 16 at 2592; 16 and 40 work) and is restored at stop. The line
+  budget default is 33 ISP clocks per pixel (32 fails).
+- Pipelining (isp_pipeline=2, default): each frame job uses one of two
+  sync points (grate reuses a job's sync point, so jobs cannot share one),
+  its STATS_DONE goes to a third "chain" sync point, and the next frame job
+  starts with a host1x WAIT_SYNCPT on it, so the next VI shot fires right
+  after the current frame. The VI capture thread queues buffer N, then
+  completes buffer N-1; with no new buffer it finishes the frame in flight
+  on its own. isp_split / MMIO shots keep the sequential path.
+- isp_work=3: method 0x054 = 0x02016b4c, the value the stock camera sends
+  in its steady-state configuration (it is not a buffer address).
+- Diagnostics: isp_pio_fc (the 0x0fc write), isp_vi_dvfs, isp_ispintf.
+
+Front OV5693 through ISP-B on a Mi Pad 1: 1280x720 7.3 -> 18.6 fps,
+1296x972 13.7 fps, 640x360 49 fps (408 MHz); 2592x1944 frames complete at
+3.3 fps but the picture is sheared (open).
+
+---
+ .../staging/media/tegra-video/tegra124-isp.c  | 337 +++++++++++++++++-
+ .../staging/media/tegra-video/tegra124-isp.h  |  21 ++
+ drivers/staging/media/tegra-video/tegra124.c  |  98 ++++-
+ drivers/staging/media/tegra-video/vi.h        |   2 +
+ 4 files changed, 436 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index c0b76f6a9..1a565d2de 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -56,6 +56,8 @@ enum {
+ #define ISP_CLASS_A		0x32
+ #define ISP_CLASS_B		0x34
+ #define VI_CLASS		0x30
++#define HOST1X_CLASS		0x01
++#define HOST1X_WAIT_SYNCPT	0x08
+ 
+ /* registers written directly (MMIO) */
+ #define ISP_CG_CTRL		0x074
+@@ -179,9 +181,10 @@ MODULE_PARM_DESC(isp_shot_full,
+  * everywhere, 1 = buffer in the working configuration only, 2 = everywhere.
+  */
+ static uint isp_work = 1;
++#define ISP_WORK_STOCK		0x02016b4c	/* 0x054 in the stock steady-state stream */
+ module_param(isp_work, uint, 0644);
+ MODULE_PARM_DESC(isp_work,
+-		 "Tegra124 ISP: work buffer in method 0x054: 0 never, 1 working configuration only (default), 2 always");
++		 "Tegra124 ISP: method 0x054: 0 as recorded, 1 work buffer in the working configuration (default), 2 work buffer always, 3 stock value 0x02016b4c in working configuration and cal round");
+ 
+ static bool isp_cg = true;
+ module_param(isp_cg, bool, 0644);
+@@ -192,6 +195,33 @@ static uint isp_frame_timeout_ms = 2500;
+ module_param(isp_frame_timeout_ms, uint, 0644);
+ MODULE_PARM_DESC(isp_frame_timeout_ms, "Tegra124 ISP: timeout of a capture job (ms, default 2500)");
+ 
++/*
++ * Frames in flight: with 2 the next frame job is queued behind the current
++ * one and waits for it in the command stream (host1x WAIT_SYNCPT), so its
++ * VI shot fires in the blanking right after the current frame: the ISP then
++ * keeps up with every sensor frame instead of every other one.
++ */
++static uint isp_pipeline = 2;
++module_param(isp_pipeline, uint, 0644);
++MODULE_PARM_DESC(isp_pipeline, "Tegra124 ISP: frame jobs in flight, 1 or 2 (default 2)");
++
++/*
++ * ISP clock source: 0 = keep (PLL_P, at most 408 MHz), 1 = PLL_C4 at 600 MHz
++ * (NVIDIA's Tegra124 DVFS table: ISP 600 MHz from 950 mV, the lowest level
++ * the PMC core DVFS keeps on this board). PLL_C4 is otherwise unused here.
++ */
++static uint isp_clk_src = 1;
++module_param(isp_clk_src, uint, 0644);
++MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 600 MHz (default; falls back to 0)");
++
++static uint isp_ispintf = 3;
++module_param(isp_ispintf, uint, 0644);
++MODULE_PARM_DESC(isp_ispintf, "Tegra124 ISP: VI_CSI_n ISPINTF_CONFIG value written by method (stock 3)");
++
++static int isp_pio_fc = 0x20;
++module_param(isp_pio_fc, int, 0644);
++MODULE_PARM_DESC(isp_pio_fc, "Tegra124 ISP: value of the direct write to 0x0fc at session start (stock 0x20, <0 = none)");
++
+ static uint isp_wb_r, isp_wb_b;
+ module_param(isp_wb_r, uint, 0644);
+ MODULE_PARM_DESC(isp_wb_r, "Tegra124 ISP: red gain, 4.12 (0 = keep)");
+@@ -237,6 +267,22 @@ struct tegra_isp {
+ 	u32 vi_arms[2];
+ 	unsigned int vi_narms;
+ 	struct host1x_job job;
++	/* pipelined frame jobs, oldest first */
++	struct host1x_job fjob[2];
++	struct dma_fence *ffence[2];
++	unsigned int fhead, fcount;
++	/*
++	 * Pipelining: each queued frame's STATS_DONE goes to this sync point,
++	 * and the next frame job waits for it at its start. It carries no
++	 * jobs, so its value only moves with these increments.
++	 */
++	struct host1x_syncpt *chain_sp;
++	/* one sync point per frame slot: grate reuses a job's sync point */
++	struct host1x_syncpt *fsp[2];
++	/* the sync point of the job being built */
++	struct host1x_syncpt *cur;
++	u32 chain_target;
++	struct clk *clk_parent_saved;
+ 	u32 *cmd;
+ 	unsigned int n;
+ 	unsigned int incrs;
+@@ -391,7 +437,7 @@ static u32 isp_arm(struct tegra_isp *isp, u32 cond)
+ {
+ 	isp->incrs++;
+ 
+-	return (cond << 8) | isp->sp->id;
++	return (cond << 8) | isp->cur->id;
+ }
+ 
+ /* an event arm: its own sync point in isp_split mode, the job's otherwise */
+@@ -438,6 +484,9 @@ static u32 isp_patch(struct tegra_isp *isp, const struct isp_rec *r,
+ 	case ISP_WORK_BUF:
+ 		if (isp_work == 2 || (isp_work == 1 && r->type == ISP_REC_REAL))
+ 			return isp->work_dma;
++		if (isp_work == 3 && value == 0 &&
++		    (r->type == ISP_REC_REAL || r->type == ISP_REC_CAL))
++			return ISP_WORK_STOCK;
+ 		return value;
+ 
+ 	case ISP_WARM_STATS:
+@@ -565,6 +614,7 @@ static void isp_begin(struct tegra_isp *isp)
+ 	isp->n = 0;
+ 	isp->incrs = 0;
+ 	isp->vi_narms = 0;
++	isp->cur = isp->sp;
+ 
+ 	for (i = 0; i < ISP_EV_NUM; i++) {
+ 		isp->ev_want[i] = 0;
+@@ -608,7 +658,7 @@ static int isp_emit_vi_shot(struct tegra_isp *isp,
+ 
+ 	if (isp_shot_full) {
+ 		words[n++] = OP_INCR(base + 0x64 / 4, 1);	/* ISPINTF_CONFIG */
+-		words[n++] = 0x3;
++		words[n++] = isp_ispintf;
+ 		words[n++] = OP_INCR(base + 0x0c / 4, 6);	/* IMAGE_DEF..DT */
+ 		words[n++] = shot->image_def;
+ 		words[n++] = shot->rgb2y;
+@@ -698,6 +748,49 @@ static void isp_hw_reset(struct tegra_isp *isp)
+ 	isp_writel(isp, isp_cg ? ISP_CG_2ND_LEVEL_EN : 0, ISP_CG_CTRL);
+ }
+ 
++/* build a job from isp->cmd and submit it; *fence on success */
++static int isp_submit(struct tegra_isp *isp, struct host1x_job *job,
++		      const struct tegra_isp_vi_shot *shot, const char *what,
++		      struct dma_fence **fence)
++{
++	int err;
++
++	if (isp->broken)
++		return -EIO;
++
++	/* a job for an ISP that can't answer would only stall the channel */
++	err = isp_hw_check(isp, what);
++	if (err) {
++		isp->broken = true;
++		return err;
++	}
++
++	memset(job, 0, sizeof(*job));
++	host1x_init_job(job, host1x_syncpt_get(isp->cur), isp->fence_context);
++
++	err = host1x_bo_alloc_data(isp->host, &job->bo,
++				   (isp->n + 8) * sizeof(u32), true);
++	if (err) {
++		host1x_cleanup_job(isp->host, job);
++		return err;
++	}
++
++	memcpy(job->bo.vaddr, isp->cmd, isp->n * sizeof(u32));
++	job->num_words = isp->n;
++	job->num_incrs = isp->incrs;
++
++	if (shot && shot->prepare)
++		shot->prepare(shot->priv);
++
++	*fence = host1x_channel_submit(isp->chan, job, NULL);
++	if (!*fence) {
++		host1x_cleanup_job(isp->host, job);
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
+ static int isp_run(struct tegra_isp *isp, const struct tegra_isp_vi_shot *shot,
+ 		   unsigned int timeout_ms, const char *what)
+ {
+@@ -899,6 +992,14 @@ static void isp_free_session(struct tegra_isp *isp)
+ 			host1x_syncpt_put(isp->ev_sp[i]);
+ 		isp->ev_sp[i] = NULL;
+ 	}
++	if (isp->chain_sp)
++		host1x_syncpt_put(isp->chain_sp);
++	isp->chain_sp = NULL;
++	for (i = 0; i < 2; i++) {
++		if (isp->fsp[i])
++			host1x_syncpt_put(isp->fsp[i]);
++		isp->fsp[i] = NULL;
++	}
+ 
+ 	if (isp->warm)
+ 		dma_free_coherent(isp->dev, ISP_WARM_SIZE, isp->warm,
+@@ -940,6 +1041,8 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 	isp->width = width;
+ 	isp->height = height;
+ 	isp->broken = false;
++	isp->fcount = 0;
++	isp->fhead = 0;
+ 	isp->frames = 0;
+ 	isp->quiet = false;
+ 
+@@ -980,6 +1083,19 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 	}
+ 	host1x_syncpt_associate_device(isp->sp, isp->dev);
+ 
++	isp->chain_sp = (host1x_syncpt_request)(isp->host);
++	if (IS_ERR_OR_NULL(isp->chain_sp))
++		isp->chain_sp = NULL;
++	else
++		host1x_syncpt_associate_device(isp->chain_sp, isp->dev);
++	for (i = 0; i < 2; i++) {
++		isp->fsp[i] = (host1x_syncpt_request)(isp->host);
++		if (IS_ERR_OR_NULL(isp->fsp[i]))
++			isp->fsp[i] = NULL;
++		else
++			host1x_syncpt_associate_device(isp->fsp[i], isp->dev);
++	}
++
+ 	if (isp_split) {
+ 		for (i = 0; i < ISP_EV_NUM; i++) {
+ 			struct host1x_syncpt *sp;
+@@ -1002,7 +1118,33 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 	isp_step(isp, "open: sync point %u, channel %u; powering up",
+ 		 isp->sp->id, isp->chan->id);
+ 
+-	if (isp_clk_hz) {
++	isp->clk_parent_saved = NULL;
++	err = -ENOENT;
++	if (isp_clk_src == 1) {
++		/* ISP-B is a gate below the "isp" mux/divider */
++		struct clk *mux = clk_get_parent(isp->clk);
++		struct clk *pllc4 = clk_get_sys(NULL, "pll_c4");
++
++		if (mux && !IS_ERR(pllc4)) {
++			struct clk *old = clk_get_parent(mux);
++
++			int e1, e2 = 0, e3 = 0;
++
++			e1 = clk_set_rate(pllc4, 600000000);
++			if (!e1)
++				e2 = clk_set_parent(mux, pllc4);
++			if (!e1 && !e2)
++				e3 = clk_set_rate(mux, 600000000);
++			err = e1 ?: e2 ?: e3;
++			if (!e1 && !e2)
++				isp->clk_parent_saved = old;
++			if (err)
++				dev_warn(isp->dev, "PLL_C4 600 MHz: rate %d parent %d mux rate %d (pll_c4 %lu Hz)\n",
++					 e1, e2, e3, clk_get_rate(pllc4));
++			clk_put(pllc4);
++		}
++	}
++	if (err && isp_clk_hz) {
+ 		/* ISP-B is a gate below the "isp" divider */
+ 		struct clk *parent = clk_get_parent(isp->clk);
+ 
+@@ -1028,7 +1170,10 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 						    30 / 1000000 * 2 + 50));
+ 
+ 	isp_step(isp, "open: PIO 0x0fc");
+-	isp_writel(isp, 0x20, ISP_PIO_0FC);
++	isp_step(isp, "open: 0x0fc reads 0x%08x", readl(isp->regs + ISP_PIO_0FC));
++	if (isp_pio_fc >= 0)
++		isp_writel(isp, isp_pio_fc, ISP_PIO_0FC);
++	isp_step(isp, "open: 0x0fc now 0x%08x", readl(isp->regs + ISP_PIO_0FC));
+ 	isp_step(isp, "open: PIO done, opening records");
+ 
+ 	for (i = 0; i < isp->nrecs; i++) {
+@@ -1057,7 +1202,7 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ 	if (!err) {
+ 		u32 base = shot->csi_base / 4;
+ 		u32 rt[] = { OP_SETCLASS(VI_CLASS),
+-			     OP_INCR(base + 0x64 / 4, 1), 0x3,
++			     OP_INCR(base + 0x64 / 4, 1), isp_ispintf,
+ 			     OP_INCR(base + 0x0c / 4, 1), shot->image_def };
+ 
+ 		for (i = 0; !err && i < ARRAY_SIZE(rt); i++)
+@@ -1145,20 +1290,14 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
+ 	return err;
+ }
+ 
+-/* One frame: cal round + output job + VI shot, returns once written. */
+-int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+-		       const struct tegra_isp_vi_shot *shot)
++/* build one frame job in isp->cmd: [wait for the previous], cal, frame, VI shot */
++static int isp_build_frame(struct tegra_isp *isp, dma_addr_t addr,
++			   const struct tegra_isp_vi_shot *shot, bool chain,
++			   bool wait_prev)
+ {
+ 	unsigned int w = isp->width, h = isp->height, i;
+ 	struct tegra_isp_layout lay;
+-	int err;
+-
+-	mutex_lock(&isp->lock);
+-
+-	if (!isp->open) {
+-		err = -EINVAL;
+-		goto unlock;
+-	}
++	int err = 0;
+ 
+ 	tegra124_isp_layout(w, h, &lay);
+ 	isp->plane[0] = addr;
+@@ -1166,7 +1305,20 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+ 	isp->plane[2] = addr + lay.offset_v;
+ 
+ 	isp_begin(isp);
+-	err = isp_emit_record(isp, isp->cal);
++	if (chain)
++		isp->cur = isp->fsp[(isp->fhead + isp->fcount) % 2];
++	if (wait_prev) {
++		/* the previous frame job's last increment: its frame is done */
++		u32 wt[] = { OP_SETCLASS(HOST1X_CLASS),
++			     OP_INCR(HOST1X_WAIT_SYNCPT, 1),
++			     (isp->chain_sp->id << 24) |
++			     (isp->chain_target & 0xffffff) };
++
++		for (i = 0; !err && i < ARRAY_SIZE(wt); i++)
++			err = isp_put(isp, wt[i]);
++	}
++	if (!err)
++		err = isp_emit_record(isp, isp->cal);
+ 	if (!err) {
+ 		u32 g[] = {
+ 			OP_SETCLASS(isp->class_id),
+@@ -1180,7 +1332,9 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+ 			OP_INCR(ISP_OUT_V, 3), isp->plane[2], 0, lay.stride_uv,
+ 			OP_INCR(ISP_PROC, 6), 0, 0, 0, 0, 0, (h << 16) | w,
+ 			OP_NONINCR(ISP_INCR_SYNCPT, 1), isp_arm(isp, ISP_SP_OP_DONE),
+-			OP_NONINCR(ISP_INCR_SYNCPT, 1), isp_arm(isp, ISP_SP_STATS_DONE),
++			OP_NONINCR(ISP_INCR_SYNCPT, 1),
++			chain ? (ISP_SP_STATS_DONE << 8) | isp->chain_sp->id :
++				isp_arm(isp, ISP_SP_STATS_DONE),
+ 			OP_NONINCR(ISP_INCR_SYNCPT, 1), isp_arm(isp, ISP_SP_RD_DONE),
+ 			OP_NONINCR(ISP_TRIGGER, 1), ISP_TRIGGER_SENSOR,
+ 		};
+@@ -1192,6 +1346,26 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+ 		err = isp_emit_loaded(isp);
+ 	if (!err)
+ 		err = isp_emit_vi_shot(isp, shot);
++	if (!err && chain)
++		isp->chain_target++;
++
++	return err;
++}
++
++/* One frame: cal round + output job + VI shot, returns once written. */
++int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
++		       const struct tegra_isp_vi_shot *shot)
++{
++	int err;
++
++	mutex_lock(&isp->lock);
++
++	if (!isp->open || isp->fcount) {
++		err = -EINVAL;
++		goto unlock;
++	}
++
++	err = isp_build_frame(isp, addr, shot, false, false);
+ 	if (!err) {
+ 		isp_step(isp, "frame %u", isp->frames);
+ 		err = isp_run(isp, shot, isp_frame_timeout_ms, "frame");
+@@ -1204,6 +1378,117 @@ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+ 	return err;
+ }
+ 
++/* can frames be pipelined with this shot (no diagnostics, no CPU shot)? */
++bool tegra124_isp_can_pipeline(struct tegra_isp *isp,
++			       const struct tegra_isp_vi_shot *shot)
++{
++	return isp_pipeline >= 2 && !isp_split && !shot->mmio_shot &&
++	       !shot->prepare;
++}
++
++/* queue one frame job behind the ones in flight (at most two) */
++int tegra124_isp_frame_queue(struct tegra_isp *isp, dma_addr_t addr,
++			     const struct tegra_isp_vi_shot *shot)
++{
++	unsigned int slot;
++	int err;
++
++	mutex_lock(&isp->lock);
++
++	if (!isp->open || isp->fcount >= 2) {
++		err = -EINVAL;
++		goto unlock;
++	}
++
++	if (!isp->chain_sp || !isp->fsp[0] || !isp->fsp[1]) {
++		err = -EINVAL;
++		goto unlock;
++	}
++	if (!isp->fcount)
++		isp->chain_target = host1x_syncpt_read(isp->chain_sp);
++	err = isp_build_frame(isp, addr, shot, true, isp->fcount > 0);
++	if (err)
++		goto unlock;
++
++	slot = (isp->fhead + isp->fcount) % 2;
++	isp_step(isp, "frame %u queued (%u in flight)", isp->frames,
++		 isp->fcount);
++	err = isp_submit(isp, &isp->fjob[slot], shot, "frame",
++			 &isp->ffence[slot]);
++	if (!err) {
++		isp->fcount++;
++		isp->quiet = ++isp->frames >= 3;
++	}
++
++unlock:
++	mutex_unlock(&isp->lock);
++	return err;
++}
++
++static void isp_frames_drop(struct tegra_isp *isp)
++{
++	while (isp->fcount) {
++		unsigned int i = isp->fhead;
++
++		if (!dma_fence_is_signaled(isp->ffence[i]))
++			host1x_channel_cleanup_job(isp->chan, &isp->fjob[i],
++						   isp->ffence[i]);
++		dma_fence_put(isp->ffence[i]);
++		host1x_cleanup_job(isp->host, &isp->fjob[i]);
++		isp->fhead ^= 1;
++		isp->fcount--;
++	}
++}
++
++/* is the oldest queued frame written? */
++bool tegra124_isp_frame_ready(struct tegra_isp *isp)
++{
++	return isp->fcount && dma_fence_is_signaled(isp->ffence[isp->fhead]);
++}
++
++/* wait for the oldest queued frame; 0 = written */
++int tegra124_isp_frame_complete(struct tegra_isp *isp)
++{
++	unsigned int i;
++	long ret;
++	int err = 0;
++
++	mutex_lock(&isp->lock);
++
++	if (!isp->fcount) {
++		err = -EINVAL;
++		goto unlock;
++	}
++
++	i = isp->fhead;
++	ret = dma_fence_wait_timeout(isp->ffence[i], false,
++				     msecs_to_jiffies(isp_frame_timeout_ms));
++	if (ret <= 0) {
++		dev_err(isp->dev, "frame: timeout (%u in flight), chain sync point %u at %u of %u\n",
++			isp->fcount, isp->chain_sp->id,
++			host1x_syncpt_read(isp->chain_sp), isp->chain_target);
++		host1x_channel_reset(isp->chan);
++		for (i = 0; i < 2; i++) {
++			host1x_syncpt_detach_fences(isp->fsp[i]);
++			host1x_syncpt_reset(isp->fsp[i], -ETIMEDOUT);
++		}
++		isp_frames_drop(isp);
++		isp_hw_reset(isp);
++		isp->broken = true;
++		err = ret < 0 ? ret : -ETIMEDOUT;
++		goto unlock;
++	}
++
++	dma_fence_put(isp->ffence[i]);
++	host1x_cleanup_job(isp->host, &isp->fjob[i]);
++	isp->fhead ^= 1;
++	isp->fcount--;
++
++unlock:
++	mutex_unlock(&isp->lock);
++	return err;
++}
++
+ /*
+  * End of session, the stock's way: no write reaches the ISP, it keeps its
+  * configuration and loses power when it idles.
+@@ -1216,9 +1501,23 @@ void tegra124_isp_close(struct tegra_isp *isp)
+ 		isp->quiet = false;
+ 		isp_step(isp, "close after %u frames%s", isp->frames,
+ 			 isp->broken ? " (broken)" : "");
++		if (isp->fcount) {
++			/* frames that will never come: stop the channel first */
++			host1x_channel_reset(isp->chan);
++			host1x_syncpt_detach_fences(isp->fsp[0]);
++			host1x_syncpt_reset(isp->fsp[0], -ECANCELED);
++			host1x_syncpt_detach_fences(isp->fsp[1]);
++			host1x_syncpt_reset(isp->fsp[1], -ECANCELED);
++			isp_frames_drop(isp);
++		}
+ 		if (isp->icc)
+ 			icc_set_bw(isp->icc, 0, 0);
+ 		pm_runtime_put_sync(isp->dev);
++		if (isp->clk_parent_saved) {
++			clk_set_parent(clk_get_parent(isp->clk),
++				       isp->clk_parent_saved);
++			isp->clk_parent_saved = NULL;
++		}
+ 		isp_free_session(isp);
+ 		isp->open = false;
+ 	}
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.h b/drivers/staging/media/tegra-video/tegra124-isp.h
+index da2ad1ec4..e7b1f84c5 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.h
++++ b/drivers/staging/media/tegra-video/tegra124-isp.h
+@@ -63,6 +63,12 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
+ 			const struct tegra_isp_vi_shot *shot);
+ int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+ 		       const struct tegra_isp_vi_shot *shot);
++bool tegra124_isp_can_pipeline(struct tegra_isp *isp,
++			       const struct tegra_isp_vi_shot *shot);
++int tegra124_isp_frame_queue(struct tegra_isp *isp, dma_addr_t addr,
++			     const struct tegra_isp_vi_shot *shot);
++bool tegra124_isp_frame_ready(struct tegra_isp *isp);
++int tegra124_isp_frame_complete(struct tegra_isp *isp);
+ void tegra124_isp_close(struct tegra_isp *isp);
+ #else
+ #include <linux/err.h>
+@@ -98,6 +104,21 @@ static inline int tegra124_isp_frame(struct tegra_isp *isp, dma_addr_t addr,
+ {
+ 	return -ENODEV;
+ }
++static inline bool tegra124_isp_can_pipeline(struct tegra_isp *isp,
++					     const struct tegra_isp_vi_shot *shot)
++{
++	return false;
++}
++static inline int tegra124_isp_frame_queue(struct tegra_isp *isp, dma_addr_t addr,
++					   const struct tegra_isp_vi_shot *shot)
++{
++	return -ENODEV;
++}
++static inline bool tegra124_isp_frame_ready(struct tegra_isp *isp) { return false; }
++static inline int tegra124_isp_frame_complete(struct tegra_isp *isp)
++{
++	return -ENODEV;
++}
+ static inline void tegra124_isp_close(struct tegra_isp *isp) { }
+ #endif
+ 
+diff --git a/drivers/staging/media/tegra-video/tegra124.c b/drivers/staging/media/tegra-video/tegra124.c
+index c06c48fbb..82c54065c 100644
+--- a/drivers/staging/media/tegra-video/tegra124.c
++++ b/drivers/staging/media/tegra-video/tegra124.c
+@@ -161,6 +161,10 @@ module_param(isp_vi_mmio, bool, 0644);
+ MODULE_PARM_DESC(isp_vi_mmio,
+ 		 "Tegra124 ISP: arm and fire the VI shot by MMIO once the ISP has its job (routing stays by method)");
+ 
++static uint isp_vi_dvfs = T124_VI_DVFS_ISP;
++module_param(isp_vi_dvfs, uint, 0644);
++MODULE_PARM_DESC(isp_vi_dvfs, "Tegra124 ISP: VI_CFG_DVFS while routing to the ISP (stock 0x10100010)");
++
+ static uint isp_vi_clk_hz;
+ module_param(isp_vi_clk_hz, uint, 0644);
+ MODULE_PARM_DESC(isp_vi_clk_hz,
+@@ -182,7 +186,18 @@ MODULE_PARM_DESC(pp_stock,
+  * about 33 of its clocks per pixel of a line. Before streaming through the
+  * ISP, stretch the sensor's line (HBLANK) to fit.
+  */
+-static uint isp_clk_per_px = 36;
++static uint isp_clk_per_px = 33;
++/*
++ * The VI/ISP need some lines between frames: at 1280 wide 4 failed and 16
++ * works, at 2592 16 failed and 40 works. 0 = max(16, width / 64).
++ */
++static bool isp_min_vblank = true;
++module_param(isp_min_vblank, bool, 0644);
++MODULE_PARM_DESC(isp_min_vblank,
++		 "Tegra124 ISP: short VBLANK (isp_vblank_lines) while the sensor lines are stretched (default on)");
++static uint isp_vblank_lines;
++module_param(isp_vblank_lines, uint, 0644);
++MODULE_PARM_DESC(isp_vblank_lines, "Tegra124 ISP: VBLANK in lines with isp_min_vblank (default 0 = max(16, width / 64))");
+ module_param(isp_clk_per_px, uint, 0644);
+ MODULE_PARM_DESC(isp_clk_per_px,
+ 		 "Tegra124 ISP: ISP clocks per pixel to leave in each sensor line (0 = leave HBLANK alone)");
+@@ -333,7 +348,7 @@ static void tegra124_channel_capture_setup(struct tegra_vi_channel *chan)
+ 
+ 	if (chan->vi->isp) {
+ 		/* to the ISP: pixel transformation on, ISP interface enabled */
+-		tegra_vi_write(chan, TEGRA_VI_CFG_DVFS, T124_VI_DVFS_ISP);
++		tegra_vi_write(chan, TEGRA_VI_CFG_DVFS, isp_vi_dvfs);
+ 		vi_csi_write(chan, portno, TEGRA_VI_CSI_ERROR_STATUS, 0xffffffff);
+ 		vi_csi_write(chan, portno, TEGRA_VI_CSI_SINGLE_SHOT_STATE_UPDATE, 1);
+ 		vi_csi_write(chan, portno, TEGRA_VI_CSI_IMAGE_DEF,
+@@ -534,6 +549,17 @@ static s64 tegra124_isp_pace_source(struct tegra_vi_channel *chan)
+ 		 "ISP at %lu Hz: sensor line %u -> %lld pixels (HBLANK %lld)\n",
+ 		 isp_rate, width + (u32)old, width + hblank, hblank);
+ 
++	/* with lines this long, the frame needs no more blanking than the minimum */
++	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_VBLANK);
++	chan->isp_vblank = -1;
++	if (isp_min_vblank && ctrl && !(ctrl->flags & V4L2_CTRL_FLAG_READ_ONLY)) {
++		u32 vb = isp_vblank_lines ?: max(16U, DIV_ROUND_UP(width, 64));
++
++		chan->isp_vblank = v4l2_ctrl_g_ctrl(ctrl);
++		v4l2_ctrl_s_ctrl(ctrl, clamp_t(s64, vb, ctrl->minimum,
++					       ctrl->maximum));
++	}
++
+ 	return old;
+ }
+ 
+@@ -549,6 +575,30 @@ static void tegra124_isp_unpace_source(struct tegra_vi_channel *chan)
+ 	if (ctrl)
+ 		v4l2_ctrl_s_ctrl(ctrl, chan->isp_hblank);
+ 	chan->isp_hblank = -1;
++
++	ctrl = v4l2_ctrl_find(src->ctrl_handler, V4L2_CID_VBLANK);
++	if (ctrl && chan->isp_vblank >= 0)
++		v4l2_ctrl_s_ctrl(ctrl, chan->isp_vblank);
++	chan->isp_vblank = -1;
++}
++
++/* the oldest frame in flight through the ISP is written (or failed) */
++static int tegra124_isp_complete_prev(struct tegra_vi_channel *chan)
++{
++	struct tegra_channel_buffer *prev = chan->isp_prev;
++	int err;
++
++	if (!prev)
++		return 0;
++
++	chan->isp_prev = NULL;
++	err = tegra124_isp_frame_complete(chan->vi->isp);
++	if (err)
++		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
++				    err);
++	release_buffer(chan, prev, err ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++
++	return err;
+ }
+ 
+ /* one frame through the ISP: the ISP job carries the VI shot */
+@@ -559,7 +609,27 @@ static int tegra124_channel_capture_frame_isp(struct tegra_vi_channel *chan,
+ 	int err;
+ 
+ 	tegra124_isp_shot(chan, &shot);
+-	err = tegra124_isp_frame(chan->vi->isp, buf->addr, &shot);
++
++	if (tegra124_isp_can_pipeline(chan->vi->isp, &shot)) {
++		/* queue this frame behind the one in flight, then finish that */
++		err = tegra124_isp_frame_queue(chan->vi->isp, buf->addr, &shot);
++		if (err) {
++			dev_err_ratelimited(&chan->video.dev,
++					    "ISP frame not queued: %d\n", err);
++			release_buffer(chan, buf, VB2_BUF_STATE_ERROR);
++			tegra124_isp_complete_prev(chan);
++			return err;
++		}
++
++		err = tegra124_isp_complete_prev(chan);
++		chan->isp_prev = buf;
++
++		return err;
++	}
++
++	err = tegra124_isp_complete_prev(chan);
++	if (!err)
++		err = tegra124_isp_frame(chan->vi->isp, buf->addr, &shot);
+ 	if (err)
+ 		dev_err_ratelimited(&chan->video.dev, "ISP frame failed: %d\n",
+ 				    err);
+@@ -670,6 +740,22 @@ static int chan_capture_kthread_start(void *data)
+ 	int err = 0;
+ 
+ 	while (1) {
++		/*
++		 * A frame in flight through the ISP is finished here when no new
++		 * buffer arrives in time to be queued behind it.
++		 */
++		while (chan->isp_prev && !kthread_should_stop() &&
++		       list_empty(&chan->capture)) {
++			if (tegra124_isp_frame_ready(chan->vi->isp)) {
++				tegra124_isp_complete_prev(chan);
++				break;
++			}
++			wait_event_interruptible_timeout(chan->start_wait,
++							 kthread_should_stop() ||
++							 !list_empty(&chan->capture),
++							 msecs_to_jiffies(2));
++		}
++
+ 		wait_event_interruptible(chan->start_wait,
+ 					 kthread_should_stop() ||
+ 					 (!list_empty(&chan->capture) && !err));
+@@ -703,6 +789,10 @@ static int chan_capture_kthread_start(void *data)
+ 			err = 0;
+ 	}
+ 
++	/* the sensor still streams: let the frame in flight finish */
++	if (chan->isp_prev)
++		tegra124_isp_complete_prev(chan);
++
+ 	return 0;
+ }
+ 
+@@ -840,6 +930,8 @@ static int tegra124_vi_start_streaming(struct vb2_queue *vq, u32 count)
+ 	}
+ 
+ 	chan->isp_hblank = -1;
++	chan->isp_vblank = -1;
++	chan->isp_prev = NULL;
+ 	if (chan->vi->isp)
+ 		chan->isp_hblank = tegra124_isp_pace_source(chan);
+ 
+diff --git a/drivers/staging/media/tegra-video/vi.h b/drivers/staging/media/tegra-video/vi.h
+index b0f5a68e0..7869e3c72 100644
+--- a/drivers/staging/media/tegra-video/vi.h
++++ b/drivers/staging/media/tegra-video/vi.h
+@@ -192,6 +192,8 @@ struct tegra_vi_channel {
+ 
+ 	struct tegra_vi *vi;
+ 	s64 isp_hblank;
++	s64 isp_vblank;
++	struct tegra_channel_buffer *isp_prev;
+ 	struct host1x_syncpt *frame_start_sp[GANG_PORTS_MAX];
+ 	struct host1x_syncpt *mw_ack_sp[GANG_PORTS_MAX];
+ 	/* protects the cpu syncpoint increment */
+-- 
+2.34.1
+

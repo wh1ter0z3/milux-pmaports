@@ -1,0 +1,39 @@
+From eb3494f5207b9b0211cc2ce4a5edc69a604cbe2f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 09:17:22 +0000
+Subject: [PATCH 66/69] ASoC: rt5670: enable the RT5671 analog mic inputs
+
+On the Xiaomi Mi Pad the internal mics on IN2/IN4 recorded only the
+ADC noise floor with every boost, REC mixer, ADC and MICBIAS2 power bit
+set. Realtek's RT5671 driver writes 0x0084 to GEN_CTRL3 at init, and
+bit 2 there is what gates the analog mic inputs: setting it live brings
+a 1 kHz speaker tone from about -70 dBFS of noise up to full scale on
+both mics. Apply the vendor value on the RT5671.
+
+---
+ sound/soc/codecs/rt5670.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/sound/soc/codecs/rt5670.c b/sound/soc/codecs/rt5670.c
+index be2d0ea89..a2481b4b8 100644
+--- a/sound/soc/codecs/rt5670.c
++++ b/sound/soc/codecs/rt5670.c
+@@ -3447,6 +3447,15 @@ static int rt5670_i2c_probe(struct i2c_client *i2c)
+ 	regmap_update_bits(rt5670->regmap, RT5670_DIG_MISC,
+ 				 RT5670_MCLK_DET, RT5670_MCLK_DET);
+ 
++	/*
++	 * Realtek's RT5671 setup writes 0x0084 to GEN_CTRL3. Bit 2 (which
++	 * the RT5670 headset detection sets while no headset is in) gates the
++	 * RT5671 analog mic inputs: without it IN2/IN4 record silence.
++	 */
++	if (rt5670->rt5671)
++		regmap_update_bits(rt5670->regmap, RT5670_GEN_CTRL3,
++				   0x0084, 0x0084);
++
+ 	if (rt5670->in2_diff)
+ 		regmap_update_bits(rt5670->regmap,
+ 				   rt5670->rt5671 ? RT5671_IN2 : RT5670_IN2,
+-- 
+2.34.1
+

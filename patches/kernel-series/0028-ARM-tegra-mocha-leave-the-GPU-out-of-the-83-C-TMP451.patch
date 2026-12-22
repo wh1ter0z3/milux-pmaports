@@ -1,0 +1,43 @@
+From 7eadf22a8ee214f7bee920626017786075fc354d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 18:38:56 +0000
+Subject: [PATCH] ARM: tegra: mocha: leave the GPU out of the 83 C TMP451 trip
+
+The TMP451 diode reads 8-10 C above the on-die GPU sensor under GPU load, so its 83 C trip cut the GPU to as low
+as 396 MHz while the die was at ~74 C: a GLES benchmark sequence ran its last tests at half clock (geometry
+72 Mtri/s, 112 when run alone). The vendor kernel's 83 C Tdiode trip throttles the CPU only; the GPU is capped
+by its own sensor (gpu-thermal 81 C -> 708 MHz) and by the 80 C diode trip, and the 90 C hard cap stays.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index f35250946..e6a38b2c6 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2871,7 +2871,10 @@ gpu_soft_trip: gpu-soft {
+ 				};
+ 
+ 				cpu_alert_trip: cpu-alert {
+-					/* the vendor kernel's Tdiode trip: the CPU throttles first, the GPU down to 396 MHz */
++					/*
++					 * the vendor kernel's Tdiode trip, for the CPU only: this diode reads 8-10 C above the on-die
++					 * GPU sensor under GPU load, whose own trip (gpu-thermal, 81 C) caps the GPU
++					 */
+ 					temperature = <83000>;
+ 					hysteresis = <2000>;
+ 					type = "passive";
+@@ -2906,8 +2909,7 @@ map-cpu {
+ 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+ 							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+ 							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+-							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+-							 <&gpu 3 9>;
++							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 
+ 				/* CPU <= 1.02 GHz (state 11 of 19), GPU <= 252 MHz (state 11 of 14) */
+-- 
+2.34.1
+

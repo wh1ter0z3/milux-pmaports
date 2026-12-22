@@ -1,0 +1,30 @@
+From 34762ea5bc25615d51c8bda93d7b8f1a1786b23c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 8 Dec 2026 16:25:21 +0530
+Subject: [PATCH 8/8] ARM: tegra: mocha: hardware throttle at 90 C
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index e21a759c9..5e2940d73 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2795,3 +2795,13 @@ map-cpu {
+ 	};
+ };
+ #include "tegra124-xiaomi-mocha-emc-ram3.dtsi"
++
++/* throttle (SoC "heavy" hardware throttle) at 90 C instead of 99/100 C; shutdown trips unchanged. Set here because
++ * writing trip_point_*_temp at runtime hangs inside soctherm. */
++&cpu_throttle_trip {
++	temperature = <90000>;
++};
++
++&gpu_throttle_trip {
++	temperature = <90000>;
++};
+-- 
+2.53.0
+

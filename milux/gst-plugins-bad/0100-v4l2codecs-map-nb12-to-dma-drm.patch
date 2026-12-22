@@ -1,0 +1,37 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] v4l2codecs: map NB12 (Tegra VDE block-linear YUV420M) to DMA_DRM
+
+The Tegra124 VDE decoder outputs V4L2_PIX_FMT_YUV420M_NVBL (NB12): Y/Cb/Cr
+in three planes, NVIDIA 16Bx2 block-linear with one-GOB-high blocks. Export
+it as DRM_FORMAT_YUV420 with DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0,1,0,0xfe,0)
+so GL sinks can use the frames without a copy. The sector layout is the
+desktop one (s=1): the GOBs hold 16-byte runs in the 16Bx2 order the CPU
+detiler uses. GK20A samples block-linear in the older Tegra order (bit 4 of x
+and bit 1 of y swapped), so Mesa on Tegra124 rightly refuses the modifier;
+nb12glconvert (MiLux) detiles it in a shader instead.
+
+diff --git a/sys/v4l2codecs/gstv4l2format.c b/sys/v4l2codecs/gstv4l2format.c
+index 717c791..f9f485d 100644
+--- a/sys/v4l2codecs/gstv4l2format.c
++++ b/sys/v4l2codecs/gstv4l2format.c
+@@ -30,6 +30,12 @@ GST_DEBUG_CATEGORY_EXTERN (gstv4l2codecs_debug);
+ #define V4L2_PIX_FMT_NC12 v4l2_fourcc('N', 'C', '1', '2')       /* Y/CbCr 4:2:0 (128b cols) */
+ #endif
+ 
++/* Y/Cb/Cr 4:2:0 in three planes, NVIDIA 16Bx2 block-linear, blocks one GOB
++ * high (Tegra124 VDE) */
++#ifndef V4L2_PIX_FMT_YUV420M_NVBL
++#define V4L2_PIX_FMT_YUV420M_NVBL v4l2_fourcc('N', 'B', '1', '2')
++#endif
++
+ typedef struct
+ {
+   guint32 v4l2_pix_fmt;
+@@ -54,6 +60,7 @@ static const GstV4l2FormatDesc gst_v4l2_descriptions[] = {
+   {V4L2_PIX_FMT_SUNXI_TILED_NV12, GST_VIDEO_FORMAT_NV12_32L32,      DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_NV12_4L4,         GST_VIDEO_FORMAT_NV12_4L4,        DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_NC12,             GST_VIDEO_FORMAT_UNKNOWN,         DRM_FORMAT_NV12,    DRM_FORMAT_MOD_BROADCOM_SAND128, 2},
++  {V4L2_PIX_FMT_YUV420M_NVBL,     GST_VIDEO_FORMAT_UNKNOWN,         DRM_FORMAT_YUV420,  DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D (0, 1, 0, 0xfe, 0), 3},
+   {V4L2_PIX_FMT_NV12,             GST_VIDEO_FORMAT_NV12,            DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+   {V4L2_PIX_FMT_YUV420M,          GST_VIDEO_FORMAT_I420,            DRM_FORMAT_INVALID, DRM_FORMAT_MOD_INVALID, 0},
+ };

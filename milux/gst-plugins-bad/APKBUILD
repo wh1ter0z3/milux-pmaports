@@ -1,0 +1,165 @@
+# Contributor: Alpine team/alpine-desktop (gst-plugins-bad aport maintainers)
+# Maintainer: psigod <@psigod:tchncs.de>
+# MiLux fork: + 0100 (Tegra VDE NB12 frames as DMA_DRM YUV420 + NVIDIA block-linear modifier)
+pkgname=gst-plugins-bad
+pkgver=1.28.9
+pkgrel=10
+# NOTE: Upgrade together with the whole GStreamer suite &
+# only to even-numbered versions (e.g. 1.18.x, 1.20.x)!
+pkgdesc="GStreamer streaming media framework bad plug-ins"
+url="https://gstreamer.freedesktop.org/"
+arch="all"
+license="GPL-2.0-or-later LGPL-2.0-or-later"
+replaces="gst-plugins-bad1"
+# chromaprint causes a circular dependency:
+# pipewire -> libcamera -> here -> chromaprint -> ffmpeg -> sdl2 -> pipewire
+makedepends="
+	alsa-lib-dev
+	aom-dev
+	bluez-dev
+	bzip2-dev
+	curl-dev
+	directfb-dev
+	faac-dev
+	faad2-dev
+	fdk-aac-dev
+	flite-dev
+	glib-dev
+	glu-dev
+	gobject-introspection-dev
+	gsm-dev
+	gst-plugins-base-dev
+	gstreamer-dev
+	gtk+3.0-dev
+	lcms2-dev
+	libass-dev
+	libdc1394-dev
+	libde265-dev
+	libdvdnav-dev
+	libdvdread-dev
+	libexif-dev
+	libfreeaptx-dev
+	libgudev-dev
+	libmms-dev
+	libmodplug-dev
+	libnice-dev
+	librsvg-dev
+	libsndfile-dev
+	libsrt-dev
+	libsrtp-dev
+	libusrsctp-dev
+	libva-glx-dev
+	libvdpau-dev
+	libwebp-dev
+	libx11-dev
+	libxkbcommon-dev
+	mesa-dev
+	meson
+	neon-dev
+	openal-soft-dev
+	openexr-dev
+	openh264-dev
+	openjpeg-dev
+	openssl-dev>3
+	opus-dev
+	orc-dev
+	pango-dev
+	rtmpdump-dev
+	sbc-dev
+	soundtouch-dev
+	spandsp-dev
+	tiff-dev
+	vo-aacenc-dev
+	vo-amrwbenc-dev
+	vulkan-headers
+	vulkan-loader-dev
+	wayland-dev
+	wayland-protocols
+	x265-dev
+	zbar-dev
+	"
+subpackages="$pkgname-dbg $pkgname-lang $pkgname-dev"
+source="
+	https://gstreamer.freedesktop.org/src/gst-plugins-bad/gst-plugins-bad-$pkgver.tar.xz
+	0001-jifmux-Make-copies-of-parsed-image-buffer-parts.patch
+	test-skip.patch
+	0100-v4l2codecs-map-nb12-to-dma-drm.patch
+	"
+# the test suite fails under qemu (cross build)
+options="!check"
+ldpath="/usr/lib/gstreamer-1.0"
+
+case "$CARCH" in
+s390x)
+	;;
+*)
+	makedepends="$makedepends libldac-dev"
+	;;
+esac
+
+case "$CARCH" in
+x86|armhf|armv7)
+	;;
+*)
+	makedepends="$makedepends svt-av1-dev"
+	;;
+esac
+
+# secfixes:
+#   1.28.9-r0:
+#     - CVE-2026-100231
+#     - CVE-2026-116611
+#     - CVE-2026-121601
+#     - CVE-2026-121611
+#   1.26.3-r0:
+#     - CVE-2025-6663
+#   1.26.1-r0:
+#     - CVE-2025-3887
+#   1.22.9-r0:
+#     - CVE-2024-0444
+#   1.22.8-r0:
+#     - ZDI-CAN-22300
+#   1.22.7-r0:
+#     - CVE-2023-44446
+#     - CVE-2023-44429
+#   1.22.6-r0:
+#     - CVE-2023-40476
+#     - CVE-2023-40475
+#     - CVE-2023-40474
+#   1.22.4-r0:
+#     - CVE-2023-37329
+#     - CVE-2023-37328
+
+build() {
+	CFLAGS="$CFLAGS -O2" \
+	CXXFLAGS="$CXXFLAGS -O2" \
+	CPPFLAGS="$CPPFLAGS -O2" \
+	abuild-meson \
+		-Db_lto=true \
+		-Dpackage-origin="https://alpinelinux.org" \
+		-Dpackage-name="GStreamer bad plug-ins (Alpine Linux)" \
+		-Dintrospection=enabled \
+		-Dgpl=enabled \
+		-Dsctp=enabled \
+		-Dsrt=enabled \
+		-Dva=enabled \
+		-Dtests="$(want_check && echo enabled || echo disabled)" \
+		. output
+	meson compile -C output
+}
+
+check() {
+	XDG_RUNTIME_DIR="$(mktemp -d)" \
+		meson test -C output --print-errorlogs
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C output
+}
+
+sha512sums="
+12e4be3c29c143b0f2f0dc36a0ea6bc0998ecdb8e801346bd452066e48dc1d9f11d4d1bd4c2cf52538c348d7c5ac1e676165fb7abb706ef319c92aebf78e78a5  gst-plugins-bad-1.28.9.tar.xz
+0c79d4cf065656dc8d783c5aa11c44e4ee35ab9930cc9f2bfb0ac990a73818aaa0aa6788b3ae9a7182a79427027facb490ee26fefad4db3ec39437d67a54b2fb  0001-jifmux-Make-copies-of-parsed-image-buffer-parts.patch
+2dc56a1e7f114f8432c67c9ae539344be344e67ae5b0b98f196225b124623e4c0451d0508708ae7c09c4dd9536a8162c2d5639d263b6b109eb3e0ec91b15d287  test-skip.patch
+0800319d3653f3d8625b6e5a395d635e8a5b206f917e4f6baa935851ebadaf72d2476943ced45b8a350be64ec70519b4590cfa48d674d2dc0a8b6c4fff30313f  0100-v4l2codecs-map-nb12-to-dma-drm.patch
+"

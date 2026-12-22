@@ -1,0 +1,228 @@
+# Reference: <https://postmarketos.org/devicepkg>
+# Contributor: Lycheer Gu (postmarketOS device-xiaomi-mocha maintainer)
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=device-xiaomi-mocha
+pkgdesc="Xiaomi Mi Pad"
+pkgver=1
+pkgrel=92
+url="https://postmarketos.org"
+license="MIT"
+arch="armv7"
+options="!check !archcheck"
+replaces="postmarketos-release postmarketos-baselayout"
+depends="
+	bash
+	bluez-btmgmt
+	bluez-deprecated
+	firmware-xiaomi-mocha-brcm
+	alsa-utils
+	opus-tools
+	i2c-tools
+	linux-firmware-brcm
+	linux-firmware-nvidia
+	linux-postmarketos-grate
+	postmarketos-base
+	postmarketos-plymouth-themes
+	python3
+	"
+makedepends="devicepkg-dev"
+install="$pkgname.post-install $pkgname.post-upgrade"
+source="
+	deviceinfo
+	mocha-power.sh
+	mocha-power.service
+	90-device-xiaomi-mocha.preset
+	phoc.ini
+	90_device-xiaomi-mocha.gschema.override
+	90-mocha-sleep.conf
+	90-mocha-wifi-powersave.conf
+	90-mocha-journald.conf
+	90-mocha-watchdog.conf
+	90-mocha-crash.conf
+	90-mocha-c7.conf
+	tuned-balanced.conf
+	tuned-performance.conf
+	tuned-performance-battery.conf
+	tuned-powersave.conf
+	mocha-powercap.sh
+	mocha-powercap.service
+	mocha-charger.py
+	mocha-charger.service
+	mocha-novbuswake.sh
+	power.conf
+	mocha-btaddr.sh
+	mocha-btaddr.service
+	mocha-fm
+	50-milux-tuned.rules
+	milux-os-release
+	milux-issue
+	milux-motd
+	mocha-fm-rds
+	mocha-fm.sleep
+	mocha-top
+	90-mocha-pulse.conf
+	charger-theme/mocha-charge.plymouth
+	charger-theme/mocha-charge.script
+	charger-theme/assets/battery.png
+	charger-theme/assets/bolt.png
+	charger-theme/assets/bar-green.png
+	charger-theme/assets/bar-orange.png
+	charger-theme/assets/bar-red.png
+	charger-theme/assets/bar-pulse.png
+	charger-theme/assets/splash.bmp
+	90-mocha-usb-moded-notify.conf
+	90-mocha-cellbroadcastd.conf
+	90-mocha-fbd-alert-slider.conf
+	90-mocha-nouveau.conf
+	ucm2/mocha/Xiaomi-Mi-Pad-RT5671.conf
+	ucm2/mocha/Xiaomi-Mi-Pad-HiFi.conf
+	pulse/91-mocha-card-profile.pa
+	milux-autobrightness
+	milux-autobrightness.service
+	milux-autobrightness.conf
+	90-mocha-light-sensor.rules
+	90-device-xiaomi-mocha-user.preset
+"
+
+build() {
+	devicepkg_build $startdir $pkgname
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+
+	# charger /CE and input limit, 80 % hold, CPU/GPU limits, low-battery guard (worn cell)
+	install -Dm755 "$srcdir"/mocha-power.sh "$pkgdir"/usr/sbin/mocha-power
+	install -Dm644 "$srcdir"/mocha-power.service -t "$pkgdir"/usr/lib/systemd/system/
+	# CPU/GPU ceilings: power profile, battery droop (reactive capping), CPU heat
+	install -Dm755 "$srcdir"/mocha-powercap.sh "$pkgdir"/usr/sbin/mocha-powercap
+	# tunables, stock defaults (local overrides: /etc/mocha/power.conf.d/*.conf)
+	install -Dm644 "$srcdir"/power.conf "$pkgdir"/etc/mocha/power.conf
+	# Bluetooth: the unit's address from the BKB partition (the patchram is not shipped, see below)
+	install -Dm755 "$srcdir"/mocha-btaddr.sh "$pkgdir"/usr/sbin/mocha-btaddr
+	install -Dm644 "$srcdir"/mocha-btaddr.service -t "$pkgdir"/usr/lib/systemd/system/
+	install -Dm755 "$srcdir"/mocha-fm "$pkgdir"/usr/bin/mocha-fm
+	install -Dm644 "$srcdir"/50-milux-tuned.rules -t "$pkgdir"/usr/share/polkit-1/rules.d/
+	# MiLux branding (takes these files over from postmarketos-release)
+	install -Dm644 "$srcdir"/milux-os-release "$pkgdir"/usr/lib/os-release
+	install -Dm644 "$srcdir"/milux-issue "$pkgdir"/etc/issue
+	install -Dm644 "$srcdir"/milux-motd "$pkgdir"/etc/motd
+	install -Dm755 "$srcdir"/mocha-fm-rds "$pkgdir"/usr/libexec/mocha-fm-rds
+	install -Dm755 "$srcdir"/mocha-fm.sleep "$pkgdir"/usr/lib/systemd/system-sleep/mocha-fm
+	install -Dm755 "$srcdir"/mocha-top "$pkgdir"/usr/bin/mocha-top
+	install -Dm644 "$srcdir"/90-mocha-pulse.conf "$pkgdir"/etc/pulse/daemon.conf.d/90-mocha.conf
+	# ALSA UCM2: speaker, headphones (jack), internal and headset mics; PulseAudio switches ports on jack events
+	install -Dm644 "$srcdir"/Xiaomi-Mi-Pad-RT5671.conf "$pkgdir"/usr/share/alsa/ucm2/Tegra/rt5671/Xiaomi-Mi-Pad.conf
+	install -Dm644 "$srcdir"/Xiaomi-Mi-Pad-HiFi.conf "$pkgdir"/usr/share/alsa/ucm2/Tegra/rt5671/Xiaomi-Mi-Pad-HiFi.conf
+	install -d "$pkgdir"/usr/share/alsa/ucm2/conf.d/tegra
+	ln -s ../../Tegra/rt5671/Xiaomi-Mi-Pad.conf "$pkgdir/usr/share/alsa/ucm2/conf.d/tegra/Xiaomi Mi Pad RT5671.conf"
+	# fallback without UCM (fails harmlessly with it)
+	install -Dm644 "$srcdir"/91-mocha-card-profile.pa "$pkgdir"/etc/pulse/default.pa.d/91-mocha-card-profile.pa
+	# automatic brightness (stock curve) from the ISL29035; user unit, enabled for all users in post-install
+	install -Dm755 "$srcdir"/milux-autobrightness "$pkgdir"/usr/libexec/milux-autobrightness
+	install -Dm644 "$srcdir"/milux-autobrightness.service -t "$pkgdir"/usr/lib/systemd/user/
+	install -Dm644 "$srcdir"/milux-autobrightness.conf "$pkgdir"/etc/milux/autobrightness.conf
+	install -Dm644 "$srcdir"/90-mocha-light-sensor.rules -t "$pkgdir"/usr/lib/udev/rules.d/
+	install -Dm644 "$srcdir"/90-device-xiaomi-mocha-user.preset \
+		"$pkgdir"/usr/lib/systemd/user-preset/90-device-xiaomi-mocha.preset
+	# Bluetooth patchram /lib/firmware/brcm/BCM4354.xiaomi,mocha.hcd: proprietary, not shipped here; extract it
+	# from your own tablet's stock system (docs/FIRMWARE.md). Without it the BCM4354 runs its ROM firmware.
+	install -Dm644 "$srcdir"/mocha-powercap.service -t "$pkgdir"/usr/lib/systemd/system/
+	install -Dm755 "$srcdir"/mocha-charger.py "$pkgdir"/usr/sbin/mocha-charger
+	install -Dm644 "$srcdir"/mocha-charger.service -t "$pkgdir"/usr/lib/systemd/system/
+	# a charger must not wake the switched-off tablet (that boot stalls on a black screen)
+	install -Dm755 "$srcdir"/mocha-novbuswake.sh "$pkgdir"/usr/lib/systemd/system-shutdown/mocha-novbuswake
+	install -Dm644 "$srcdir"/mocha-charge.plymouth "$srcdir"/mocha-charge.script "$srcdir"/battery.png \
+		"$srcdir"/bolt.png "$srcdir"/bar-green.png "$srcdir"/bar-orange.png "$srcdir"/bar-red.png \
+		"$srcdir"/bar-pulse.png -t "$pkgdir"/usr/share/plymouth/themes/mocha-charge/
+	# the boot view is pmos-spin's logo animation: its images, shared with that theme
+	local img
+	for img in right top left error; do
+		ln -s ../pmos-spin/$img.png "$pkgdir"/usr/share/plymouth/themes/mocha-charge/$img.png
+	done
+	# U-Boot shows it from the boot partition (APP) before loading the kernel: Tux (Linux kernel logo, Larry Ewing)
+	install -Dm644 "$srcdir"/splash.bmp "$pkgdir"/boot/splash.bmp
+	install -Dm644 "$srcdir"/90-device-xiaomi-mocha.preset -t "$pkgdir"/usr/lib/systemd/system-preset/
+	# 1536x2048 panel: Phosh at 2x
+	install -Dm644 "$srcdir"/phoc.ini "$pkgdir"/etc/phosh/phoc.ini
+	install -Dm644 "$srcdir"/90_device-xiaomi-mocha.gschema.override -t "$pkgdir"/usr/share/glib-2.0/schemas/
+	install -Dm644 "$srcdir"/90-mocha-sleep.conf -t "$pkgdir"/usr/lib/systemd/sleep.conf.d/
+	install -Dm644 "$srcdir"/90-mocha-wifi-powersave.conf -t "$pkgdir"/usr/lib/NetworkManager/conf.d/
+	install -Dm644 "$srcdir"/90-mocha-journald.conf -t "$pkgdir"/usr/lib/systemd/journald.conf.d/
+	install -Dm644 "$srcdir"/90-mocha-watchdog.conf -t "$pkgdir"/usr/lib/systemd/system.conf.d/
+	install -Dm644 "$srcdir"/90-mocha-crash.conf -t "$pkgdir"/usr/lib/sysctl.d/
+	install -Dm644 "$srcdir"/90-mocha-c7.conf -t "$pkgdir"/usr/lib/tmpfiles.d/
+	# RAM: no USB-mode notifier without usb-moded
+	install -Dm644 "$srcdir"/90-mocha-usb-moded-notify.conf \
+		"$pkgdir"/usr/lib/systemd/user/usb-moded-notify.service.d/90-mocha.conf
+	install -Dm644 "$srcdir"/90-mocha-cellbroadcastd.conf \
+		"$pkgdir"/usr/lib/systemd/user/cellbroadcastd.service.d/90-mocha.conf
+	install -Dm644 "$srcdir"/90-mocha-fbd-alert-slider.conf \
+		"$pkgdir"/usr/lib/systemd/user/fbd-alert-slider.service.d/90-mocha.conf
+	# GPU: colour compression on
+	install -Dm644 "$srcdir"/90-mocha-nouveau.conf -t "$pkgdir"/usr/lib/modprobe.d/
+	# tuned: balanced (and balanced-battery, which includes it) with ondemand ignoring I/O wait
+	install -Dm644 "$srcdir"/tuned-balanced.conf "$pkgdir"/etc/tuned/profiles/balanced/tuned.conf
+	# Performance / Power saver: ondemand too (stock Performance pins the CPU at its top clock)
+	install -Dm644 "$srcdir"/tuned-performance.conf "$pkgdir"/etc/tuned/profiles/throughput-performance/tuned.conf
+	install -Dm644 "$srcdir"/tuned-powersave.conf "$pkgdir"/etc/tuned/profiles/powersave/tuned.conf
+	# Performance on battery: same ceilings, balanced ondemand ramp (ppd.conf [battery] entry: post-install)
+	install -Dm644 "$srcdir"/tuned-performance-battery.conf \
+		"$pkgdir"/etc/tuned/profiles/performance-battery/tuned.conf
+}
+sha512sums="
+1c8bebf23c2b16d11b805ac4d3af4221e301e696b106b965ae5ccf5c2bf170e8ada0a8c630f8896eae34b6976430b7d8a26c9f3d4b179ee2b7ed9350d51ed1c2  deviceinfo
+089b8e00a140de503beb7165a6b235f2f898b9e797c8360dddcbbc6b5d0be21e3da26d52ef14614b23982bbe39e15a2038146422a67a656569f9290e5612d386  mocha-power.sh
+be3e97326e8cba197b6840d85a03f9d3b7631cf00a1e9335fbb29897aa3119f3e3b462e0dfdb1b1a52d22eccfded038563c2309ffcd0b131c01f72d1f05f240d  mocha-power.service
+212a16055b6df6a88751ed867e35e5104b8b2661673659e090f9228a98d2b6240e73dfdbc2747098b9f818e3be4044abc10a3dc19490f2036248ba05d4990855  90-device-xiaomi-mocha.preset
+592ec2fee4abab18039691a59970d131efd5e120b4730b052b30f6a62df82b3be56645e666e1b0a5ed68c808379fcfd84a968443721c2d60f1479a6f05863433  phoc.ini
+fcb450cf21e9cba557f3bc58c0c1216a70942784eeb035d971f826145d053b888ac7292c8809700fc3d386fdf985ac59b51bbb22f21704a31a024e121b04831c  90_device-xiaomi-mocha.gschema.override
+baaf865e5a6fd7b533220928c4eb9ce7e2a98002702af9c76a03daed36e7f76c279c4950dca70a0d9357c1a2c8283147fffd76593ff270e2f4e162279492efb9  90-mocha-sleep.conf
+3e902e2dc0e26a735d65c1bbb101cd43b67a0faeaba940d704efd95cd846c2dbeae5b79b8ec6d5c138b28e1eb80e0468d6e3700298d120ba2910f4b89634b346  90-mocha-wifi-powersave.conf
+34036fe0e33407d58a9723448ebd89ba74e64c6c14592d385527047777245c06adfceaa5a51e68c59848acc07abd33b5e869f5cfc3b31e053c978920f9e640b0  90-mocha-journald.conf
+a21fc69bc090bc408548996530ac9f643fb3695613bd941a28d5f2019fb58afb303b62dc4816ccb5e89731a1fdd0cb0faa8f3697b529b13c28639545b8f7b541  90-mocha-watchdog.conf
+b704c23cd09c26089e8d5d86698a8950e766fd453bfc2f0591c89724375ec6cca4212201760b6fa8be7254f6efec5bb50040faf54bbd9a7ff47577785d836ad6  90-mocha-crash.conf
+715d761164b1db02dab578d604db6e93a4ce807a72a2573494723f54055be8c605ccb2d74d93c7370a0892d96993b4638ac5da0f07ffc9665804bb4fd9297fa2  90-mocha-c7.conf
+d475d84eb5f6d894f17196df9068728d44b3a7382e342dab1947687b93246679500965e3903d4f6a3216db82e8e51a46d35dd6b38c7d1dd96df6135f9d3f2ecb  tuned-balanced.conf
+4e23a0cc9ac1e3be79c0882285ba6408bab9260f6ac512fc889eab7caaa44886e8d69292fa6483614b78c554c23318a3d8b1a76e0e5f97671450885f3f78237b  tuned-performance.conf
+f84e00a948864851160abe5242fec7b6add629c93faba2f98993f2a52f1599514c04c3d289d94bf793f9b9d903c19beae1e09d8b2f91a411cac5cabccfe4b2dd  tuned-performance-battery.conf
+55bc7fae3d688398e08ba536d1b0dd5c402174f4a330ffd3fc3118bc16193f182fbd4c5ad4a5f198a0a5c4387d3ff4d4678b146daac385113af20de0ede83997  tuned-powersave.conf
+7cf60172d4fdbddd8f577b333ca381b3cc048c7ade836fb7eba3236ea6cac34e046342ee5d3417209a7f07e0f15b2c4c21f0beaa4d249322280f45fa6adb8b13  mocha-powercap.sh
+03de9d6a6106b66ab8ebdc4f65900185c3b0266f8b9e72b3568488f6529efffe459f6af88d0bc7c794d90dd37abe3a19e2c0cb6dafd162e855d1df558f5abacd  mocha-powercap.service
+a575e2f3b848b29076c318407e6c1cf22c8797f8712a20d21399062366a61db1dfe0eea6df3bd32d5b92fc0978810d1431d1950c455d38a6511b111711a29148  mocha-charger.py
+4ab638ff0967a42140bb55b3adb3b76116d8746f32d0588855ce40f7130589251dad9a627b20f8e63b5f8a2c80cf0092b50c35c4b2941ce6a5ca9a6c7aa41350  mocha-charger.service
+8e1f02b68af3b4038271fd761f98e9e4e3cb18e4053df220af4e9600cda3c98766749e180b20b9a10f5e786476b7c80ce032dc9d8463ef092ed34b7226274645  mocha-novbuswake.sh
+cf5bf451a8f98bcb738d22c80fcb732516c8d2fd0adc834a52a659570ccfbe015b5a7e01895533bbb3bef005c6ce8dd96b6716c6b8076cc35f3923b58ac831e0  power.conf
+0a5fedb56964b39c31ae39e1bec944de18c66b2f0646dda8637cf50ce437ac31f5bccb8078a4e46d9191807d03328f08bea8a83eb29149bbdad65bc302399c0e  mocha-btaddr.sh
+e5d89680de87b15a4ac5cde9f5609f3661a529a477183d3c22cebfe0c43ab608c15e8c32441b9a132f4bcafbc2ef51d248e2332f159199fdbd14af14926cd5a5  mocha-btaddr.service
+f9af1b6d938aeacde5751aae29c43a2dbef8a977eecdaaf9b3612e28df91a95d05bbf17423bba448e573851e9ff6b71182a04b1723b039a416e379b50084d07f  mocha-fm
+20393a47e2e7f15ca89c6095f40df40f2b247e1c4396613ccae5db53f2b2c1b0f52612332a120ca1466d6a945686f734f4346ae19ee109c2b9e4813c0d7740ea  50-milux-tuned.rules
+02a94432271022ac587a7a951d1443d47b9d0fad011d6df72300b51af9e46bb6258bba9cabcc17a05e3016daf03c4b69d38eb488cd029fa766baeef92bdf1c43  milux-os-release
+de085d172438c23fa9a751df6add9b39a7b298aa36d787cceb6fc0bba7b3096931f28115f90352ac6b21dd3e4bf7128fca56e4ab6299d1e082bad27b5c6cfa59  milux-issue
+7945533fef83d1242c8bb1398d4b4337b0dc43df3d2cb968e76160cbbe89fdd2850de475a1f90e864af6209afe3a2f641bf4987102a724fa7e8a6f4904809678  milux-motd
+542e598c6ee132ef8ca533c901b1b56b655b001e9cecc53d6df89a239161ae9c7e514e4c3bf354e3c7ad284fec428e63f45534f82b5fd7b0d8e7dfc801350797  mocha-fm-rds
+da91c862852912afbb1e1144391d5dcd27fb0594325b4a6d90b123625f781c6298195566d194bdd5203fab020f4db5953bb9a0cf89d4901380776b8182830c17  mocha-fm.sleep
+f30afb62cffb7db58af7cd3e59b2ed40140e4e2f508d58279676d79cfd5996fba09e357afdcbc06aa0c34b0d5edcd44bef9e9c9f2ccafba81804874d52687162  mocha-top
+77af24199cb19f287f625f6704d9bb5e4ff890874b9048454254d1312b2f48d2b2e84cf282d46fc7ac100b97fa133ab6359e02a900a98b609378b7e6fe471fd8  90-mocha-pulse.conf
+7a2a7df99bbefc2b5524d610abaa77990c1c872723b1c18bbec1a0300e9f5dcfbd9330e7fca049916133f3eaeee137e5b04c7c0bc718cfd6cbeaeb81c30261d7  mocha-charge.plymouth
+e88b857367cd1011f77dc65c999f15120b79aaa94f81902c55fb275ce466433886475ec5645b8a453af9d66a7c459f806e51fc02c878050a39848a426464a03b  mocha-charge.script
+eec26106fe9ed5100a2c1b22fc80505111788c2a748cbf9a941884408b9f2dd5fc592e2a3e343678437b6223ed4e873cb9fffb7a14d39bec750282a4500a13a7  battery.png
+0f9dead02565779b3c2dab81dadc717b09ff93078f464321db199670608cbaf95ad72e2bc33158f262712d96431fce6430de05c171d4aad892324dd632d5b82b  bolt.png
+3218b01185362f8fd294a12b7c63aade251c3e6171eaf7d53a81ebeb7d16a2448a62df070e4af590e4bf9a2c75357241090cfc29f2e819cf00bf66d60b21206f  bar-green.png
+cc87247be111a44c5d60fcc45693249a8713754cff6c5fea11a74d164d68f5c056af5cc404b64057a73a54943d3928ce2f88c6ae1771a84181b049584ca96af0  bar-orange.png
+7ff2048d32b4ec3fdcb3cf5e2b2b84ce58650a6c662bd441ff45b6e4056d6965611134c3f7a1bdde4f213b52e6ee3d5940e77125ae680ec10a6887384718a4af  bar-red.png
+ebf2e78896722cc803521b2d1e0d9f6064db1200918527a1abb4c08ec048287c9bef101883fa3eda93e804e5425586a8d441834cc148e01a8a3444699723776f  bar-pulse.png
+19de9a780c09a7e6131c1eaf524a98e2939bcfb721986cc2af15c5a00f667e686ce422d8de9758a2a4133281a99e9def3f2ab6f977c8a83a3f0bf9fc052ee2cb  splash.bmp
+3ec8e3d8f63fdfbf673caa63724cb5c7b0701e6b527dc4b2be3d13417b3206e21eff744ff2226505912c84e49e55eff8b944862b685fa7c1d02b78c3e77336e0  90-mocha-usb-moded-notify.conf
+92d08cd06a704c1269381710bd0aa7f4ffe4d88d3d64d37f6468575e18ae2517afe39b9fee77c40e844776860a71679d03c15cf6987cd9472145713265d9ce6d  90-mocha-cellbroadcastd.conf
+9a9b80f11bcfb5f99bd058f1a9fb2a6b98edd0851cc7dc72bc8c3d4d99c28edb2a4a511eb4ffd367493ddc6d70ce84fece521a49cfb97c4521edf381d5a05c15  90-mocha-fbd-alert-slider.conf
+747245b6e2f644c7c3ad0b3229809cc1c3ad048ab424aa03675fd17aea11ce26f31ab110f6fdd75b434123dfef770d69aa680472a52772212a20d3d613c2bb27  90-mocha-nouveau.conf
+df94c88f020e5adb5ce5fd26a7ce41125d49826ecec672a91c30b15549d3855eedc1264d597774333f291a4cc8ef64d8156efa8638cc718d9cec8ed2d8c45ffc  Xiaomi-Mi-Pad-RT5671.conf
+062fc8df2568f8341668e502d4e77aca51a180864d7be08215a8064794737fa4be228a2e927bc9bc6f844aad0078db9387db8cd194cf50bfe902958330ffd3fa  Xiaomi-Mi-Pad-HiFi.conf
+64521fad7ddfd0603866d9c5782cf9054400f5e69daf28a4a64198fb3a5f3480169aa12262152e319ef11fe274b62574180551cc6d388988574361d7657558d1  91-mocha-card-profile.pa
+37560432c310e798f997a6b612b6371661f2ad276788fc311f3dac1010c8c09a3fc7e56cf87a738d914d71de4accee15eff02a4636ffa5082f0ff6d52b186df4  milux-autobrightness
+ff802a2224044c834ebc139b1c44867bdd7cef4eb5e038d6ceb38fcf7f547abbf05b39260d10c6ba1874e02036a39b5019cf5596eee8ae51a811de447ca6fd97  milux-autobrightness.service
+23362a93ed5a01b5b6d135fc244afee979332058a89531fcd63adb6d7e5ee3abda42f394d8572ce495d285f2ab122e90b6ccf68c78f9e3d902bf0b462a6175e0  milux-autobrightness.conf
+bdecfba6d390951dba9ce5514de1fcd355ef37806fe78008af2e352b26c722129bd00d134e6a8d4d86c72bb9cb096f8e3563841b897553680d10cd71d8b3ef81  90-mocha-light-sensor.rules
+30d505d5424863816e02f00d122c31344e911d9067f900dda25f9c633f7cde6e0b74f8e63a845e26d2df5492ce10f9a43d960748357408de8939cd4020a899ad  90-device-xiaomi-mocha-user.preset
+"

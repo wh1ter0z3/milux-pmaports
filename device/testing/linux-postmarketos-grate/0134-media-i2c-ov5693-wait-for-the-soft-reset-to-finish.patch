@@ -1,0 +1,42 @@
+From 479bc023cb89abf06670974b99f45cee113b6a53 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 04:54:31 +0000
+Subject: [PATCH] media: i2c: ov5693: wait for the soft reset to finish
+
+ov5693_sensor_init() writes the global register table immediately after
+setting the soft-reset bit. On a cold power-up of the Mi Pad 1 front
+camera a write part-way through the table was NACKed once
+("Error writing reg 0x5847: -121"). Wait 10 ms after the reset before
+programming the sensor, as the working mocha bring-up driver by
+Pisces-Moze does. This only adds latency to runtime resume.
+
+---
+ drivers/media/i2c/ov5693.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ov5693.c b/drivers/media/i2c/ov5693.c
+index 8cddc5212..fb4977d7e 100644
+--- a/drivers/media/i2c/ov5693.c
++++ b/drivers/media/i2c/ov5693.c
+@@ -656,8 +656,17 @@ static int ov5693_sw_reset(struct ov5693_device *ov5693)
+ 	int ret = 0;
+ 
+ 	cci_write(ov5693->regmap, OV5693_SW_RESET_REG, OV5693_SW_RESET, &ret);
++	if (ret)
++		return ret;
+ 
+-	return ret;
++	/*
++	 * Let the soft reset finish before the register table is written;
++	 * programming straight away occasionally gets a write NACKed
++	 * part-way through the table on a cold power-up.
++	 */
++	usleep_range(10000, 12000);
++
++	return 0;
+ }
+ 
+ static int ov5693_sensor_init(struct ov5693_device *ov5693)
+-- 
+2.34.1
+

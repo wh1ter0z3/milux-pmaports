@@ -1,0 +1,31 @@
+From c39a56d2ee7f6e372873cfc111f74c5e44e6337f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 12 Dec 2026 06:03:03 +0000
+Subject: [PATCH 46/50] Bluetooth: hci_bcm: drive RTS on open for the BCM4354
+
+On the Xiaomi Mi Pad (Tegra124, BCM4354 on a Tegra high-speed UART) the
+controller answers HCI Reset but then times out reading its local version
+(-110): it samples CTS_N, the host's RTS, while it powers up and stays in its
+ROM recovery mode if it sees it asserted. Drive RTS through the power-on
+sequence like the BCM43430 does (diagnosed and tested by the Pisces-Moze
+mocha port: version read, patchram download, scan, A2DP and BLE work).
+
+---
+ drivers/bluetooth/hci_bcm.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
+index 9472ca413..470c43547 100644
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -1567,6 +1567,7 @@ static void bcm_serdev_remove(struct serdev_device *serdev)
+ #ifdef CONFIG_OF
+ static struct bcm_device_data bcm4354_device_data = {
+ 	.no_early_set_baudrate = true,
++	.drive_rts_on_open = true,
+ };
+ 
+ static struct bcm_device_data bcm43438_device_data = {
+-- 
+2.34.1
+

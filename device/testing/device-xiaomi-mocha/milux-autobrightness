@@ -1,0 +1,271 @@
+#!/usr/bin/python3
+# milux-autobrightness: automatic backlight from the ambient light sensor (ISL29035), with the stock Mi Pad curve.
+# Runs as the user (systemd user unit milux-autobrightness.service; the video group may write the backlight).
+#
+# Stock (LineageOS config, X/display/disp/dumpsys_display.txt): lux -> level 0-255
+#   0:0 3:10 6:21 12:37 19:46 25:62 50:84 100:93 150:109 320:125 480:162 960:196 1240:250 1520:255,
+#   interpolated; brightening needs the light above +10 % for 2 s, darkening below -20 % for 4 s; the level moves
+#   at 0.23 of full scale per second. Levels are scaled from 0-255 to the backlight's max_brightness and never go
+#   below the floor (milux-backlight-floor's 60) unless the user set a lower level by hand.
+#
+# Manual changes (quick panel, Settings, brightnessctl) are not fought: a level the daemon did not write becomes an
+# offset to the curve for this login session ($XDG_RUNTIME_DIR/milux-autobrightness.offset); turning the toggle
+# off and on again clears it.
+# The sensor is read once a second only while the screen is on and auto is enabled; with the screen off (backlight
+# 0, milux-backlight off) or auto disabled the daemon sleeps in poll() on the backlight's actual_brightness and the
+# config directory (inotify): no timer at all.
+#
+# Config: ~/.config/milux/autobrightness ("on" or "off", written by Settings > Display) overrides
+#         /etc/milux/autobrightness.conf (enabled=1, floor=60, interval=1.0).
+import ctypes, fcntl, glob, os, select, struct, sys, time
+
+CURVE = [(0, 0), (3, 10), (6, 21), (12, 37), (19, 46), (25, 62), (50, 84), (100, 93), (150, 109), (320, 125),
+         (480, 162), (960, 196), (1240, 250), (1520, 255)]
+BRIGHTEN, DARKEN = 0.10, 0.20          # hysteresis (fraction of the current ambient lux)
+BRIGHTEN_S, DARKEN_S = 2.0, 4.0        # debounce
+RAMP = 0.23 * 255                      # levels per second
+HOLD_S = 3.0                           # after a manual change, leave the backlight alone this long
+SYSCONF = '/etc/milux/autobrightness.conf'
+HOME = os.path.expanduser('~')
+CONFDIR = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(HOME, '.config'), 'milux')
+USERCONF = os.path.join(CONFDIR, 'autobrightness')
+RUNDIR = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
+OFFSET_FILE = os.path.join(RUNDIR, 'milux-autobrightness.offset')
+LOCK_FILE = os.path.join(RUNDIR, 'milux-backlight.lock')     # shared with milux-backlight (screen off/on)
+DEBUG = '-d' in sys.argv
+
+
+def log(*a):
+    if DEBUG:
+        print(time.strftime('%H:%M:%S'), *a, file=sys.stderr, flush=True)
+
+
+def curve(lux):
+    if lux <= CURVE[0][0]:
+        return float(CURVE[0][1])
+    for (x0, y0), (x1, y1) in zip(CURVE, CURVE[1:]):
+        if lux <= x1:
+            return y0 + (y1 - y0) * (lux - x0) / (x1 - x0)
+    return float(CURVE[-1][1])
+
+
+def read_int(p, d=None):
+    try:
+        with open(p) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return d
+
+
+def config():
+    c = {'enabled': '1', 'floor': '60', 'interval': '1.0'}
+    try:
+        for l in open(SYSCONF):
+            l = l.split('#', 1)[0].strip()
+            if '=' in l:
+                k, v = l.split('=', 1)
+                c[k.strip()] = v.strip()
+    except OSError:
+        pass
+    try:
+        u = open(USERCONF).read().strip().lower()
+        if u in ('on', 'off', '1', '0'):
+            c['enabled'] = '1' if u in ('on', '1') else '0'
+    except OSError:
+        pass
+    return c['enabled'] == '1', int(c['floor']), max(0.25, float(c['interval']))
+
+
+class Inotify:
+    """inotify on the config directory (ctypes: no extra packages)."""
+    def __init__(self, path):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        os.makedirs(path, exist_ok=True)
+        # IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE
+        self.libc.inotify_add_watch(self.fd, path.encode(), 0x8 | 0x80 | 0x200 | 0x100)
+
+    def drain(self):
+        try:
+            while os.read(self.fd, 4096):
+                pass
+        except BlockingIOError:
+            pass
+
+
+def find_backlight():
+    for d in sorted(glob.glob('/sys/class/backlight/*')):
+        if read_int(d + '/max_brightness', 0) > 0:
+            return d
+    return None
+
+
+def find_sensor():
+    for d in sorted(glob.glob('/sys/bus/iio/devices/iio:device*')):
+        for n in ('in_illuminance0_input', 'in_illuminance_input'):
+            if os.path.exists(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return None
+
+
+def read_lux(p):
+    try:
+        with open(p) as f:
+            return max(0.0, float(f.read().strip()))
+    except (OSError, ValueError):
+        return None
+
+
+class Backlight:
+    def __init__(self, d):
+        self.path = d + '/brightness'
+        self.max = read_int(d + '/max_brightness')
+        self.actual = open(d + '/actual_brightness', 'rb', buffering=0)   # sysfs_notify()ed on every change
+        self.written = None
+
+    def get(self):
+        return read_int(self.path, 0)
+
+    def set(self, raw):
+        """Write unless the screen went off meanwhile (milux-backlight takes the same lock to write 0)."""
+        raw = max(1, min(self.max, int(round(raw))))
+        try:
+            lk = open(LOCK_FILE, 'a')
+        except OSError:
+            lk = None
+        try:
+            if lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+            if self.get() == 0:
+                return False
+            with open(self.path, 'w') as f:
+                f.write(str(raw))
+            self.written = raw
+            return True
+        except OSError as e:
+            log('write failed', e)
+            return False
+        finally:
+            if lk:
+                lk.close()
+
+
+def load_offset():
+    try:
+        o, m = open(OFFSET_FILE).read().split()
+        return float(o), int(m)
+    except (OSError, ValueError):
+        return 0.0, None
+
+
+def save_offset(o, m):
+    try:
+        with open(OFFSET_FILE, 'w') as f:
+            f.write('%.1f %d\n' % (o, m if m is not None else -1))
+    except OSError:
+        pass
+
+
+def main():
+    bdir, sensor = find_backlight(), find_sensor()
+    if not bdir or not sensor:
+        print('milux-autobrightness: no backlight or no light sensor', file=sys.stderr)
+        return 1
+    bl = Backlight(bdir)
+    ino = Inotify(CONFDIR)
+    to_raw = bl.max / 255.0
+    enabled, floor, interval = config()
+    offset, manual = load_offset()
+    if manual is not None and manual < 0:
+        manual = None
+    samples = []            # (t, lux)
+    ambient = None
+    level = None            # current level (0-255 scale, float) while ramping
+    hold_until = 0.0
+    last_seen = bl.get()
+    last_sample = 0.0
+    next_step = 0.0         # ramp steps every 50 ms (our own writes wake poll() at once too)
+    poller = select.poll()
+    poller.register(bl.actual, select.POLLPRI | select.POLLERR)
+    poller.register(ino.fd, select.POLLIN)
+    bl.actual.read()
+    log('start', bdir, sensor, 'enabled', enabled, 'floor', floor, 'offset', offset)
+
+    while True:
+        now = time.monotonic()
+        cur = bl.get()
+        screen_on = cur > 0
+        # someone else changed the backlight: screen off/on (0 <-> x) or a manual level
+        if cur != last_seen:
+            if last_seen > 0 and cur > 0 and cur != bl.written and enabled and ambient is not None:
+                offset = cur / to_raw - curve(ambient)
+                manual = cur
+                save_offset(offset, manual)
+                hold_until = now + HOLD_S
+                log('manual', cur, '-> offset %.1f' % offset)
+            if cur > 0 and last_seen == 0:
+                samples, ambient = [], None     # screen on: fresh ambient reading, ramp from the restored level
+                log('screen on', cur)
+            elif cur == 0:
+                log('screen off')
+            level = cur / to_raw if cur > 0 else None
+            last_seen = cur
+
+        timeout = None
+        if enabled and screen_on:
+            if now - last_sample >= interval or not samples:
+                lux = read_lux(sensor)
+                last_sample = now
+                if lux is not None:
+                    samples.append((now, lux))
+                    samples = [s for s in samples if now - s[0] <= DARKEN_S + interval]
+                    if ambient is None:
+                        ambient = lux
+                        log('ambient', ambient)
+                    else:
+                        recent_b = [l for t, l in samples if now - t <= BRIGHTEN_S]
+                        recent_d = [l for t, l in samples if now - t <= DARKEN_S]
+                        span_b = samples[-1][0] - samples[0][0] >= BRIGHTEN_S - interval / 2
+                        span_d = samples[-1][0] - samples[0][0] >= DARKEN_S - interval / 2
+                        if span_b and min(recent_b) > ambient * (1 + BRIGHTEN) + 0.5:
+                            ambient = sum(recent_b) / len(recent_b)
+                            log('brighter', '%.1f' % ambient)
+                        elif span_d and max(recent_d) < ambient * (1 - DARKEN) - 0.5:
+                            ambient = sum(recent_d) / len(recent_d)
+                            log('darker', '%.1f' % ambient)
+            if ambient is not None and now >= hold_until:
+                fl = floor if manual is None else min(floor, manual / to_raw)
+                target = max(1.0, fl, min(255.0, curve(ambient) + offset))
+                if level is None:
+                    level = cur / to_raw
+                if abs(target - level) >= 0.5 / to_raw:
+                    if now >= next_step:
+                        step = RAMP * 0.05
+                        level = target if abs(target - level) <= step else level + (step if target > level else -step)
+                        raw = int(round(level * to_raw))
+                        if raw != cur and bl.set(raw):
+                            last_seen = raw
+                        next_step = now + 0.05
+                    timeout = max(1, int((next_step - time.monotonic()) * 1000))
+            if timeout is None:
+                timeout = max(10, int((last_sample + interval - time.monotonic()) * 1000))
+            if now < hold_until:
+                timeout = min(timeout, max(10, int((hold_until - now) * 1000)))
+
+        for fd, ev in poller.poll(timeout):
+            if fd == ino.fd:
+                ino.drain()
+                was = enabled
+                enabled, floor, interval = config()
+                if enabled and not was:
+                    offset, manual = 0.0, None
+                    save_offset(offset, manual)
+                    samples, ambient, level = [], None, None
+                log('config: enabled', enabled, 'floor', floor)
+            else:
+                bl.actual.seek(0)
+                bl.actual.read()
+
+
+if __name__ == '__main__':
+    sys.exit(main() or 0)

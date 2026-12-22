@@ -1,0 +1,30 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+pkgname=milux-video
+pkgver=0.1
+pkgrel=2
+pkgdesc="MiLux hardware video playback: Tegra VDE NB12 frames to GL (nb12glconvert) and the vplay player"
+url="https://postmarketos.org"
+arch="armv7"
+license="LGPL-2.1-or-later"
+# gst-plugins-bad r10+: v4l2codecs knows NB12; gst-play-1.0 and glimagesink are in -base
+depends="gst-plugins-bad>=1.28.9-r10 gst-plugins-base"
+makedepends="gst-plugins-base-dev"
+options="!check"
+source="gstnb12glconvert.c vplay"
+builddir="$srcdir"
+
+build() {
+	# shellcheck disable=SC2046
+	${CC:-cc} $CFLAGS -Wall -shared -fPIC -o libgstnb12gl.so gstnb12glconvert.c \
+		$(pkg-config --cflags --libs gstreamer-gl-1.0 gstreamer-allocators-1.0 gstreamer-video-1.0) \
+		$LDFLAGS
+}
+
+package() {
+	install -Dm644 libgstnb12gl.so "$pkgdir"/usr/lib/gstreamer-1.0/libgstnb12gl.so
+	install -Dm755 vplay "$pkgdir"/usr/bin/vplay
+}
+sha512sums="
+1a0228db9383f79c1a57ac090650abbc3315edbf89b6e4bae21b7d48437cacf8c73da4ad74aa738243e041373b75348e4bcba99ed61def45a66a796aeaa1dcf8  gstnb12glconvert.c
+b0ebed2822c60e0b60c4fa9787349307e4617c3d84b6920f6a6ddababedf784d2296859c59b829eff477ed026dc4db0f10c0b32e3d0e00b65ab91c53aa012640  vplay
+"

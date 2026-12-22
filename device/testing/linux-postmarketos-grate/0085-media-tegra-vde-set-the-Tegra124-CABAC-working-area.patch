@@ -1,0 +1,85 @@
+From 262d9d9da516e78591a71d47daf02de1d3af22b2 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sun, 13 Dec 2026 18:50:07 +0000
+Subject: [PATCH 5/6] media: tegra-vde: set the Tegra124 CABAC working area
+
+CABAC streams 128 or more macroblocks wide (2048 pixels and up) decoded
+garbage from the second macroblock row on, with the failure point
+varying from frame to frame; CAVLC and narrower CABAC streams were fine.
+Whether it happened depended on what an earlier user had left in the
+register, which made the failure come and go between boots.
+
+NVIDIA's T124 firmware writes 0x1020, the internal SRAM address it also
+uses for BSEV 0x98/0x9C, to register 0 of a unit at VDE + 0x2E00 for
+every picture. Do the same. The unit is outside the register ranges the
+binding describes, so map it from the base of the decoder.
+
+---
+ drivers/media/platform/nvidia/tegra-vde/h264.c |  8 ++++++++
+ drivers/media/platform/nvidia/tegra-vde/vde.c  | 18 ++++++++++++++++++
+ drivers/media/platform/nvidia/tegra-vde/vde.h  |  1 +
+ 3 files changed, 27 insertions(+)
+
+diff --git a/drivers/media/platform/nvidia/tegra-vde/h264.c b/drivers/media/platform/nvidia/tegra-vde/h264.c
+index 1d5b5d141..e03dda98d 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/h264.c
++++ b/drivers/media/platform/nvidia/tegra-vde/h264.c
+@@ -478,6 +478,14 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
+ 		tegra_vde_writel(vde, 0x00001020, vde->bsev, 0x98);
+ 		tegra_vde_writel(vde, 0x00001020, vde->bsev, 0x9C);
+ 
++		/*
++		 * CABAC working area at the same SRAM address. Its reset value
++		 * only fits frames narrower than 128 macroblocks: wider CABAC
++		 * frames decode garbage from the second macroblock row on
++		 * unless this is set.
++		 */
++		tegra_vde_writel(vde, 0x00001020, vde->cabac, 0x00);
++
+ 		/* frames wider or taller than 128 macroblocks */
+ 		if (tegra124_large_frame(ctx)) {
+ 			tegra_vde_writel(vde, 3, vde->bsev, 0x28);
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.c b/drivers/media/platform/nvidia/tegra-vde/vde.c
+index cd3896f86..33479e903 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.c
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.c
+@@ -288,6 +288,24 @@ static int tegra_vde_probe(struct platform_device *pdev)
+ 	if (IS_ERR(vde->mbe))
+ 		return PTR_ERR(vde->mbe);
+ 
++	/*
++	 * Tegra124: a unit at VDE + 0x2E00, between the VDMA and FRAMEID
++	 * blocks, holds the internal SRAM address of the CABAC working area
++	 * in its register 0. It is not part of the "sxe".."frameid" register
++	 * ranges, so map it from the base of the decoder.
++	 */
++	if (vde->soc->supports_high_profile) {
++		struct resource *res;
++
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sxe");
++		if (!res)
++			return -EINVAL;
++
++		vde->cabac = devm_ioremap(dev, res->start + 0x2E00, 0x100);
++		if (!vde->cabac)
++			return -ENOMEM;
++	}
++
+ 	vde->ppe = devm_platform_ioremap_resource_byname(pdev, "ppe");
+ 	if (IS_ERR(vde->ppe))
+ 		return PTR_ERR(vde->ppe);
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.h b/drivers/media/platform/nvidia/tegra-vde/vde.h
+index 125cc0918..cec54c217 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.h
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.h
+@@ -118,6 +118,7 @@ struct tegra_vde {
+ 	void __iomem *ppb;
+ 	void __iomem *vdma;
+ 	void __iomem *frameid;
++	void __iomem *cabac;	/* Tegra124: unit at VDE + 0x2E00 */
+ 	struct device *dev;
+ 	struct semaphore lock;	/* the hardware; held across threads */
+ 	struct mutex map_lock;
+-- 
+2.34.1
+

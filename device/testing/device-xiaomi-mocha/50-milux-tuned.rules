@@ -1,0 +1,8 @@
+// MiLux: users in the wheel group may switch the power profile (tuned) without a password,
+// so the Settings app and quick settings can change it.
+polkit.addRule(function(action, subject) {
+	if ((action.id == "com.redhat.tuned.switch_profile" ||
+	     action.id == "com.redhat.tuned.auto_profile") &&
+	    subject.isInGroup("wheel") && subject.local && subject.active)
+		return polkit.Result.YES;
+});

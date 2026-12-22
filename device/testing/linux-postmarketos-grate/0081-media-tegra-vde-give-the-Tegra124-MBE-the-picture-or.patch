@@ -1,0 +1,114 @@
+From f7a7aff29f61a477273266c163d2f3334300b060 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sun, 13 Dec 2026 11:48:41 +0000
+Subject: [PATCH 1/6] media: tegra-vde: give the Tegra124 MBE the picture order
+ counts
+
+Implicit weighted bi-prediction (weighted_bipred_idc 2, the x264 default
+for B frames) and temporal direct prediction decoded with errors on
+Tegra124: B frames came out as if all POC distances were zero (plain
+averages instead of implicit weights, unscaled colocated motion vectors).
+
+The macroblock engine takes the POCs from a 0xD command followed by the
+top and bottom field POC of a frame id, which NVIDIA's T124 firmware
+sends for every DPB slot. Send it for the current frame and the
+references after the frame id setup, with the fields of the references
+marked as used for short-term reference.
+
+Tested against ffmpeg's software decode on mocha: x264 Main/High,
+CAVLC/CABAC, implicit and explicit weighted prediction, B-pyramid,
+spatial and temporal direct, 720p and 1080p, all bit-exact.
+
+---
+ .../media/platform/nvidia/tegra-vde/h264.c    | 42 +++++++++++++++++++
+ drivers/media/platform/nvidia/tegra-vde/vde.h |  2 +
+ 2 files changed, 44 insertions(+)
+
+diff --git a/drivers/media/platform/nvidia/tegra-vde/h264.c b/drivers/media/platform/nvidia/tegra-vde/h264.c
+index 8df01c89a..fab9759d1 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/h264.c
++++ b/drivers/media/platform/nvidia/tegra-vde/h264.c
+@@ -109,6 +109,41 @@ static int tegra_vde_setup_mbe_frame_idx(struct tegra_vde *vde,
+ 	return 0;
+ }
+ 
++/*
++ * Tegra124: give the MBE the picture order counts of the current frame and
++ * of the references. It needs them for implicit weighted bi-prediction and
++ * for temporal direct prediction and gets them from nowhere else; without
++ * them both decode as if the POC distances were zero.
++ *
++ * Command 0xD with bits 18 and 16 set is followed by the top and bottom
++ * field POC of the frame id; bits 22:21 and 20:19 mark the top and bottom
++ * field as used for short-term reference.
++ */
++static int tegra124_vde_setup_mbe_pocs(struct tegra_vde *vde,
++				       struct tegra_video_frame *frames,
++				       unsigned int frames_nb)
++{
++	unsigned int i;
++	u32 value;
++	int err;
++
++	for (i = 0; i < frames_nb; i++) {
++		value = 0xD0000000 | i << 23 | BIT(18) | BIT(16);
++		if (i)
++			value |= 1 << 21 | 1 << 19;
++
++		tegra_vde_writel(vde, value, vde->mbe, 0x80);
++		tegra_vde_writel(vde, frames[i].top_poc, vde->mbe, 0x80);
++		tegra_vde_writel(vde, frames[i].bottom_poc, vde->mbe, 0x80);
++
++		err = tegra_vde_wait_mbe(vde);
++		if (err)
++			return err;
++	}
++
++	return 0;
++}
++
+ static void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val)
+ {
+ 	tegra_vde_writel(vde, 0xA0000000 | (reg << 24) | (val & 0xFFFF),
+@@ -503,6 +538,9 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
+ 	err = tegra_vde_setup_mbe_frame_idx(vde,
+ 					    ctx->dpb_frames_nb - 1,
+ 					    ctx->pic_order_cnt_type == 0);
++	if (!err && vde->soc->supports_high_profile)
++		err = tegra124_vde_setup_mbe_pocs(vde, dpb_frames,
++						  ctx->dpb_frames_nb);
+ 	if (err) {
+ 		dev_err(dev, "MBE frames setup failed %d\n", err);
+ 		return err;
+@@ -807,11 +845,15 @@ static int tegra_vde_h264_setup_frame(struct tegra_ctx *ctx,
+ 
+ 	if (id == 0) {
+ 		frame_num = h->decode_params->frame_num;
++		vde->frames[id].top_poc = h->decode_params->top_field_order_cnt;
++		vde->frames[id].bottom_poc = h->decode_params->bottom_field_order_cnt;
+ 
+ 		if (h->decode_params->nal_ref_idc)
+ 			flags |= FLAG_REFERENCE;
+ 	} else {
+ 		frame_num = b->refs[ref_id].frame_num;
++		vde->frames[id].top_poc = b->refs[ref_id].top_field_order_cnt;
++		vde->frames[id].bottom_poc = b->refs[ref_id].bottom_field_order_cnt;
+ 	}
+ 
+ 	if (tb->b_frame)
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.h b/drivers/media/platform/nvidia/tegra-vde/vde.h
+index 2c2749c59..232c5e757 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.h
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.h
+@@ -69,6 +69,8 @@ struct tegra_video_frame {
+ 	dma_addr_t cr_addr;
+ 	dma_addr_t aux_addr;
+ 	u32 frame_num;
++	s32 top_poc;
++	s32 bottom_poc;
+ 	u32 flags;
+ 	u32 luma_atoms_pitch;
+ 	u32 chroma_atoms_pitch;
+-- 
+2.34.1
+

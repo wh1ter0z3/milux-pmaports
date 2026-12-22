@@ -1,0 +1,79 @@
+From e35c9b7e49e9cd93f973c5c9399b17a30d06443c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 08:19:21 +0000
+Subject: [PATCH 152/152] ARM: tegra: mocha: camera ISP test DT (front OV5693
+ through ISP-B)
+
+Test DT only, not for the packaged DTB: enable ISP-B in the VENC power
+domain with an EMC bandwidth path, add the ISP clocks and resets to the
+VENC power domain as NVIDIA's partition table does (L4T powergate-t12x.c:
+VENC = VI, ISP-A, ISP-B, CSI), put the ISP source
+clock on PLL_P at 204 MHz (it defaults to PLL_M like the VI) and point
+the VI at the ISP with nvidia,isp. The VI only uses it with
+tegra_video.isp=1.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 32 +++++++++++++++----
+ 1 file changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 248422235..a7f1b949b 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -140,6 +140,17 @@ dsib_out: endpoint {
+ 			};
+ 		};
+ 
++		/*
++		 * ISP test DT: ISP-B, the ISP the stock kernel uses for the front camera (VI channel 1).
++		 * In the VENC partition with the VI; its source clock "isp" is set up on the vi node.
++		 */
++		ispb: isp@54680000 {
++			power-domains = <&pd_venc>;
++			interconnects = <&mc TEGRA124_MC_ISPWAB &emc>;
++			interconnect-names = "write";
++			status = "okay";
++		};
++
+ 		/*
+ 		 * Camera capture (test DT only): VI2 with the CSI block at VI + 0x838. The front OV5693 is
+ 		 * one lane on CSI-E, which feeds pixel parser B and VI channel 1. VI and CSI sit in the
+@@ -150,10 +161,16 @@ dsib_out: endpoint {
+ 		vi@54080000 {
+ 			reg = <0x0 0x54080000 0x0 0x800>;
+ 			power-domains = <&pd_venc>;
+-			/* the VI clock defaults to PLL_M, which follows (and stops with) the EMC */
+-			assigned-clocks = <&tegra_car TEGRA124_CLK_VI>;
+-			assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>;
+-			assigned-clock-rates = <204000000>;
++			/*
++			 * The VI and ISP clocks default to PLL_M, which follows (and stops with) the
++			 * EMC. The ISP source is set here too: the VENC power domain enables it.
++			 */
++			assigned-clocks = <&tegra_car TEGRA124_CLK_VI>, <&tegra_car TEGRA124_CLK_ISP>;
++			assigned-clock-parents = <&tegra_car TEGRA124_CLK_PLL_P>,
++						 <&tegra_car TEGRA124_CLK_PLL_P>;
++			assigned-clock-rates = <204000000>, <204000000>;
++			/* ISP test: capture through ISP-B (tegra_video.isp=1) */
++			nvidia,isp = <&ispb>;
+ 			status = "okay";
+ 
+ 			#address-cells = <1>;
+@@ -1782,9 +1799,12 @@ pmc@7000e400 {
+ 
+ 		/* camera test DT: only VENC (VI + CSI) is handed to genpd */
+ 		powergates {
++			/* VENC: VI, ISP-A, ISP-B, as NVIDIA's partition table lists them */
+ 			pd_venc: venc {
+-				clocks = <&tegra_car TEGRA124_CLK_VI>;
+-				resets = <&tegra_car 20>;
++				clocks = <&tegra_car TEGRA124_CLK_VI>, <&tegra_car TEGRA124_CLK_ISP>,
++					 <&tegra_car TEGRA124_CLK_ISPB>;
++				resets = <&tegra_car 20>, <&tegra_car TEGRA124_CLK_ISP>,
++					 <&tegra_car TEGRA124_CLK_ISPB>;
+ 				#power-domain-cells = <0>;
+ 			};
+ 		};
+-- 
+2.34.1
+

@@ -1,0 +1,58 @@
+From c993f4144f00a61c27d7a17f2f37422e190f2f56 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 11 Dec 2026 00:35:33 +0000
+Subject: [PATCH] ARM: tegra: mocha: cap the CPU at 1.73 GHz from 88 C on
+ soctherm's CPU sensor
+
+With all four cores at 2.1 GHz the CPU sensor rises faster than the 85 C
+step-wise trip follows (100 MHz per 250 ms poll), and the hardware throttle at
+90 C took over: it cut the CPU clock by 85 %, the sensor fell 7 C at once, the
+throttle released and the cycle repeated every second or so, which step_wise
+read as cooling. Add a passive trip at 88 C that takes the CPU straight to
+1.73 GHz or below (cooling state 4 and up, released at 85 C), so the software
+caps act before the hardware throttle.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 3039eecbb..7f32354e7 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2953,6 +2953,16 @@ cpu_balanced_trip: cpu-balanced {
+ 			hysteresis = <2000>;
+ 			type = "passive";
+ 		};
++
++		/*
++		 * all four cores at 2.1 GHz heat this sensor faster than 100 MHz steps every 250 ms follow; the hardware
++		 * throttle at 90 C then chatters (cuts the clock by 85 %, the sensor drops 7 C at once, releases, again)
++		 */
++		cpu_hot_trip: cpu-hot {
++			temperature = <88000>;
++			hysteresis = <3000>;
++			type = "passive";
++		};
+ 	};
+ 
+ 	cooling-maps {
+@@ -2963,6 +2973,15 @@ map-cpu-balanced {
+ 					 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+ 					 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 		};
++
++		/* CPU <= 1.73 GHz (cpufreq cooling state 4 of 19) */
++		map-cpu-hot {
++			trip = <&cpu_hot_trip>;
++			cooling-device = <&cpu0 4 THERMAL_NO_LIMIT>,
++					 <&cpu1 4 THERMAL_NO_LIMIT>,
++					 <&cpu2 4 THERMAL_NO_LIMIT>,
++					 <&cpu3 4 THERMAL_NO_LIMIT>;
++		};
+ 	};
+ };
+ 
+-- 
+2.34.1
+

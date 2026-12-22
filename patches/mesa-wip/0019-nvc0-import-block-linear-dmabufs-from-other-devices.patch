@@ -1,0 +1,126 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nvc0: import block-linear dmabufs from other devices
+
+The Tegra video decoder writes its frames as 3-plane YUV420 in NVIDIA
+16Bx2 block-linear layout (DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D). Two
+things kept nouveau from sampling them:
+
+- query_dmabuf_modifiers / is_dmabuf_modifier_supported picked the kind
+  from the planar pipe format (IYUV, NV12...), which has none, so only
+  LINEAR was offered for YUV fourccs. Planar dmabufs are imported plane
+  by plane as R8 / R8G8 resources: use the first plane's format.
+
+- resource_from_handle ignored the modifier. A foreign dmabuf has no
+  nouveau tiling info (memtype 0), so it was sampled as pitch-linear.
+  Take the kind and block height from the modifier. The GPU page tables
+  keep the pitch kind; the TIC does the block-linear addressing, and with
+  a pitch kind the memory holds plain 16Bx2 GOBs as other engines write
+  them. Reject pitches the block-linear TIC cannot express.
+
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_resource.c b/src/gallium/drivers/nouveau/nvc0/nvc0_resource.c
+index 98339c0..9d87d6a 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_resource.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_resource.c
+@@ -4,6 +4,22 @@
+ #include "nvc0/nvc0_resource.h"
+ #include "nouveau_context.h"
+ #include "nouveau_screen.h"
++#include "util/format/u_format.h"
++#include "util/u_debug.h"
++
++/*
++ * Planar YUV dmabufs (e.g. from the Tegra video decoder) are imported one
++ * plane at a time as R8 / R8G8 resources, so they can use the storage types
++ * of their plane formats: take the kind from the first plane. The planar
++ * pipe formats themselves have no tiled kind and only ever offered LINEAR.
++ */
++static enum pipe_format
++nvc0_dmabuf_kind_format(enum pipe_format format)
++{
++   if (util_format_get_num_planes(format) > 1)
++      return util_format_get_plane_format(format, 0);
++   return format;
++}
+ 
+ 
+ static struct pipe_resource *
+@@ -48,7 +64,8 @@ nvc0_query_dmabuf_modifiers(struct pipe_screen *screen,
+ {
+    const int s = nouveau_screen(screen)->tegra_sector_layout ? 0 : 1;
+    const uint32_t uc_kind =
+-      nvc0_choose_tiled_storage_type(screen, format, 0, false);
++      nvc0_choose_tiled_storage_type(screen, nvc0_dmabuf_kind_format(format),
++                                     0, false);
+    const uint32_t num_uc = uc_kind ? 6 : 0; /* max block height = 32 GOBs */
+    const int num_supported = num_uc + 1; /* LINEAR is always supported */
+    const uint32_t kind_gen = nvc0_get_kind_generation(screen);
+@@ -88,7 +105,8 @@ nvc0_is_dmabuf_modifier_supported(struct pipe_screen *screen,
+ {
+    const int s = nouveau_screen(screen)->tegra_sector_layout ? 0 : 1;
+    const uint32_t uc_kind =
+-      nvc0_choose_tiled_storage_type(screen, format, 0, false);
++      nvc0_choose_tiled_storage_type(screen, nvc0_dmabuf_kind_format(format),
++                                     0, false);
+    const uint32_t num_uc = uc_kind ? 6 : 0; /* max block height = 32 GOBs */
+    const uint32_t kind_gen = nvc0_get_kind_generation(screen);
+    int i;
+@@ -112,6 +130,46 @@ nvc0_is_dmabuf_modifier_supported(struct pipe_screen *screen,
+    return false;
+ }
+ 
++/*
++ * A dmabuf exported by another device (e.g. the Tegra video decoder) comes
++ * without nouveau tiling information: the kernel maps it with the pitch kind
++ * and reports memtype 0, so it would be sampled as pitch-linear. Take the
++ * block-linear layout from the modifier instead. The GPU page tables keep the
++ * pitch kind: the TIC does the block-linear addressing, and with a pitch
++ * kind the memory holds plain 16Bx2 GOBs, which is what other engines write.
++ */
++static bool
++nvc0_miptree_apply_modifier(struct pipe_screen *screen,
++                            struct nv50_miptree *mt, uint64_t modifier)
++{
++   const struct pipe_resource *pt = &mt->base.base;
++   unsigned row;
++
++   if (modifier == DRM_FORMAT_MOD_INVALID || modifier == DRM_FORMAT_MOD_LINEAR)
++      return true;
++   if (mt->base.bo->config.nvc0.memtype)
++      return true; /* a nouveau BO: the kernel told us its layout */
++   if (!nvc0_is_dmabuf_modifier_supported(screen, modifier, pt->format, NULL)) {
++      debug_printf("%s: unsupported modifier 0x%016" PRIx64 "\n",
++                   __func__, modifier);
++      return false;
++   }
++
++   /* A block-linear TIC has no pitch: the GPU derives the row of GOBs from
++    * the width, so the exporter must not pad more than that. */
++   row = align(util_format_get_stride(pt->format, pt->width0), 64);
++   if (mt->level[0].pitch != row) {
++      debug_printf("%s: block-linear pitch %u, the GPU expects %u\n",
++                   __func__, mt->level[0].pitch, row);
++      return false;
++   }
++
++   mt->base.bo->config.nvc0.memtype = (modifier >> 12) & 0xff;
++   mt->base.bo->config.nvc0.tile_mode = (modifier & 0xf) << 4;
++   mt->level[0].tile_mode = mt->base.bo->config.nvc0.tile_mode;
++   return true;
++}
++
+ static struct pipe_resource *
+ nvc0_resource_from_handle(struct pipe_screen * screen,
+                           const struct pipe_resource *templ,
+@@ -123,6 +181,12 @@ nvc0_resource_from_handle(struct pipe_screen * screen,
+    } else {
+       struct pipe_resource *res = nv50_miptree_from_handle(screen,
+                                                            templ, whandle);
++      if (res &&
++          !nvc0_miptree_apply_modifier(screen, nv50_miptree(res),
++                                       whandle->modifier)) {
++         nv50_miptree_destroy(screen, res);
++         return NULL;
++      }
+       return res;
+    }
+ }

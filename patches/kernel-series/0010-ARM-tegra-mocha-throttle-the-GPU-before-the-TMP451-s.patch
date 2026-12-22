@@ -1,0 +1,98 @@
+From e6906a25e6826bf4238b68a1eac8bcabcdeda9bc Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 8 Dec 2026 18:51:35 +0000
+Subject: [PATCH 10/10] ARM: tegra: mocha: throttle the GPU before the TMP451
+ shutdown trip
+
+Under load at 852 MHz the GK20A heats the CPU diode that the TMP451 watches by
+more than 10 C/s, and that diode reads several degrees above soctherm. With a
+10 s polling interval and only CPU cooling maps, the zone hit its 95 C critical
+trip (orderly power-off) before any throttling.
+
+- make the GPU a cooling device (#cooling-cells; needs the gk20a devfreq
+  cooling registration)
+- tmp451-cpu: poll every 250 ms (100 ms when passive), step the GPU clock down
+  from 72 C and cap it at 396 MHz (cooling state 9) from 82 C
+- tmp451-skin: throttle the GPU together with the CPUs
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 38 +++++++++++++++++--
+ 1 file changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 5e2940d73..1402dcfe8 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -100,10 +100,11 @@ dsib_out: endpoint {
+ 		};
+ 	};
+ 
+-	gpu@57000000 {
++	gpu: gpu@57000000 {
+ 		/* chainloaded U-Boot runs non-secure and can't enable it for us after setting up the GPU's protected region */
+ 		status = "okay";
+ 		vdd-supply = <&vdd_gpu>;
++		#cooling-cells = <2>;
+ 	};
+ 
+ 	clock@60006000 {
+@@ -2755,18 +2756,37 @@ map-skip {
+ 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+ 							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+ 							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+-							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+ 
+ 		tmp451-cpu-thermal {
+-			polling-delay-passive = <1000>; /* milliseconds */
+-			polling-delay = <10000>; /* milliseconds */
++			/*
++			 * Under load at its top clocks the GK20A heats this diode by >10 C/s, and it reads hotter than
++			 * soctherm's sensors: poll it often and throttle the GPU well before the 95 C shutdown.
++			 */
++			polling-delay-passive = <100>; /* milliseconds */
++			polling-delay = <250>; /* milliseconds */
+ 
+ 			thermal-sensors = <&temp_sensor 1>;
+ 
+ 			trips {
++				gpu_warm_trip: gpu-warm {
++					/* step the GPU clock down from 72C */
++					temperature = <72000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				gpu_hot_trip: gpu-hot {
++					/* at 82C: GPU at 396 MHz or below at once */
++					temperature = <82000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
+ 				cpu_alert_trip: cpu-alert {
+ 					/* throttle at 85C until temperature drops to 84.5C */
+ 					temperature = <85000>;
+@@ -2783,6 +2803,16 @@ cpu-crit {
+ 			};
+ 
+ 			cooling-maps {
++				map-gpu-warm {
++					trip = <&gpu_warm_trip>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map-gpu-hot {
++					trip = <&gpu_hot_trip>;
++					cooling-device = <&gpu 9 THERMAL_NO_LIMIT>;
++				};
++
+ 				map-cpu {
+ 					trip = <&cpu_alert_trip>;
+ 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+-- 
+2.34.1
+

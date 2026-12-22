@@ -1,0 +1,65 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau: write-combined staging for buffer uploads on shared-memory GPUs
+
+Buffer uploads (vertex, index, constant data) write a cached GART staging buffer and copy it on the GPU. The
+kernel cleans the CPU caches only for buffers a submission references, and buffers read through their GPU
+address are not always referenced: on the Mi Pad 1 (Tegra K1) a 6 MiB vertex buffer uploaded right after a
+texture-heavy pass arrived with 64-byte runs of zeros (up to 17 % of a full-screen grid drawn wrong), and was
+right whenever the kernel happened to flush the whole CPU cache.
+
+On shared-memory GPUs, take write-only staging from a write-combined GART allocator, which needs no CPU cache
+maintenance (texture uploads already use write-combined staging).
+
+---
+--- a/src/gallium/drivers/nouveau/nouveau_screen.h	2026-12-09 08:23:56.236191780 +0000
++++ b/src/gallium/drivers/nouveau/nouveau_screen.h	2026-12-09 19:47:31.977589744 +0000
+@@ -50,6 +50,7 @@
+ 
+    struct nouveau_mman *mm_VRAM;
+    struct nouveau_mman *mm_GART;
++   struct nouveau_mman *mm_GART_wc; /* write-combined GART for CPU-written staging, shared-memory GPUs only */
+ 
+    int64_t cpu_gpu_time_delta;
+ 
+--- a/src/gallium/drivers/nouveau/nouveau_screen.c	2026-12-09 08:23:56.236191780 +0000
++++ b/src/gallium/drivers/nouveau/nouveau_screen.c	2026-12-09 19:47:31.977589744 +0000
+@@ -456,6 +456,10 @@
+                                        NOUVEAU_BO_GART | NOUVEAU_BO_MAP,
+                                        &mm_config);
+    screen->mm_VRAM = nouveau_mm_create(dev, NOUVEAU_BO_VRAM, &mm_config);
++   /* Shared-memory GPUs (Tegra): CPU-written staging goes to write-combined memory, see nouveau_transfer_staging() */
++   if (screen->is_uma && screen->drm->version >= 0x01000202)
++      screen->mm_GART_wc = nouveau_mm_create(dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP | NOUVEAU_BO_COHERENT,
++                                             &mm_config);
+ 
+    /* Shared-memory GPUs (Tegra) have no VRAM, but newer kernels place VRAM-domain buffers in system memory as
+     * GPU-private buffers the GPU L2 may cache (CPU-mapped buffers cannot be). Probe with a tiny allocation:
+@@ -488,6 +492,8 @@
+       os_munmap(screen->svm_cutout, screen->svm_cutout_size);
+ 
+    nouveau_mm_destroy(screen->mm_GART);
++   if (screen->mm_GART_wc)
++      nouveau_mm_destroy(screen->mm_GART_wc);
+    nouveau_mm_destroy(screen->mm_VRAM);
+ 
+    nouveau_pushbuf_destroy(&screen->pushbuf);
+--- a/src/gallium/drivers/nouveau/nouveau_buffer.c	2026-12-09 08:23:56.236191780 +0000
++++ b/src/gallium/drivers/nouveau/nouveau_buffer.c	2026-12-09 19:47:31.977589744 +0000
+@@ -164,8 +164,16 @@
+       if (tx->map)
+          tx->map += adj;
+    } else {
++      /* Write-only staging on shared-memory GPUs (Tegra): write-combined memory, which needs no CPU cache
++       * maintenance. The kernel only cleans the caches of buffers a submission references, and buffers that are
++       * read through their GPU address are not always referenced: vertex data copied from a cached staging
++       * buffer right after texture-heavy work arrived with 64-byte runs of zeros (lines still in the CPU cache).
++       */
++      struct nouveau_mman *mm = nv->screen->mm_GART;
++      if (permit_pb && nv->screen->mm_GART_wc)
++         mm = nv->screen->mm_GART_wc;
+       tx->mm =
+-         nouveau_mm_allocate(nv->screen->mm_GART, size, &tx->bo, &tx->offset);
++         nouveau_mm_allocate(mm, size, &tx->bo, &tx->offset);
+       if (tx->bo) {
+          tx->offset += adj;
+          if (!BO_MAP(nv->screen, tx->bo, 0, NULL))

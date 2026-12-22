@@ -1,0 +1,204 @@
+#!/bin/sh
+# mocha-fm: BCM4354 FM radio on the Xiaomi Mi Pad (root). The headphone cable is the antenna.
+#   mocha-fm on [MHz] [speaker|headset|none]   start (default: the last station or 98.3, speaker)
+#   mocha-fm path speaker|headset|none | tune MHz | next | prev | vol 0-255|up|down | rssi | scan | rds [secs]
+#   mocha-fm rec start|stop|status | off
+# Sequence as stock MIUI (com.broadcom.fm, miui-trace-20261215/audio/logcat_fm_session.txt): FM chip on, codec FM
+# path ("FM Switch"), tune, setAudioPath (2 headset / 1 speaker / 0 none), setFMVolume (default 170, perceptual 0-255 scale). The codec
+# mixer is saved at "on" and put back at "off", so the UCM (PulseAudio) routing is what it was before the radio.
+# Control: HCI vendor command 0xFC15 [reg, 0 write / 1 read, data]. Audio: FM I2S -> ALC5671 AIF4 -> DAC1, then
+# to the speakers (DAC1 -> mono DAC mix -> AIF2 -> TFA9890s) or the headphones (stereo DAC mix -> HPO).
+# Never send 0xFC6D (it hands the I2S pins to Bluetooth voice until the chip is power-cycled).
+set -e
+HCI=${HCI:-hci0}; RUN=/run/mocha-fm; mkdir -p $RUN 2>/dev/null || true   # read-only callers (status) may not create it
+# every 0xFC15 command holds hci.lock (also taken by mocha-fm-rds): replies all carry the same opcode, so two
+# concurrent hcitools could take each other's answers
+fm() { flock $RUN/hci.lock hcitool -i $HCI cmd 0x3f 0x15 "$@" 2>/dev/null | tail -1; }
+le16() { printf '0x%02x 0x%02x' $(($1 & 255)) $(($1 >> 8)); }
+khz() { echo "$1" | awk '{ printf "%d", ($1 < 200 ? $1 * 1000 : $1) + 0.5 }'; }
+rd() { set -- $(i2ctransfer -f -y 0 w1@0x1c $1 r2); printf '%d' $(( ($1 << 8) | $2 )); }
+wr() { i2ctransfer -f -y 0 w3@0x1c $1 $(( ($2 >> 8) & 255 )) $(( $2 & 255 )); }
+rmw() { wr $1 $(( ($(rd $1) & ~$2) | $3 )); }
+a() { amixer -q -c 0 cset name="$1" "$2"; }
+flags() { fm 0x12 0x01 0x02 >/dev/null; }    # reading the interrupt flags clears "tune done"; the next tune needs that
+tune() { flags; fm 0x0a 0x00 $(le16 $(( $(khz $1) - 64000 ))) >/dev/null; fm 0x09 0x00 0x01 >/dev/null
+        fm 0x02 0x00 0x02 >/dev/null; echo $1 > $RUN/freq; }    # flush the RDS FIFO (the old station's)
+rssi() { printf '%d\n' 0x$(fm 0x0f 0x01 0x01 | awk '{ print $NF }'); }
+
+# Hardware seek (Broadcom FM): step 0xfd = 100 kHz, normal method 0xfc/0xfe, band 0xfb = defaults (87.5-108),
+# 0x07 = direction | threshold, mask 0x10 = done|fail, 0x09 = 2; flags 0x12: bit0 done, bit1 fail.
+# Stock seekStationCombo: step 0.1 MHz, minSignalStrength 105 (written as the 0x07 threshold), direction 128 (up),
+# 20 s timeout; auto-scan = repeated seeks from the last station + 0.1 MHz. Stock asks scanMethod 1; our seeks use
+# method 0 (SCAN_METHOD=1 to try stock's) until that register value is verified on this chip.
+THR=${THR:-105}
+seek_setup() { fm 0xfd 0x00 0x64 0x00 >/dev/null; fm 0xfc 0x00 $(printf '0x%02x' ${SCAN_METHOD:-0}) >/dev/null; fm 0xfe 0x00 0x00 >/dev/null
+               fm 0xfb 0x00 0x00 0x00 0x00 0x00 >/dev/null; }
+seek() {    # seek DIR(0x80 up / 0 down) FROM_KHZ: prints "KHZ DBM" of the station found, nothing at the band end
+    fm 0x07 0x00 $(printf '0x%02x' $(($1 | THR))) >/dev/null
+    fm 0x0a 0x00 $(le16 $(( $2 + ($1 ? 100 : -100) - 64000 ))) >/dev/null
+    flags; fm 0x10 0x00 0x03 0x00 >/dev/null; fm 0x09 0x00 0x02 >/dev/null
+    i=0; f=0
+    while [ $i -lt 200 ]; do sleep 0.1; f=$((0x$(fm 0x12 0x01 0x02 | awk '{ print $(NF - 1) }'))); [ $((f & 3)) -ne 0 ] && break; i=$((i + 1)); done
+    set -- $(fm 0x0a 0x01 0x02 | awk '{ print $(NF - 1), $NF }') $2 $1; nk=$(( 0x$2 * 256 + 0x$1 + 64000 ))
+    r=$((0x$(fm 0x0f 0x01 0x01 | awk '{ print $NF }'))); [ $r -gt 127 ] && r=$((r - 256))
+    [ $((f & 2)) -ne 0 ] && return 0
+    if [ $4 = 128 ]; then [ $nk -le $3 ] || [ $nk -ge 107950 ] && return 0; else [ $nk -ge $3 ] || [ $nk -le 87550 ] && return 0; fi
+    echo "$nk $r"
+}
+seek_up() { seek 128 $1; }
+seek_down() { seek 0 $1; }
+
+gates() {   # the FM chain to both outputs, both off (stock: "FM Switch" then setAudioPath)
+    a "DAC L2 Mux" "IF1 DAC"; a "DAC R2 Mux" "IF1 DAC"
+    # the DAC1 mixer and stereo mix gates: off after a fresh install (rt5670 reset defaults), so set them here
+    a "DAC1 MIXL DAC1 Switch" on; a "DAC1 MIXR DAC1 Switch" on; a "DAC1 Playback Switch" on,on
+    a "Stereo DAC MIXL DAC L1 Switch" on; a "Stereo DAC MIXR DAC R1 Switch" on
+    a "Mono DAC MIXL DAC L1 Switch" on; a "Mono DAC MIXR DAC R1 Switch" on
+    a "Mono DAC MIXL DAC L2 Switch" off; a "Mono DAC MIXR DAC R2 Switch" off
+    a "Mono ADC L1 Mux" "Mono DAC MIXL"; a "Mono ADC R1 Mux" "Mono DAC MIXR"
+    a "Mono ADC MIXL ADC1 Switch" on; a "Mono ADC MIXR ADC1 Switch" on
+    a "IF2 ADC Mux" "IF_ADC2"
+    a "Speaker Left Amp Input" Left; a "Speaker Right Amp Input" Right
+    a "DAC MIXL Sto DAC Mix L Switch" on; a "DAC MIXR Sto DAC Mix R Switch" on
+    a "HPO MIX HPVOL Switch" off
+    a "Speakers Switch" off; a "HPO MIX DAC1 Switch" off
+}
+
+fmswitch() {    # the codec's FM input, by hand (no AIF4 widgets): after every mixer change, as DAPM writes these
+    rmw 0x61 0x0400 0x0400          # I2S4 power
+    rmw 0x29 0x0f00 0x0f00          # DAC1 from IF4
+    rmw 0x83 0x4400 0x0000          # no ASRC on IF4
+    [ $(rd 0xc2) = $((0x0d00)) ] || { wr 0xc1 0x8000; wr 0xc2 0x0d00; }   # FM pin setup (the r97 card does this)
+}
+
+path() {    # stock setAudioPath: speaker (1) | headset (2; also "headphones") | none (0)
+    case $1 in
+        speaker)    a "HPO MIX DAC1 Switch" off; a "Int Spk Switch" on; a "Speakers Switch" on
+                    # +4.5 dB into the speaker amps (their DSP limits peaks to protect the speakers)
+                    a "Mono ADC Capture Volume" ${SPK_GAIN:-59},${SPK_GAIN:-59} ;;
+        headset|headphones) a "Speakers Switch" off; a "HPO MIX DAC1 Switch" on ;;
+        none)       a "Speakers Switch" off; a "HPO MIX DAC1 Switch" off ;;
+        *)          echo "path: speaker, headset or none" >&2; return 1 ;;
+    esac
+    case $1 in headphones) echo headset ;; *) echo $1 ;; esac > $RUN/output
+    fmswitch
+}
+
+# Volume 0-255 is a perceptual level (the radio app and quick panel show it as a percentage):
+#   dB(v) = -3.52 * ((255 - v) / 85) ^ 2.42, 0 = mute
+# so 170 (the default) is stock's setFMVolume default (nvaudio_fm: amplitude 170/256 = -3.5 dB), 255 = 0 dB,
+# 128 = -9 dB, 64 = -25 dB, 25 = -39 dB, 1 = -50 dB: the dB per step grows toward the bottom, as in PulseAudio's
+# cubic volume. The chip's own volume (0xf8) does not touch its I2S output, so the level goes on the codec's DAC1
+# (FM only; 0.375 dB/step, 175 = 0 dB). $RUN/vol holds the level (read by mocha-radio, milux-home, volume keys).
+VOLCURVE='function vdb(v) { return v >= 255 ? 0 : -3.52 * exp(2.42 * log((255 - v) / 85)) }
+          function dbv(db) { if (db >= 0) return 255; v = 255 - 85 * exp(log(-db / 3.52) / 2.42)
+                             v = int(v + 0.5); return v < 1 ? 1 : v }'
+setvol() {
+    d=$(awk -v v=$1 "$VOLCURVE"'
+        BEGIN { if (v <= 0) { print 0; exit } d = 175 + vdb(v) / 0.375; if (d < 1) d = 1; printf "%d", d + 0.5 }')
+    a "DAC1 Playback Volume" $d,$d; echo $1 > $RUN/vol; : > $RUN/vol.pc
+}
+getvol() {  # the saved level; one saved on an older scale is converted once to the same loudness
+    v=$(cat $RUN/vol 2>/dev/null) || { echo ${VOL:-170}; return; }
+    if [ ! -f $RUN/vol.pc ]; then
+        # r89-r91: amplitude v/256 ($RUN/vol.amp); before: DAC1 linear in dB (v * 175 / 255 steps of 0.375 dB)
+        [ -f $RUN/vol.amp ] && sc=amp || sc=old
+        v=$(awk -v v=$v -v sc=$sc "$VOLCURVE"'
+            BEGIN { if (v <= 0) { print 0; exit }
+                    db = sc == "amp" ? 20 * log(v / 256) / log(10) : (v * 175 / 255 - 175) * 0.375
+                    print dbv(db) }')
+        rm -f $RUN/vol.amp; : > $RUN/vol.pc
+    fi
+    echo $v
+}
+
+hold() {    # keep the codec path powered with a silent stream (the codec driver has no AIF4 widgets yet)
+    [ -f $RUN/hold.pid ] && kill -0 $(cat $RUN/hold.pid) 2>/dev/null && return
+    # restart the stream when it dies (system suspend ends it); its own process group, so `off` stops both
+    setsid sh -c "while :; do aplay -q -D hw:0,0 -f S16_LE -r 48000 -c 2 -t raw /dev/zero; sleep 1; done" \
+        </dev/null >/dev/null 2>&1 & echo $! > $RUN/hold.pid
+    sleep 0.5
+}
+playing() { [ -f $RUN/hold.pid ] && kill -0 $(cat $RUN/hold.pid) 2>/dev/null; }
+
+case $1 in
+on)
+    F=${2:-$(cat $RUN/freq 2>/dev/null || echo 98.3)}; OUT=${3:-$(cat $RUN/output 2>/dev/null || echo speaker)}
+    hciconfig $HCI up
+    # enableFmNative: 0x00 = FM on | RDS on. Written once at power-up the RDS bit does not stick (reads back
+    # 0x01): again once up.
+    fm 0x00 0x00 0x03 >/dev/null; sleep 0.3; fm 0x00 0x00 0x03 >/dev/null
+    # RDS (not RBDS) + FIFO flush; FIFO waterline 64 tuples. RDS is polled (mocha-fm-rds reads FIFO reg 0x80), so
+    # the waterline interrupt (0x10 mask bit 9) stays off and the seek code keeps 0x10/0x12 to itself.
+    fm 0x02 0x00 0x02 >/dev/null; fm 0x14 0x00 0x40 >/dev/null; fm 0xfb 0x00 0x00 0x00 0x00 0x00 >/dev/null; fm 0x01 0x00 0x02 >/dev/null
+    fm 0x05 0x00 0x1d 0x00 >/dev/null; fm 0xfd 0x00 0x01 >/dev/null
+    fm 0xf8 0x00 0xff 0x00 >/dev/null
+    fm 0x4d 0x00 0x40 >/dev/null; fm 0x05 0x00 0x2d 0x00 >/dev/null
+    # the mixer as the desktop (UCM) left it, put back by "off" (not again when already playing: resume, output)
+    playing || alsactl -f $RUN/mixer.pre-fm store 0 2>/dev/null || true
+    # "FM Switch": the codec path, outputs off, kept powered by the silent stream
+    gates; hold; fmswitch
+    tune $F
+    path $OUT
+    setvol $(getvol)
+    echo "FM on $F MHz, RSSI $(rssi), $(cat $RUN/output), volume $(cat $RUN/vol)" ;;
+path) playing || { echo "FM is off" >&2; exit 1; }; path $2; cat $RUN/output ;;
+tune) tune $2; sleep 0.3; echo "$2 MHz RSSI $(rssi)" ;;
+vol)  # vol 0-255 | up | down (steps of 16, ~6 %); prints the new level, remembered in $RUN/vol
+    v=$(getvol)
+    case $2 in up) v=$((v + 16)) ;; down) v=$((v - 16)) ;; *) v=$2 ;; esac
+    [ $v -gt 255 ] && v=255; [ $v -lt 0 ] && v=0
+    setvol $v; echo $v ;;
+rec)        # rec start|stop|status: record the radio (codec loopback DAC MIX -> ADC -> IF1) to ~/Music/Radio as Opus
+    U=${SUDO_USER:-$(id -un)}; H=$(getent passwd "$U" | cut -d: -f6)
+    case $2 in
+    start)
+        [ -f $RUN/rec.pid ] && [ -d /proc/$(cat $RUN/rec.pid) ] && { echo "already recording $(cat $RUN/rec.file)"; exit 0; }
+        a "Stereo1 ADC 2 Mux" "DAC MIX"; a "Sto1 ADC MIXL ADC2 Switch" on; a "Sto1 ADC MIXR ADC2 Switch" on
+        a "Sto1 ADC MIXL ADC1 Switch" off; a "Sto1 ADC MIXR ADC1 Switch" off; a "IF1 ADC1 IN1 Mux" IF_ADC1
+        a "ADC Capture Switch" on,on
+        # the loopback taps the mix after the listening volume (DAC1, 0.375 dB/step, 175 = 0 dB): set the ADC
+        # digital gain (0.375 dB/step, 47 = 0 dB) to cancel that cut, so recordings are at the radio's own level
+        # and never clip; the previous gain (the mics use +23 dB) is put back at "rec stop"
+        amixer -c 0 cget name="ADC Capture Volume" | sed -n 's/.*: values=\([0-9]*\).*/\1/p' > $RUN/rec.adcvol
+        d=$(amixer -c 0 cget name="DAC1 Playback Volume" | sed -n 's/.*: values=\([0-9]*\).*/\1/p')
+        g=$(( 47 + 175 - ${d:-175} )); [ $g -gt 127 ] && g=127
+        a "ADC Capture Volume" $g,$g
+        d=$H/Music/Radio; mkdir -p "$d"; chown "$U" "$H/Music" "$d"
+        out="$d/$(date +%Y-%m-%d_%H%M)_$(cat $RUN/freq 2>/dev/null || echo fm)MHz.opus"
+        setsid sh -c "arecord -q -D hw:0,0 -f S16_LE -r 48000 -c 2 -t raw | su -s /bin/sh $U -c 'opusenc --quiet --raw --raw-rate 48000 --raw-chan 2 --bitrate 128 - \"$out\"'" </dev/null >/dev/null 2>&1 &
+        echo $! > $RUN/rec.pid; echo "$out" > $RUN/rec.file; echo "recording $out" ;;
+    stop)
+        [ -f $RUN/rec.pid ] || { echo "not recording"; exit 0; }
+        kill -- -$(cat $RUN/rec.pid) 2>/dev/null || true; rm -f $RUN/rec.pid
+        [ -s $RUN/rec.adcvol ] && a "ADC Capture Volume" "$(cat $RUN/rec.adcvol),$(cat $RUN/rec.adcvol)"; rm -f $RUN/rec.adcvol
+        # the microphones' capture chain (UCM HiFi) again
+        a "Stereo1 ADC 2 Mux" DMIC; a "Sto1 ADC MIXL ADC2 Switch" off; a "Sto1 ADC MIXR ADC2 Switch" off
+        a "Sto1 ADC MIXL ADC1 Switch" on; a "Sto1 ADC MIXR ADC1 Switch" on
+        echo "saved $(cat $RUN/rec.file)" ;;
+    *)  [ -f $RUN/rec.pid ] && [ -d /proc/$(cat $RUN/rec.pid) ] && echo "recording $(cat $RUN/rec.file)" || echo "not recording" ;;
+    esac ;;
+rssi) rssi ;;
+rds)  # rds [secs]: PS=<station name> / RT=<RadioText> of the current station (cached in $RUN/rds-<kHz>)
+    exec python3 /usr/libexec/mocha-fm-rds ${2:-4} ;;
+scan)       # repeated hardware seeks up the band (as stock's auto-scan); prints "MHz  dBm" per station found
+            # (MIN_DBM=-100 to list only stronger ones)
+    seek_setup; k=87400
+    while r=$(seek_up $k) && [ -n "$r" ]; do
+        set -- $r; [ $2 -ge ${MIN_DBM:--128} ] && printf '%.1f MHz  %d dBm\n' $(echo "$1" | awk '{ print $1 / 1000 }') $2; k=$1
+    done
+    [ -f $RUN/freq ] && tune $(cat $RUN/freq) ;;
+next|prev)  # seek to the next station up or down from the current one
+    seek_setup; cur=$(khz $(cat $RUN/freq 2>/dev/null || echo 98.3))
+    r=$(seek_$( [ $1 = next ] && echo up || echo down ) $cur) && [ -n "$r" ] && set -- $r && tune $(echo $1 | awk '{ print $1 / 1000 }') && echo "$(cat $RUN/freq) MHz  $2 dBm" ;;
+off)
+    # tolerate already-dead processes (set -e would stop here and skip the cleanup)
+    [ -f $RUN/rec.pid ] && { kill -- -$(cat $RUN/rec.pid) 2>/dev/null || true; rm -f $RUN/rec.pid; }
+    [ -f $RUN/hold.pid ] && { kill -- -$(cat $RUN/hold.pid) 2>/dev/null || true; }; rm -f $RUN/hold.pid
+    rmw 0x29 0x0f00 0x0000; rmw 0x61 0x0400 0x0000
+    fm 0x00 0x00 0x00 >/dev/null
+    # stock leaves DAC1 on IF4 and the FM gates set; here the desktop's (UCM) mixer comes back as it was
+    if [ -f $RUN/mixer.pre-fm ]; then alsactl -f $RUN/mixer.pre-fm restore 0 >/dev/null 2>&1 || true; rm -f $RUN/mixer.pre-fm; fi
+    echo "FM off" ;;
+*) sed -n '2,5p' $0; exit 1 ;;
+esac

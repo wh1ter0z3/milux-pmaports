@@ -1,0 +1,47 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] tegra: don't hand sampler view references over to the GPU driver
+
+tegra_set_sampler_views() still moved one private reference of each view
+over to the GPU driver on every bind, as needed by the old take_ownership
+interface. Drivers now take their own references (nvc0 does
+pipe_sampler_view_reference() on bind), so each bind leaked a reference:
+no sampler view, and therefore no texture that was ever sampled, was freed
+again. A compositor leaked every client buffer and every shm upload texture
+it displayed (on a Mi Pad 1 running phoc: ~9 MB per software window and
+~28 MB per GL window, for every app ever opened).
+
+---
+diff --git a/src/gallium/drivers/tegra/tegra_context.c b/src/gallium/drivers/tegra/tegra_context.c
+--- a/src/gallium/drivers/tegra/tegra_context.c
++++ b/src/gallium/drivers/tegra/tegra_context.c
+@@ -564,22 +564,17 @@ tegra_set_sampler_views(struct pipe_context *pcontext, mesa_shader_stage shader,
+ {
+    struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+    struct tegra_context *context = to_tegra_context(pcontext);
+-   struct tegra_sampler_view *view;
+    unsigned i;
+ 
+-   for (i = 0; i < num_views; i++) {
+-      /* adjust private reference count */
+-      view = to_tegra_sampler_view(pviews[i]);
+-      if (view) {
+-         view->refcount--;
+-         if (!view->refcount) {
+-            view->refcount = 100000000;
+-            p_atomic_add(&view->gpu->reference.count, view->refcount);
+-         }
+-      }
+-
++   /*
++    * The GPU driver takes its own references to the views it binds, so the
++    * private reference count must not be touched here: handing one of its
++    * references over to the GPU driver on every bind (as for the old
++    * take_ownership interface) leaked a reference per bind, and with it the
++    * view and its texture.
++    */
++   for (i = 0; i < num_views; i++)
+       views[i] = tegra_sampler_view_unwrap(pviews[i]);
+-   }
+ 
+    context->gpu->set_sampler_views(context->gpu, shader, start_slot,
+                                    num_views, unbind_num_trailing_slots,

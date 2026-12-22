@@ -1,0 +1,135 @@
+From e5ab9be7aaa8620d586c61c65fbcdebc6398c214 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 04:54:31 +0000
+Subject: [PATCH] media: i2c: ov5693: add an optional afvdd supply
+
+Some OV5693 camera modules have an autofocus/VCM rail that must be
+powered whenever the sensor is. On the Xiaomi Mi Pad 1 (mocha) the
+front OV5693 stops answering on I2C (-EREMOTEIO on the chip ID read
+and on the soft reset) once the bootloader-enabled 2.7 V VCM rail
+(Palmas LDO7) has been switched off as unused; with that rail on, the
+sensor powers up and probes reliably. The vendor kernel also enables
+this rail ("afvdd") first in the front camera power-on sequence.
+
+Add an optional "afvdd" supply, enabled before and disabled after the
+other supplies, following the s5kjn1 driver. Boards without it are
+unaffected.
+
+While at it, make the power-up error paths undo only what was done:
+the old fail_power path ran the full power-down and so disabled
+regulators that had not been (or failed to be) enabled.
+
+---
+ .../bindings/media/i2c/ovti,ov5693.yaml       |  6 +++
+ drivers/media/i2c/ov5693.c                    | 41 +++++++++++++++----
+ 2 files changed, 39 insertions(+), 8 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/media/i2c/ovti,ov5693.yaml b/Documentation/devicetree/bindings/media/i2c/ovti,ov5693.yaml
+index 3368b3bd8..57184e148 100644
+--- a/Documentation/devicetree/bindings/media/i2c/ovti,ov5693.yaml
++++ b/Documentation/devicetree/bindings/media/i2c/ovti,ov5693.yaml
+@@ -64,6 +64,12 @@ properties:
+     description:
+       Digital core voltage supply, 1.2V.
+ 
++  afvdd-supply:
++    description:
++      Autofocus actuator (VCM) supply of the camera module, 2.7-2.8V.
++      Optional; when present it is switched on and off together with
++      the sensor.
++
+   reset-gpios:
+     description:
+       The phandle and specifier for the GPIO that controls sensor reset.
+diff --git a/drivers/media/i2c/ov5693.c b/drivers/media/i2c/ov5693.c
+index 8cddc5212..cbc04bb74 100644
+--- a/drivers/media/i2c/ov5693.c
++++ b/drivers/media/i2c/ov5693.c
+@@ -174,6 +174,7 @@ struct ov5693_device {
+ 	struct gpio_desc *reset;
+ 	struct gpio_desc *powerdown;
+ 	struct regulator_bulk_data supplies[OV5693_NUM_SUPPLIES];
++	struct regulator *afvdd;	/* optional, module VCM/AF supply */
+ 	struct clk *xvclk;
+ 
+ 	const struct ov5693_clk_cfg *clk_cfg;
+@@ -710,6 +711,9 @@ static void ov5693_sensor_powerdown(struct ov5693_device *ov5693)
+ 
+ 	regulator_bulk_disable(OV5693_NUM_SUPPLIES, ov5693->supplies);
+ 
++	if (ov5693->afvdd)
++		regulator_disable(ov5693->afvdd);
++
+ 	clk_disable_unprepare(ov5693->xvclk);
+ }
+ 
+@@ -723,13 +727,25 @@ static int ov5693_sensor_powerup(struct ov5693_device *ov5693)
+ 	ret = clk_prepare_enable(ov5693->xvclk);
+ 	if (ret) {
+ 		dev_err(ov5693->dev, "Failed to enable clk\n");
+-		goto fail_power;
++		return ret;
++	}
++
++	if (ov5693->afvdd) {
++		ret = regulator_enable(ov5693->afvdd);
++		if (ret) {
++			dev_err(ov5693->dev, "Failed to enable afvdd\n");
++			clk_disable_unprepare(ov5693->xvclk);
++			return ret;
++		}
+ 	}
+ 
+ 	ret = regulator_bulk_enable(OV5693_NUM_SUPPLIES, ov5693->supplies);
+ 	if (ret) {
+ 		dev_err(ov5693->dev, "Failed to enable regulators\n");
+-		goto fail_power;
++		if (ov5693->afvdd)
++			regulator_disable(ov5693->afvdd);
++		clk_disable_unprepare(ov5693->xvclk);
++		return ret;
+ 	}
+ 
+ 	gpiod_set_value_cansleep(ov5693->powerdown, 0);
+@@ -738,10 +754,6 @@ static int ov5693_sensor_powerup(struct ov5693_device *ov5693)
+ 	usleep_range(5000, 7500);
+ 
+ 	return 0;
+-
+-fail_power:
+-	ov5693_sensor_powerdown(ov5693);
+-	return ret;
+ }
+ 
+ static int __maybe_unused ov5693_sensor_suspend(struct device *dev)
+@@ -1258,12 +1270,25 @@ static int ov5693_configure_gpios(struct ov5693_device *ov5693)
+ static int ov5693_get_regulators(struct ov5693_device *ov5693)
+ {
+ 	unsigned int i;
++	int ret;
+ 
+ 	for (i = 0; i < OV5693_NUM_SUPPLIES; i++)
+ 		ov5693->supplies[i].supply = ov5693_supply_names[i];
+ 
+-	return devm_regulator_bulk_get(ov5693->dev, OV5693_NUM_SUPPLIES,
+-				       ov5693->supplies);
++	ret = devm_regulator_bulk_get(ov5693->dev, OV5693_NUM_SUPPLIES,
++				      ov5693->supplies);
++	if (ret)
++		return ret;
++
++	ov5693->afvdd = devm_regulator_get_optional(ov5693->dev, "afvdd");
++	if (IS_ERR(ov5693->afvdd)) {
++		ret = PTR_ERR(ov5693->afvdd);
++		if (ret != -ENODEV)
++			return ret;
++		ov5693->afvdd = NULL;
++	}
++
++	return 0;
+ }
+ 
+ static int ov5693_check_hwcfg(struct ov5693_device *ov5693)
+-- 
+2.34.1
+

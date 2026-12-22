@@ -1,0 +1,24 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nvc0: debug env to force the block height of 2D surfaces
+
+NVC0_TILE_Y=<0..5> forces the block height (log2 of GOBs) of 2D tiled surfaces taller than the block, for
+measuring how the block-linear layout affects texturing on GK20A. No effect when unset.
+
+---
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c	2026-12-09 22:45:32.599799747 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c	2026-12-09 22:45:32.630800357 +0000
+@@ -34,6 +34,14 @@
+ static uint32_t
+ nvc0_tex_choose_tile_dims(unsigned nx, unsigned ny, unsigned nz, bool is_3d)
+ {
++   /* debugging aid: NVC0_TILE_Y=<0..5> forces the block height (log2 GOBs) of 2D surfaces taller than it */
++   static int force_y = -2;
++   if (force_y == -2) {
++      const char *e = getenv("NVC0_TILE_Y");
++      force_y = e ? atoi(e) : -1;
++   }
++   if (force_y >= 0 && force_y <= 5 && !is_3d && nz == 1 && ny > (8u << force_y))
++      return force_y << 4;
+    return nv50_tex_choose_tile_dims_helper(nx, ny, nz, is_3d);
+ }
+ 

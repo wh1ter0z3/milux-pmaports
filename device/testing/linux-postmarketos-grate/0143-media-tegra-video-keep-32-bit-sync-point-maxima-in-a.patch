@@ -1,0 +1,106 @@
+From 87df0ec580398c2a3026f72afcf522cd934f05c9 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 06:20:33 +0000
+Subject: [PATCH 143/147] media: tegra-video: keep 32-bit sync point maxima in
+ an array on grate
+
+The grate host1x shim stored the expected sync point maximum as an
+xarray value entry. A value entry holds only BITS_PER_LONG - 1 bits, so
+on 32-bit ARM xa_mk_value() warns (include/linux/xarray.h:60) as soon as
+the counter has bit 31 set, which already happens at probe time with the
+counter value grate leaves in the sync point.
+
+Keep the maxima in a small array indexed by sync point id (Tegra20 to
+Tegra124 have at most 192) under a spinlock instead.
+
+---
+ .../staging/media/tegra-video/host1x-compat.c | 41 +++++++++++--------
+ 1 file changed, 24 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/host1x-compat.c b/drivers/staging/media/tegra-video/host1x-compat.c
+index d18f6022b..61eb3396f 100644
+--- a/drivers/staging/media/tegra-video/host1x-compat.c
++++ b/drivers/staging/media/tegra-video/host1x-compat.c
+@@ -6,15 +6,23 @@
+  * memory write ack) and the driver only needs "next threshold" bookkeeping
+  * and a wait. The expected maximum is kept here per sync point id; waits
+  * poll the counter (one capture is in flight at a time, so this is cheap).
++ *
++ * The maximum is a full 32-bit counter value, so it is kept in a plain
++ * array: an xarray value entry only holds BITS_PER_LONG - 1 bits and
++ * warns once a counter (or its reset value) has bit 31 set.
+  */
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
+ #include <linux/jiffies.h>
+-#include <linux/xarray.h>
++#include <linux/spinlock.h>
+ 
+ #include "host1x-compat.h"
+ 
+-static DEFINE_XARRAY(tegra_video_syncpt_max);
++/* Tegra20..Tegra124 have at most 192 sync points */
++#define TEGRA_VIDEO_MAX_SYNCPTS	256
++
++static DEFINE_SPINLOCK(tegra_video_syncpt_lock);
++static u32 tegra_video_syncpt_max[TEGRA_VIDEO_MAX_SYNCPTS];
+ 
+ static bool tegra_video_syncpt_expired(u32 value, u32 thresh)
+ {
+@@ -38,15 +46,18 @@ struct host1x_syncpt *tegra_video_syncpt_request(struct host1x_client *client,
+ 	if (IS_ERR_OR_NULL(sp))
+ 		return NULL;
+ 
+-	host1x_syncpt_associate_device(sp, client->dev);
+-
+-	/* the hardware counter starts where the last user left it */
+-	if (xa_err(xa_store(&tegra_video_syncpt_max, sp->id,
+-			    xa_mk_value(host1x_syncpt_read(sp)), GFP_KERNEL))) {
++	if (WARN_ON(sp->id >= TEGRA_VIDEO_MAX_SYNCPTS)) {
+ 		host1x_syncpt_put(sp);
+ 		return NULL;
+ 	}
+ 
++	host1x_syncpt_associate_device(sp, client->dev);
++
++	/* the hardware counter starts where the last user left it */
++	spin_lock(&tegra_video_syncpt_lock);
++	tegra_video_syncpt_max[sp->id] = host1x_syncpt_read(sp);
++	spin_unlock(&tegra_video_syncpt_lock);
++
+ 	return sp;
+ }
+ 
+@@ -54,10 +65,9 @@ u32 tegra_video_syncpt_incr_max(struct host1x_syncpt *sp, u32 incrs)
+ {
+ 	u32 max;
+ 
+-	xa_lock(&tegra_video_syncpt_max);
+-	max = xa_to_value(xa_load(&tegra_video_syncpt_max, sp->id)) + incrs;
+-	__xa_store(&tegra_video_syncpt_max, sp->id, xa_mk_value(max), GFP_ATOMIC);
+-	xa_unlock(&tegra_video_syncpt_max);
++	spin_lock(&tegra_video_syncpt_lock);
++	max = tegra_video_syncpt_max[sp->id] += incrs;
++	spin_unlock(&tegra_video_syncpt_lock);
+ 
+ 	return max;
+ }
+@@ -69,12 +79,9 @@ u32 tegra_video_syncpt_incr_max(struct host1x_syncpt *sp, u32 incrs)
+  */
+ int tegra_video_syncpt_incr(struct host1x_syncpt *sp)
+ {
+-	u32 max;
+-
+-	xa_lock(&tegra_video_syncpt_max);
+-	max = xa_to_value(xa_load(&tegra_video_syncpt_max, sp->id)) - 1;
+-	__xa_store(&tegra_video_syncpt_max, sp->id, xa_mk_value(max), GFP_ATOMIC);
+-	xa_unlock(&tegra_video_syncpt_max);
++	spin_lock(&tegra_video_syncpt_lock);
++	tegra_video_syncpt_max[sp->id]--;
++	spin_unlock(&tegra_video_syncpt_lock);
+ 
+ 	return 0;
+ }
+-- 
+2.34.1
+

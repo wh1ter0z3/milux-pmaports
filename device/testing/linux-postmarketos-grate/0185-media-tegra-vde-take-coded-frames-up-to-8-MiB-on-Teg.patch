@@ -1,0 +1,100 @@
+From c5f0e5ed453d98529aab811e3fbed7e4667d1ae5 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 16 Dec 2026 16:10:05 +0000
+Subject: [PATCH 185/186] media: tegra-vde: take coded frames up to 8 MiB on
+ Tegra124
+
+SXE register 0x68 got the coded size in bits 19:15, as on Tegra20/30,
+so a frame of 1 MiB or more was cut short and the decode failed. 4K
+intra frames are often that large (a 3840x2160 High IDR of 1.4 MB
+stopped after 0x58011 bytes). NVIDIA's Tegra124 firmware writes the
+size in bits 22:0; with the size a multiple of 32 KiB, as here, use bits
+22:15 on Tegra124, and refuse larger frames instead of decoding them
+partially. Same for MPEG-2.
+
+Tested on the Mi Pad 1: 3840x2160 clips with 1.4 MB and 6-7 MB coded
+frames decode bit-exact; a 9.3 MB frame is refused with an error.
+
+---
+ drivers/media/platform/nvidia/tegra-vde/h264.c  |  8 +++++++-
+ drivers/media/platform/nvidia/tegra-vde/mpeg2.c |  8 +++++++-
+ drivers/media/platform/nvidia/tegra-vde/vde.h   | 11 +++++++++++
+ 3 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/nvidia/tegra-vde/h264.c b/drivers/media/platform/nvidia/tegra-vde/h264.c
+index 2ace9c855..11ba6f388 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/h264.c
++++ b/drivers/media/platform/nvidia/tegra-vde/h264.c
+@@ -622,7 +622,7 @@ static int tegra_vde_setup_hw_context(struct tegra_vde *vde,
+ 	tegra_vde_writel(vde, value, vde->sxe, 0x4C);
+ 
+ 	value = 0x03800000;
+-	value |= bitstream_data_size & GENMASK(19, 15);
++	value |= bitstream_data_size & tegra_vde_sxe_size_mask(vde);
+ 
+ 	tegra_vde_writel(vde, value, vde->sxe, 0x68);
+ 
+@@ -1328,6 +1328,12 @@ int tegra_vde_h264_decode_run(struct tegra_ctx *ctx)
+ 	struct tegra_vde *vde = ctx->vde;
+ 	int err;
+ 
++	if (bitstream_size > tegra_vde_sxe_size_mask(vde)) {
++		dev_err(vde->dev, "Too large coded frame: %zu bytes\n",
++			bitstream_size);
++		return -EINVAL;
++	}
++
+ 	err = tegra_vde_h264_setup_context(ctx, &h264);
+ 	if (err)
+ 		return err;
+diff --git a/drivers/media/platform/nvidia/tegra-vde/mpeg2.c b/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
+index 8b3b6c84c..898b91380 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
++++ b/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
+@@ -194,7 +194,8 @@ static int tegra_mpeg2_setup(struct tegra_ctx *ctx, dma_addr_t bs_addr,
+ 		!large << 23 | 0x01000000;
+ 	tegra_vde_writel(vde, value, vde->sxe, 0x100);
+ 
+-	tegra_vde_writel(vde, 0x03800000 | (bs_size & GENMASK(19, 15)),
++	tegra_vde_writel(vde, 0x03800000 |
++			 (bs_size & tegra_vde_sxe_size_mask(vde)),
+ 			 vde->sxe, 0x68);
+ 	tegra_vde_writel(vde, bs_addr, vde->sxe, 0x6C);
+ 	tegra_vde_writel(vde, 0x00000000, vde->sxe, 0xDC);
+@@ -256,6 +257,11 @@ int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx)
+ 	if (ctx->mpeg2.sequence->chroma_format != 1)
+ 		return -EOPNOTSUPP;
+ 
++	if (bs_size > tegra_vde_sxe_size_mask(vde)) {
++		dev_err(dev, "Too large coded frame: %zu bytes\n", bs_size);
++		return -EINVAL;
++	}
++
+ 	v4l2_m2m_buf_copy_metadata(src, dst);
+ 
+ 	err = down_interruptible(&vde->lock);
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.h b/drivers/media/platform/nvidia/tegra-vde/vde.h
+index 34b03065e..62ecad954 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.h
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.h
+@@ -232,6 +232,17 @@ u32 tegra_vde_readl(struct tegra_vde *vde, void __iomem *base, u32 offset);
+ void tegra_vde_set_bits(struct tegra_vde *vde, u32 mask, void __iomem *base,
+ 			u32 offset);
+ 
++/*
++ * Coded data size for SXE 0x68, a multiple of SXE_BUFFER: Tegra20/30 take
++ * bits 19:15 (up to 1 MiB), Tegra124 bits 22:15 as NVIDIA's firmware
++ * programs it (up to 8 MiB; 4K intra frames are often above 1 MiB).
++ */
++static inline u32 tegra_vde_sxe_size_mask(struct tegra_vde *vde)
++{
++	return vde->soc->supports_high_profile ? GENMASK(22, 15) :
++						 GENMASK(19, 15);
++}
++
+ int tegra_vde_h264_decode_run(struct tegra_ctx *ctx);
+ int tegra_vde_h264_decode_wait(struct tegra_ctx *ctx);
+ int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx);
+-- 
+2.34.1
+

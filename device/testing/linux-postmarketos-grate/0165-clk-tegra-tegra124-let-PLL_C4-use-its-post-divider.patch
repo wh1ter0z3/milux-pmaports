@@ -1,0 +1,33 @@
+From db3793240d038776f9ec471a647aa5f172e74b0a Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 11:50:00 +0000
+Subject: [PATCH 165/167] clk: tegra: tegra124: let PLL_C4 use its post divider
+
+PLL_C4 is a PLLSS whose only frequency table entries (600 MHz) use a post
+divider of 2, but its parameters have no max_p, so _pll_ramp_calc_pll()
+rejects every rate with -EINVAL (cfg->p 1 > max_p 0) and the PLL cannot
+be set at all. PLL_DP, the same PLL type, has max_p = 5.
+
+Allow the hardware post-divider values of the PLLSS p map (0..14). On a
+Xiaomi Mi Pad 1 this makes the camera ISP clock (mux parent pll_c4)
+available at 600 MHz.
+
+---
+ drivers/clk/tegra/clk-tegra124.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/clk/tegra/clk-tegra124.c b/drivers/clk/tegra/clk-tegra124.c
+index b4ad16e87..f87b8b419 100644
+--- a/drivers/clk/tegra/clk-tegra124.c
++++ b/drivers/clk/tegra/clk-tegra124.c
+@@ -367,6 +367,7 @@ static struct tegra_clk_pll_params pll_c4_params = {
+ 	.ext_misc_reg[0] = 0x5ac,
+ 	.ext_misc_reg[1] = 0x5b0,
+ 	.ext_misc_reg[2] = 0x5b4,
++	.max_p = 14,
+ 	.freq_table = pll_c4_freq_table,
+ 	.flags = TEGRA_PLL_USE_LOCK | TEGRA_PLL_HAS_LOCK_ENABLE,
+ };
+-- 
+2.34.1
+

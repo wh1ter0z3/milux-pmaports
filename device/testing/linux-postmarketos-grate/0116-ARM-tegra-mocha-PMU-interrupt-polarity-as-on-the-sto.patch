@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 16:34:22 +0000
+Subject: [PATCH] ARM: tegra: mocha: PMU interrupt polarity as on the stock
+ kernel
+
+The stock kernel (LineageOS 19.1 / SmokeR24.1, and MIUI) runs the Palmas
+interrupt active low into the PWR_INT_N pad (pulled up) and lets the PMC
+invert it for the GIC: PMC_CNTRL reads 0x30a00 awake / 0x34a00 at the LP0
+entry (bit 17 INTR_POLARITY) and Palmas POLARITY_CTRL (0x1f9) reads 0x01
+(INT_POLARITY clear = active low). Mainline on the Mi Pad drove INT active
+high with no inversion: the same level at the GIC, but the pad idles low
+against its pull-up and the LP0 wake detection (on the pad level) sees
+the opposite polarity from the stock setup.
+
+Set nvidia,invert-interrupt in the PMC node and ti,irq-externally-inverted
+on the PMIC, so the PMIC drives INT active low and the PMC inverts it, as
+stock. The GIC still sees a high level while the PMIC interrupt is
+pending (IRQ_TYPE_LEVEL_HIGH unchanged), so the power key, the RTC alarm,
+charger/VBUS events and LP1 wake-ups behave as before; Tegra124 has no
+PMC wake events in mainline's PMC irq domain, so nothing else looks at
+the pad level outside LP0.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index f3a748495..633ff26e3 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1361,6 +1361,8 @@ palmas: pmic@58 {
+ 			compatible = "ti,tps65913", "ti,palmas";
+ 			reg = <0x58>;
+ 			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_HIGH>;
++			/* INT active low; the PMC inverts it (nvidia,invert-interrupt), as stock */
++			ti,irq-externally-inverted;
+ 
+ 			#interrupt-cells = <2>;
+ 			interrupt-controller;
+@@ -1650,6 +1652,13 @@ pmc@7000e400 {
+ 		nvidia,core-pwr-off-time = <2000>;
+ 		nvidia,core-power-req-active-high;
+ 		nvidia,sys-clock-req-active-high;
++		/*
++		 * The Palmas INT line (PWR_INT_N, pulled up) is active low and the PMC
++		 * inverts it for the GIC, as on the stock kernel (PMC_CNTRL bit 17 set,
++		 * Palmas POLARITY_CTRL 0x01). The LP0 wake for the PMU interrupt
++		 * (wake18) is then level-low, as stock.
++		 */
++		nvidia,invert-interrupt;
+ 		core-supply = <&vdd_core>;
+ 
+ 		/* Clear DEV_ON bit in DEV_CTRL register of TPS65913 PMIC */
+-- 
+2.34.1
+

@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 16:40:13 +0000
+Subject: [PATCH] media: tegra-vde: opt-in clock scaling with the decode load
+
+The VDE runs at its boot rate (408 MHz from assigned-clock-rates on the
+Xiaomi Mi Pad 1), which per the core DVFS table needs 1050 mV while
+decoding. The stock Android stack on the same tablet decodes 1080p30
+H.264 and VP8 with the VDE at 120 MHz (TVMR "VDE LowCorner Freq =
+120000000"), raising it only at stream start; this driver decodes 1080p
+High at about 110 fps at 408 MHz, so 30 fps needs about a third of it.
+
+Add a busy-time governor, off by default (tegra_vde.clk_scale=1):
+
+- the first frame after an idle gap of more than a second, and the frame
+  after a failed one, run at the full rate;
+- every window of at least 250 ms, the decode time in the window gives the
+  load at the current rate; the next rate is the lowest step that keeps
+  the load at or below clk_scale_target (default 70 %), the full rate as
+  soon as the load is above 90 %;
+- the steps are the rates the clock can make nearest below the VDE's core
+  voltage levels (120, 216, 276 MHz: 800, 850, 900 mV; 116.6, 204, 272 MHz
+  from PLL_P) and the full rate; clk_scale_min_hz sets a floor;
+- the rate goes through dev_pm_opp_set_rate() when the VDE has an OPP
+  table, so its core voltage vote follows.
+
+The rate is only changed between frames, with the hardware lock held.
+Turning the parameter off returns to the full rate at the next frame.
+
+---
+ .../media/platform/nvidia/tegra-vde/h264.c    |   3 +
+ .../media/platform/nvidia/tegra-vde/mpeg2.c   |   2 +
+ drivers/media/platform/nvidia/tegra-vde/vde.c | 133 ++++++++++++++++++
+ drivers/media/platform/nvidia/tegra-vde/vde.h |  15 ++
+ 4 files changed, 153 insertions(+)
+
+diff --git a/drivers/media/platform/nvidia/tegra-vde/h264.c b/drivers/media/platform/nvidia/tegra-vde/h264.c
+index c526733a9..c803526b9 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/h264.c
++++ b/drivers/media/platform/nvidia/tegra-vde/h264.c
+@@ -836,6 +836,8 @@ static int tegra_vde_decode_begin(struct tegra_vde *vde,
+ 
+ 	macroblocks_nb = ctx->pic_width_in_mbs * ctx->pic_height_in_mbs;
+ 
++	tegra_vde_clk_scale_begin(vde);
++
+ 	err = tegra_vde_setup_hw_context(vde, ctx, dpb_frames,
+ 					 bitstream_data_addr,
+ 					 bitstream_data_size,
+@@ -904,6 +906,7 @@ int tegra_vde_decode_end(struct tegra_vde *vde)
+ 		ret = 0;
+ 	}
+ 
++	tegra_vde_clk_scale_end(vde, ret);
+ 	tegra_vde_decode_abort(vde);
+ 
+ 	return ret;
+diff --git a/drivers/media/platform/nvidia/tegra-vde/mpeg2.c b/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
+index 98b3c6419..8b3b6c84c 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
++++ b/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
+@@ -274,6 +274,8 @@ int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx)
+ 	if (err)
+ 		goto put_runtime_pm;
+ 
++	tegra_vde_clk_scale_begin(vde);
++
+ 	err = tegra_mpeg2_setup(ctx, bitstream->dma_addr[0], bs_size);
+ 	if (err)
+ 		goto put_runtime_pm;
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.c b/drivers/media/platform/nvidia/tegra-vde/vde.c
+index 68017314d..4e0ea7fa5 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.c
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.c
+@@ -15,6 +15,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+@@ -181,6 +182,137 @@ static __maybe_unused int tegra_vde_runtime_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * Clock scaling (opt-in, tegra_vde.clk_scale=1).
++ *
++ * The VDE runs at its boot rate (assigned-clock-rates, 408 MHz on the Mi Pad), which in
++ * the core DVFS table needs 1050 mV while decoding. The stock Android stack decodes
++ * 1080p30 H.264 and VP8 at 120 MHz ("VDE LowCorner Freq"), bursting to its maximum only
++ * at stream start; this VDE decodes 1080p High at about 110 fps at 408 MHz, so 30 fps
++ * needs roughly a third of it.
++ *
++ * Busy-time governor: the first frame after an idle gap (> 1 s) or after a failed frame
++ * runs at the full rate. Then, every window of at least 250 ms, the decode time in the
++ * window gives the load at the current rate; the next rate is the lowest step that keeps
++ * the load at or below clk_scale_target percent, the full rate as soon as the load is
++ * above 90 %. Steps are the clock rates nearest below the VDE's core voltage levels
++ * (120, 216, 276 MHz: 800, 850, 900 mV) plus the full rate; the rate is set through the
++ * OPP table, so the core voltage vote follows. clk_scale_min_hz sets a floor.
++ */
++static bool clk_scale;
++module_param(clk_scale, bool, 0644);
++MODULE_PARM_DESC(clk_scale, "scale the VDE clock with the decode load (default off: fixed boot rate)");
++
++static uint clk_scale_target = 70;
++module_param(clk_scale_target, uint, 0644);
++MODULE_PARM_DESC(clk_scale_target, "clock scaling: target load in percent (default 70)");
++
++static uint clk_scale_min_hz;
++module_param(clk_scale_min_hz, uint, 0644);
++MODULE_PARM_DESC(clk_scale_min_hz, "clock scaling: lowest rate in Hz (default 0 = lowest step, about 120 MHz)");
++
++#define TEGRA_VDE_SCALE_WINDOW_NS	(250 * NSEC_PER_MSEC)
++#define TEGRA_VDE_SCALE_IDLE_MS		1000
++
++void tegra_vde_clk_scale_init(struct tegra_vde *vde)
++{
++	static const unsigned long levels[] = { 120000000, 216000000, 276000000 };
++	unsigned int i;
++	long r;
++
++	vde->scale_max = clk_get_rate(vde->clk);
++	vde->scale_rate = vde->scale_max;
++	vde->scale_nsteps = 0;
++
++	for (i = 0; i < ARRAY_SIZE(levels); i++) {
++		r = clk_round_rate(vde->clk, levels[i]);
++		if (r <= 0 || r > levels[i] || r >= vde->scale_max)
++			continue;
++		if (vde->scale_nsteps &&
++		    vde->scale_steps[vde->scale_nsteps - 1] == r)
++			continue;
++		vde->scale_steps[vde->scale_nsteps++] = r;
++	}
++}
++
++static void tegra_vde_clk_scale_set(struct tegra_vde *vde, unsigned long rate)
++{
++	int err;
++
++	if (rate == vde->scale_rate)
++		return;
++
++	if (dev_pm_opp_get_opp_count(vde->dev) > 0)
++		err = dev_pm_opp_set_rate(vde->dev, rate);
++	else
++		err = clk_set_rate(vde->clk, rate);
++	if (err) {
++		dev_warn_ratelimited(vde->dev, "clock %lu Hz: %d\n", rate, err);
++		return;
++	}
++
++	dev_dbg(vde->dev, "clock %lu -> %lu Hz\n", vde->scale_rate, rate);
++	vde->scale_rate = rate;
++}
++
++/* before a frame is started: the hardware lock is held and the VDE is powered */
++void tegra_vde_clk_scale_begin(struct tegra_vde *vde)
++{
++	ktime_t now = ktime_get();
++	unsigned long rate = vde->scale_max;
++
++	if (!READ_ONCE(clk_scale) || !vde->scale_nsteps) {
++		vde->scale_active = false;
++		tegra_vde_clk_scale_set(vde, rate);
++		return;
++	}
++
++	if (!vde->scale_active ||
++	    ktime_ms_delta(now, vde->scale_last_end) > TEGRA_VDE_SCALE_IDLE_MS) {
++		/* stream (re)start: full rate, new window */
++		vde->scale_active = true;
++		vde->scale_win_start = now;
++		vde->scale_busy_ns = 0;
++	} else {
++		s64 win = ktime_to_ns(ktime_sub(now, vde->scale_win_start));
++
++		rate = vde->scale_rate;
++		if (win >= TEGRA_VDE_SCALE_WINDOW_NS) {
++			u64 load = div64_u64(vde->scale_busy_ns * 100, win);
++			u64 need = div64_u64((u64)vde->scale_rate * load,
++					     max(clk_scale_target, 10U));
++			unsigned int i;
++
++			rate = vde->scale_max;
++			if (load <= 90) {
++				for (i = 0; i < vde->scale_nsteps; i++) {
++					if (vde->scale_steps[i] >= need &&
++					    vde->scale_steps[i] >= clk_scale_min_hz) {
++						rate = vde->scale_steps[i];
++						break;
++					}
++				}
++			}
++			vde->scale_win_start = now;
++			vde->scale_busy_ns = 0;
++		}
++	}
++
++	tegra_vde_clk_scale_set(vde, rate);
++	vde->scale_start = ktime_get();
++}
++
++/* after the frame completed (@err = 0) or failed */
++void tegra_vde_clk_scale_end(struct tegra_vde *vde, int err)
++{
++	ktime_t now = ktime_get();
++
++	vde->scale_busy_ns += ktime_to_ns(ktime_sub(now, vde->scale_start));
++	vde->scale_last_end = now;
++	if (err)
++		vde->scale_active = false;	/* next frame at the full rate */
++}
++
+ static __maybe_unused int tegra_vde_runtime_resume(struct device *dev)
+ {
+ 	struct tegra_vde *vde = dev_get_drvdata(dev);
+@@ -406,6 +538,7 @@ static int tegra_vde_probe(struct platform_device *pdev)
+ 	mutex_init(&vde->map_lock);
+ 	sema_init(&vde->lock, 1);
+ 	init_completion(&vde->decode_completion);
++	tegra_vde_clk_scale_init(vde);
+ 
+ 	err = tegra_vde_iommu_init(vde);
+ 	if (err) {
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.h b/drivers/media/platform/nvidia/tegra-vde/vde.h
+index 4a02afd8e..6c4e62e44 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.h
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.h
+@@ -149,8 +149,23 @@ struct tegra_vde {
+ 	struct mutex v4l2_lock;
+ 	struct workqueue_struct *wq;
+ 	struct tegra_video_frame frames[V4L2_H264_NUM_DPB_ENTRIES + 1];
++
++	/* clock scaling (clk_scale), all under the hardware lock */
++	unsigned long scale_max;	/* rate at probe (assigned-clock-rates) */
++	unsigned long scale_rate;	/* current rate */
++	unsigned long scale_steps[4];	/* rates below the maximum, ascending */
++	unsigned int scale_nsteps;
++	bool scale_active;		/* a stream is being decoded */
++	ktime_t scale_start;		/* start of the current frame */
++	ktime_t scale_last_end;		/* end of the previous frame */
++	ktime_t scale_win_start;	/* start of the measuring window */
++	u64 scale_busy_ns;		/* decode time within the window */
+ };
+ 
++void tegra_vde_clk_scale_init(struct tegra_vde *vde);
++void tegra_vde_clk_scale_begin(struct tegra_vde *vde);
++void tegra_vde_clk_scale_end(struct tegra_vde *vde, int err);
++
+ int tegra_vde_alloc_bo(struct tegra_vde *vde,
+ 		       struct tegra_vde_bo **ret_bo,
+ 		       enum dma_data_direction dma_dir,
+-- 
+2.34.1
+

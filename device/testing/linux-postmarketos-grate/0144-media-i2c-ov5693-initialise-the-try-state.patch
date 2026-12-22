@@ -1,0 +1,70 @@
+From 42304fb0550f610c82c536a4f973af94595cc00f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 06:20:56 +0000
+Subject: [PATCH 144/147] media: i2c: ov5693: initialise the try state
+
+The driver has no .init_state, so a freshly allocated try state has an
+all-zero crop rectangle. enum_frame_size() then reports 0x0 for the try
+state and set_fmt(TRY) collapses every request to the minimum size; a
+bridge that negotiates through a try state (staging tegra-video) can
+therefore never select the full 2592x1944 mode, any S_FMT ends up as
+the 2x2 binned 1296x972 mode.
+
+Initialise the try crop and format to the driver defaults, and let
+get_fmt() return the try format for V4L2_SUBDEV_FORMAT_TRY instead of
+always the active one.
+
+---
+ drivers/media/i2c/ov5693.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/ov5693.c b/drivers/media/i2c/ov5693.c
+index fb4977d7e..dc414bbef 100644
+--- a/drivers/media/i2c/ov5693.c
++++ b/drivers/media/i2c/ov5693.c
+@@ -863,8 +863,13 @@ static int ov5693_get_fmt(struct v4l2_subdev *sd,
+ 			  struct v4l2_subdev_format *format)
+ {
+ 	struct ov5693_device *ov5693 = to_ov5693_sensor(sd);
++	struct v4l2_mbus_framefmt *fmt;
++
++	fmt = __ov5693_get_pad_format(ov5693, state, format->pad, format->which);
++	if (!fmt)
++		return -EINVAL;
+ 
+-	format->format = ov5693->mode.format;
++	format->format = *fmt;
+ 
+ 	return 0;
+ }
+@@ -1139,6 +1144,19 @@ static const struct v4l2_subdev_ops ov5693_ops = {
+ 	.pad = &ov5693_pad_ops,
+ };
+ 
++static int ov5693_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	*v4l2_subdev_state_get_crop(state, 0) = ov5693_default_crop;
++	*v4l2_subdev_state_get_format(state, 0) = ov5693_default_fmt;
++
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops ov5693_internal_ops = {
++	.init_state = ov5693_init_state,
++};
++
+ /* Sensor and Driver Configuration Functions */
+ 
+ static int ov5693_init_controls(struct ov5693_device *ov5693)
+@@ -1372,6 +1390,7 @@ static int ov5693_probe(struct i2c_client *client)
+ 	mutex_init(&ov5693->lock);
+ 
+ 	v4l2_i2c_subdev_init(&ov5693->sd, client, &ov5693_ops);
++	ov5693->sd.internal_ops = &ov5693_internal_ops;
+ 
+ 	ret = ov5693_configure_gpios(ov5693);
+ 	if (ret)
+-- 
+2.34.1
+

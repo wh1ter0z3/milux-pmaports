@@ -1,0 +1,561 @@
+From b00524723b07541dcdeea08213bf6f423c5d5f86 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 03:52:39 +0000
+Subject: [PATCH 120/121] media: tegra-vde: decode MPEG-2 on Tegra124
+
+The Tegra124 VDE decodes MPEG-1/2 as well as H.264 (the vendor stack
+lists MPEG-2 MP@HL). Add a stateless MPEG-2 decoder: coded format
+V4L2_PIX_FMT_MPEG2_SLICE (one request = one picture, all its slices),
+the MPEG2_SEQUENCE/PICTURE/QUANTISATION controls, output in the same
+NB12 block-linear format as H.264.
+
+The register sequence is the one NVIDIA's AVP firmware programs for a
+whole-picture decode on Tegra124: codec mode 2 engine set-up, sequence
+size, the intra/non-intra quantiser matrices (raster order) DMAed to
+SRAM 0x1000, the picture parameters in SXE 0x100, BSEV 0xB4 and the MBE,
+the current and the forward/backward reference frames in FRAMEID slots
+0-2, then one SXE command decodes all slices. The bitstream is handed
+over like on the H.264 path (BSEV 0x54 end address, SXE 0x68 size).
+
+alternate_scan and q_scale_type are BSEV 0xB4 bits 3 and 6: with them
+there, streams using the alternate scan and the non-linear quantiser
+scale decode within IDCT rounding of FFmpeg (63-75 dB luma PSNR); with
+the bits anywhere else they come out at 22-30 dB.
+
+Frame pictures only for now (progressive and interlaced, frame or field
+DCT), 4:2:0 and up to 1920x1088.
+
+---
+ .../media/platform/nvidia/tegra-vde/Makefile  |   2 +-
+ .../media/platform/nvidia/tegra-vde/h264.c    |   8 +-
+ .../media/platform/nvidia/tegra-vde/mpeg2.c   | 299 ++++++++++++++++++
+ .../media/platform/nvidia/tegra-vde/v4l2.c    |  28 +-
+ drivers/media/platform/nvidia/tegra-vde/vde.c |  28 ++
+ drivers/media/platform/nvidia/tegra-vde/vde.h |  17 +
+ 6 files changed, 376 insertions(+), 6 deletions(-)
+ create mode 100644 drivers/media/platform/nvidia/tegra-vde/mpeg2.c
+
+diff --git a/drivers/media/platform/nvidia/tegra-vde/Makefile b/drivers/media/platform/nvidia/tegra-vde/Makefile
+index 4e96f3305..8b6549fb5 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/Makefile
++++ b/drivers/media/platform/nvidia/tegra-vde/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0
+-tegra-vde-y := vde.o iommu.o dmabuf-cache.o h264.o v4l2.o
++tegra-vde-y := vde.o iommu.o dmabuf-cache.o h264.o mpeg2.o v4l2.o
+ obj-$(CONFIG_VIDEO_TEGRA_VDE)	+= tegra-vde.o
+diff --git a/drivers/media/platform/nvidia/tegra-vde/h264.c b/drivers/media/platform/nvidia/tegra-vde/h264.c
+index e03dda98d..c526733a9 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/h264.c
++++ b/drivers/media/platform/nvidia/tegra-vde/h264.c
+@@ -56,7 +56,7 @@ struct h264_reflists {
+ 	struct v4l2_h264_reference b1[V4L2_H264_NUM_DPB_ENTRIES];
+ };
+ 
+-static int tegra_vde_wait_mbe(struct tegra_vde *vde)
++int tegra_vde_wait_mbe(struct tegra_vde *vde)
+ {
+ 	u32 tmp;
+ 
+@@ -144,7 +144,7 @@ static int tegra124_vde_setup_mbe_pocs(struct tegra_vde *vde,
+ 	return 0;
+ }
+ 
+-static void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val)
++void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val)
+ {
+ 	tegra_vde_writel(vde, 0xA0000000 | (reg << 24) | (val & 0xFFFF),
+ 			 vde->mbe, 0x80);
+@@ -185,7 +185,7 @@ static int tegra_vde_wait_bsev(struct tegra_vde *vde, bool wait_dma)
+ 	return 0;
+ }
+ 
+-static int tegra_vde_push_to_bsev_icmdqueue(struct tegra_vde *vde,
++int tegra_vde_push_to_bsev_icmdqueue(struct tegra_vde *vde,
+ 					    u32 value, bool wait_dma)
+ {
+ 	tegra_vde_writel(vde, value, vde->bsev, ICMDQUE_WR);
+@@ -879,7 +879,7 @@ static void tegra_vde_decode_abort(struct tegra_vde *vde)
+ 	up(&vde->lock);
+ }
+ 
+-static int tegra_vde_decode_end(struct tegra_vde *vde)
++int tegra_vde_decode_end(struct tegra_vde *vde)
+ {
+ 	unsigned int read_bytes, macroblocks_nb;
+ 	struct device *dev = vde->dev;
+diff --git a/drivers/media/platform/nvidia/tegra-vde/mpeg2.c b/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
+new file mode 100644
+index 000000000..98b3c6419
+--- /dev/null
++++ b/drivers/media/platform/nvidia/tegra-vde/mpeg2.c
+@@ -0,0 +1,299 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * NVIDIA Tegra124 Video decoder driver: MPEG-2
++ *
++ * The register sequence follows what NVIDIA's AVP firmware programs for a
++ * whole-picture MPEG-2 decode on Tegra124: the hardware parses the slices
++ * itself, the driver only sets up the sequence and picture parameters, the
++ * quantiser matrices and the reference frames.
++ */
++
++#include <linux/iopoll.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++
++#include "vde.h"
++
++static const u8 mpeg2_zigzag[64] = {
++	 0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
++	12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
++	35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
++	58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
++};
++
++struct tegra_mpeg2_frame {
++	dma_addr_t y, cb, cr;
++	u32 luma_atoms_pitch, chroma_atoms_pitch;
++};
++
++static void tegra_mpeg2_frame(struct tegra_ctx *ctx, struct vb2_buffer *vb,
++			      struct tegra_mpeg2_frame *f)
++{
++	struct v4l2_pix_format_mplane *pixfmt = &ctx->decoded_fmt.fmt.pix_mp;
++	struct tegra_m2m_buffer *tb = vb_to_tegra_buf(vb);
++
++	f->y = tb->dma_addr[0];
++	f->cb = tb->dma_addr[1];
++	f->cr = tb->dma_addr[2];
++	f->luma_atoms_pitch = pixfmt->plane_fmt[0].bytesperline / VDE_ATOM;
++	f->chroma_atoms_pitch = pixfmt->plane_fmt[1].bytesperline / VDE_ATOM;
++}
++
++/* FRAMEID slot: 0 current, 1 forward, 2 backward reference */
++static void tegra_mpeg2_frameid(struct tegra_vde *vde,
++				const struct tegra_mpeg2_frame *f,
++				unsigned int id, u32 mbs_height)
++{
++	tegra_vde_writel(vde, f->y >> 8 | BIT(31), vde->frameid, 0x000 + id * 4);
++	tegra_vde_writel(vde, f->cb >> 8, vde->frameid, 0x100 + id * 4);
++	tegra_vde_writel(vde, f->cr >> 8, vde->frameid, 0x180 + id * 4);
++	tegra_vde_writel(vde, f->luma_atoms_pitch << 16 | mbs_height,
++			 vde->frameid, 0x080 + id * 4);
++	tegra_vde_writel(vde, f->chroma_atoms_pitch << 6 | 1,
++			 vde->frameid, 0x280 + id * 4);
++}
++
++static struct vb2_buffer *tegra_mpeg2_ref(struct tegra_ctx *ctx,
++					  struct vb2_v4l2_buffer *dst, u64 ts)
++{
++	struct vb2_queue *cap_q = &ctx->fh.m2m_ctx->cap_q_ctx.q;
++	struct vb2_buffer *vb = vb2_find_buffer(cap_q, ts);
++
++	return vb ? vb : &dst->vb2_buf;
++}
++
++static int tegra_mpeg2_setup(struct tegra_ctx *ctx, dma_addr_t bs_addr,
++			     size_t bs_size)
++{
++	const struct v4l2_ctrl_mpeg2_sequence *seq = ctx->mpeg2.sequence;
++	const struct v4l2_ctrl_mpeg2_picture *pic = ctx->mpeg2.picture;
++	const struct v4l2_ctrl_mpeg2_quantisation *q = ctx->mpeg2.quantisation;
++	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	struct tegra_vde *vde = ctx->vde;
++	struct tegra_mpeg2_frame frames[3];
++	unsigned int w = DIV_ROUND_UP(seq->horizontal_size, 16);
++	unsigned int h = DIV_ROUND_UP(seq->vertical_size, 16);
++	bool large = w > 128 || h > 128;
++	u32 size, value, f00, f01, f10, f11, *qm;
++	unsigned int i;
++	int err;
++
++	f00 = pic->f_code[0][0] & 0xf;
++	f01 = pic->f_code[0][1] & 0xf;
++	f10 = pic->f_code[1][0] & 0xf;
++	f11 = pic->f_code[1][1] & 0xf;
++
++	/* frames: current, forward and backward reference */
++	tegra_mpeg2_frame(ctx, &dst->vb2_buf, &frames[0]);
++	frames[1] = frames[0];
++	frames[2] = frames[0];
++	if (pic->picture_coding_type != V4L2_MPEG2_PIC_CODING_TYPE_I)
++		tegra_mpeg2_frame(ctx, tegra_mpeg2_ref(ctx, dst,
++				  pic->forward_ref_ts), &frames[1]);
++	if (pic->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_B)
++		tegra_mpeg2_frame(ctx, tegra_mpeg2_ref(ctx, dst,
++				  pic->backward_ref_ts), &frames[2]);
++
++	/* engine set-up for MPEG-2 */
++	tegra_vde_set_bits(vde, 0x000A, vde->sxe, 0xF0);
++	tegra_vde_set_bits(vde, 0x000B, vde->bsev, CMDQUE_CONTROL);
++	tegra_vde_set_bits(vde, 0x8002, vde->mbe, 0x50);
++	tegra_vde_set_bits(vde, 0x000A, vde->mbe, 0xA0);
++	tegra_vde_set_bits(vde, 0x000A, vde->ppe, 0x14);
++	tegra_vde_set_bits(vde, 0x000A, vde->ppe, 0x28);
++	tegra_vde_set_bits(vde, 0x0A00, vde->mce, 0x08);
++	tegra_vde_set_bits(vde, 0x000A, vde->tfe, 0x00);
++	tegra_vde_set_bits(vde, 0x0005, vde->vdma, 0x04);
++
++	tegra_vde_writel(vde, 0x00000100, vde->bsev, 0x40);
++	tegra_vde_writel(vde, 0x00000075, vde->sxe, 0x08);
++	tegra_vde_writel(vde, 0x00000002, vde->frameid, 0x200);
++	tegra_vde_writel(vde, 0x00004010 | VDE_BL_BLOCK_HEIGHT_LOG2 << 10,
++			 vde->vdma, 0x00);
++	tegra_vde_writel(vde, 0x00000000, vde->bsev, 0x8C);
++	value = tegra_vde_readl(vde, vde->bsev, CMDQUE_CONTROL) & 0xf00;
++	tegra_vde_writel(vde, value | 2, vde->bsev, CMDQUE_CONTROL);
++	tegra_vde_writel(vde, 0x00000000, vde->mbe, 0xB0);
++	tegra_vde_writel(vde, 0x00000000, vde->bsev, 0x1A0);
++	tegra_vde_writel(vde, 0x00000001, vde->bsev, 0x28);
++	tegra_vde_writel(vde, 0x00000002, vde->tfe, 0x04);
++	tegra_vde_writel(vde, 0x00000402, vde->mbe, 0x84);
++	tegra_vde_set_bits(vde, 0x30001, vde->mce, 0x08);
++	tegra_vde_writel(vde, 0x00000001, vde->vdma, 0x1C);
++
++	/* sequence */
++	size = (w & 0xff) << 11 | (h & 0xff) << 3 | (w >> 8 & 1) << 28 |
++	       (h >> 8 & 1) << 27;
++	tegra_vde_writel(vde, size, vde->bsev, 0x88);
++	tegra_vde_writel(vde, size | large << 29 | 2, vde->sxe, 0x10);
++	tegra_vde_writel(vde, 0x000000C0, vde->bsev, 0x1C0);
++
++	/* bitstream */
++	tegra_vde_writel(vde, 0x0000050A, vde->bsev, BSE_CONFIG);
++	tegra_vde_writel(vde, bs_addr + bs_size, vde->bsev, 0x54);
++	tegra_vde_set_bits(vde, 0x100, vde->bsev, 0x40);
++
++	if (large) {
++		tegra_vde_writel(vde, 3, vde->bsev, 0x28);
++		tegra_vde_writel(vde, 3, vde->mbe, 0x3C);
++		tegra_vde_writel(vde, 7, vde->mce, 0x64);
++		tegra_vde_writel(vde, 3, vde->ppe, 0x40);
++	}
++
++	value = 0x10000000 | (w & 0xff) << 11 | (h & 0xff) << 3 | 2;
++	tegra_vde_writel(vde, value, vde->mbe, 0x80);
++	if (large)
++		tegra_vde_writel(vde, (w & 0x1ff) << 12 | (h & 0x1ff),
++				 vde->mbe, 0x80);
++	tegra_vde_writel(vde, 0xF4000000 | (large + 1), vde->mbe, 0x80);
++	tegra_vde_writel(vde, value, vde->mbe, 0x80);
++	if (large)
++		tegra_vde_writel(vde, (w & 0x1ff) << 12 | (h & 0x1ff),
++				 vde->mbe, 0x80);
++
++	/*
++	 * intra and non-intra quantiser matrices to SRAM 0x1000, in raster
++	 * order (the uAPI gives them in zigzag order)
++	 */
++	qm = vde->iram;
++	for (i = 0; i < 64; i++) {
++		u8 *b = (u8 *)qm;
++		unsigned int k = mpeg2_zigzag[i];
++
++		b[k] = q->intra_quantiser_matrix[i];
++		b[64 + k] = q->non_intra_quantiser_matrix[i];
++	}
++	wmb();
++	err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x80000020, false);
++	if (!err)
++		err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x10000000 |
++				((vde->iram_lists_addr >> 2) & 0xFFFF), true);
++	if (!err)
++		err = tegra_vde_push_to_bsev_icmdqueue(vde, 0x56804000, false);
++	if (err)
++		return err;
++
++	/*
++	 * picture: the bitstream engine applies the coefficient scan and the
++	 * quantiser scale mapping, so alternate_scan and q_scale_type go to
++	 * BSEV 0xB4 next to the intra VLC table and DC precision
++	 */
++	value = (pic->intra_dc_precision & 3) |
++		!!(pic->flags & V4L2_MPEG2_PIC_FLAG_INTRA_VLC) << 2 |
++		!!(pic->flags & V4L2_MPEG2_PIC_FLAG_ALT_SCAN) << 3 |
++		!!(pic->flags & V4L2_MPEG2_PIC_FLAG_Q_SCALE_TYPE) << 6 |
++		0x30;
++	tegra_vde_writel(vde, value, vde->bsev, 0xB4);
++	tegra_vde_writel(vde, 0x00000002, vde->bsev, 0x1A0);
++	tegra_vde_writel(vde, 0x00000000, vde->sxe, 0x104);
++
++	value = (pic->picture_coding_type & 7) | f00 << 3 | f01 << 7 |
++		f10 << 11 | f11 << 15 | (pic->picture_structure & 3) << 19 |
++		!!(pic->flags & V4L2_MPEG2_PIC_FLAG_FRAME_PRED_DCT) << 21 |
++		!!(pic->flags & V4L2_MPEG2_PIC_FLAG_CONCEALMENT_MV) << 22 |
++		!large << 23 | 0x01000000;
++	tegra_vde_writel(vde, value, vde->sxe, 0x100);
++
++	tegra_vde_writel(vde, 0x03800000 | (bs_size & GENMASK(19, 15)),
++			 vde->sxe, 0x68);
++	tegra_vde_writel(vde, bs_addr, vde->sxe, 0x6C);
++	tegra_vde_writel(vde, 0x00000000, vde->sxe, 0xDC);
++
++	value = 0x20200000 |
++		f00 << 15 | f01 << 11 | f10 << 7 | f11 << 3 |
++		(pic->picture_structure & 3) << 1 |
++		!!(pic->flags & V4L2_MPEG2_PIC_FLAG_CONCEALMENT_MV);
++	tegra_vde_writel(vde, value, vde->mbe, 0x80);
++	tegra_vde_writel(vde, 0x00000000, vde->mbe, 0xB0);
++	tegra_vde_writel(vde, 0x00000000, vde->mbe, 0xD4);
++	tegra_vde_writel(vde, 0xFC000000, vde->mbe, 0x80);
++	tegra_vde_mbe_set_0xa_reg(vde, 4, vde->mpeg2_bo->dma_addr);
++	tegra_vde_mbe_set_0xa_reg(vde, 0, 0);
++	tegra_vde_mbe_set_0xa_reg(vde, 2, 0x400);
++	err = tegra_vde_wait_mbe(vde);
++	if (err)
++		return err;
++
++	tegra_vde_writel(vde, 0xF4000001, vde->mbe, 0x80);
++	tegra_vde_writel(vde, 0x20000000 | (pic->picture_structure & 3) << 6,
++			 vde->mbe, 0x80);
++	tegra_vde_writel(vde, 0x08000C00, vde->mce, 0x10);
++	tegra_vde_writel(vde, 0xF4000000 | (large + 1), vde->mbe, 0x80);
++	tegra_vde_writel(vde, 0x70800C00, vde->mbe, 0x80);
++
++	for (i = 0; i < 3; i++)
++		tegra_mpeg2_frameid(vde, &frames[i], i, h);
++
++	value = 0x20008080 | (pic->picture_coding_type & 3) << 23;
++	tegra_vde_writel(vde, value, vde->mbe, 0x80);
++	tegra_vde_writel(vde, 0xFFFFFFFF, vde->sxe, 0x0C);
++
++	return tegra_vde_wait_mbe(vde);
++}
++
++int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx)
++{
++	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	struct tegra_m2m_buffer *bitstream = vb_to_tegra_buf(&src->vb2_buf);
++	size_t bs_size = vb2_get_plane_payload(&src->vb2_buf, 0);
++	struct tegra_vde *vde = ctx->vde;
++	struct device *dev = vde->dev;
++	int err;
++
++	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_MPEG2_SEQUENCE);
++	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_MPEG2_PICTURE);
++	tegra_vde_prepare_control_data(ctx, V4L2_CID_STATELESS_MPEG2_QUANTISATION);
++
++	if (!ctx->mpeg2.sequence || !ctx->mpeg2.picture ||
++	    !ctx->mpeg2.quantisation)
++		return -EINVAL;
++
++	/* frame pictures only for now (progressive or interlaced) */
++	if (ctx->mpeg2.picture->picture_structure != V4L2_MPEG2_PIC_FRAME)
++		return -EOPNOTSUPP;
++
++	if (ctx->mpeg2.sequence->chroma_format != 1)
++		return -EOPNOTSUPP;
++
++	v4l2_m2m_buf_copy_metadata(src, dst);
++
++	err = down_interruptible(&vde->lock);
++	if (err)
++		return err;
++
++	err = pm_runtime_resume_and_get(dev);
++	if (err < 0)
++		goto unlock;
++
++	err = reset_control_assert(vde->rst_mc);
++	if (!err)
++		err = reset_control_reset(vde->rst);
++	if (!err)
++		err = reset_control_deassert(vde->rst_mc);
++	if (err)
++		goto put_runtime_pm;
++
++	err = tegra_mpeg2_setup(ctx, bitstream->dma_addr[0], bs_size);
++	if (err)
++		goto put_runtime_pm;
++
++	vde->bitstream_data_addr = bitstream->dma_addr[0];
++	reinit_completion(&vde->decode_completion);
++	tegra_vde_writel(vde, 0x00000001, vde->bsev, 0x8C);
++	tegra_vde_writel(vde, 0x2001FFFE, vde->sxe, 0x00);
++
++	return 0;
++
++put_runtime_pm:
++	pm_runtime_put_autosuspend(dev);
++unlock:
++	up(&vde->lock);
++
++	return err;
++}
++
++int tegra_vde_mpeg2_decode_wait(struct tegra_ctx *ctx)
++{
++	return tegra_vde_decode_end(ctx->vde);
++}
+diff --git a/drivers/media/platform/nvidia/tegra-vde/v4l2.c b/drivers/media/platform/nvidia/tegra-vde/v4l2.c
+index 939b974b4..7b87d34e7 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/v4l2.c
++++ b/drivers/media/platform/nvidia/tegra-vde/v4l2.c
+@@ -44,8 +44,19 @@ static const struct v4l2_ctrl_config ctrl_cfgs[] = {
+ 		.min = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+ 		.max = V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+ 	},
++	/* Tegra124 only */
++	{	.id = V4L2_CID_STATELESS_MPEG2_SEQUENCE,	},
++	{	.id = V4L2_CID_STATELESS_MPEG2_PICTURE,		},
++	{	.id = V4L2_CID_STATELESS_MPEG2_QUANTISATION,	},
+ };
+ 
++static bool tegra_ctrl_is_mpeg2(u32 id)
++{
++	return id == V4L2_CID_STATELESS_MPEG2_SEQUENCE ||
++	       id == V4L2_CID_STATELESS_MPEG2_PICTURE ||
++	       id == V4L2_CID_STATELESS_MPEG2_QUANTISATION;
++}
++
+ static inline struct tegra_ctx *file_to_tegra_ctx(struct file *file)
+ {
+ 	return container_of(file_to_v4l2_fh(file), struct tegra_ctx, fh);
+@@ -63,6 +74,15 @@ static void tegra_set_control_data(struct tegra_ctx *ctx, void *data, u32 id)
+ 	case V4L2_CID_STATELESS_H264_PPS:
+ 		ctx->h264.pps = data;
+ 		break;
++	case V4L2_CID_STATELESS_MPEG2_SEQUENCE:
++		ctx->mpeg2.sequence = data;
++		break;
++	case V4L2_CID_STATELESS_MPEG2_PICTURE:
++		ctx->mpeg2.picture = data;
++		break;
++	case V4L2_CID_STATELESS_MPEG2_QUANTISATION:
++		ctx->mpeg2.quantisation = data;
++		break;
+ 	}
+ }
+ 
+@@ -71,7 +91,7 @@ void tegra_vde_prepare_control_data(struct tegra_ctx *ctx, u32 id)
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(ctrl_cfgs); i++) {
+-		if (ctx->ctrls[i]->id == id) {
++		if (ctx->ctrls[i] && ctx->ctrls[i]->id == id) {
+ 			tegra_set_control_data(ctx, ctx->ctrls[i]->p_cur.p, id);
+ 			return;
+ 		}
+@@ -798,6 +818,12 @@ static int tegra_init_ctrls(struct tegra_ctx *ctx)
+ 	for (i = 0; i < ARRAY_SIZE(ctrl_cfgs); i++) {
+ 		struct v4l2_ctrl_config cfg = ctrl_cfgs[i];
+ 
++		if (tegra_ctrl_is_mpeg2(cfg.id) &&
++		    !ctx->vde->soc->supports_high_profile) {
++			ctx->ctrls[i] = NULL;
++			continue;
++		}
++
+ 		if (cfg.id == V4L2_CID_MPEG_VIDEO_H264_PROFILE &&
+ 		    ctx->vde->soc->supports_high_profile) {
+ 			cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.c b/drivers/media/platform/nvidia/tegra-vde/vde.c
+index 33479e903..68017314d 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.c
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.c
+@@ -434,6 +434,14 @@ static int tegra_vde_probe(struct platform_device *pdev)
+ 		goto err_pm_runtime;
+ 	}
+ 
++	/* MPEG-2: MBE working buffer, 2 x 0x60 bytes per macroblock (MP@HL) */
++	if (vde->soc->supports_high_profile) {
++		err = tegra_vde_alloc_bo(vde, &vde->mpeg2_bo, DMA_BIDIRECTIONAL,
++					 8160 * 0x60 * 2);
++		if (err)
++			goto err_free_secure_bo;
++	}
++
+ 	err = tegra_vde_v4l2_init(vde);
+ 	if (err) {
+ 		dev_err(dev, "Failed to initialize V4L2: %d\n", err);
+@@ -443,6 +451,8 @@ static int tegra_vde_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_free_secure_bo:
++	if (vde->mpeg2_bo)
++		tegra_vde_free_bo(vde->mpeg2_bo);
+ 	tegra_vde_free_bo(vde->secure_bo);
+ err_pm_runtime:
+ 	pm_runtime_dont_use_autosuspend(dev);
+@@ -463,6 +473,8 @@ static void tegra_vde_remove(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 
+ 	tegra_vde_v4l2_deinit(vde);
++	if (vde->mpeg2_bo)
++		tegra_vde_free_bo(vde->mpeg2_bo);
+ 	tegra_vde_free_bo(vde->secure_bo);
+ 
+ 	/*
+@@ -557,6 +569,22 @@ static const struct tegra_coded_fmt_desc tegra124_coded_fmts[] = {
+ 		.decode_run = tegra_vde_h264_decode_run,
+ 		.decode_wait = tegra_vde_h264_decode_wait,
+ 	},
++	{
++		.fourcc = V4L2_PIX_FMT_MPEG2_SLICE,
++		/* MP@HL; progressive frames */
++		.frmsize = {
++			.min_width = 16,
++			.max_width = 1920,
++			.step_width = 16,
++			.min_height = 16,
++			.max_height = 1088,
++			.step_height = 16,
++		},
++		.num_decoded_fmts = ARRAY_SIZE(tegra124_decoded_fmts),
++		.decoded_fmts = tegra124_decoded_fmts,
++		.decode_run = tegra_vde_mpeg2_decode_run,
++		.decode_wait = tegra_vde_mpeg2_decode_wait,
++	},
+ };
+ 
+ static const u32 tegra20_decoded_fmts[] = {
+diff --git a/drivers/media/platform/nvidia/tegra-vde/vde.h b/drivers/media/platform/nvidia/tegra-vde/vde.h
+index cec54c217..4a02afd8e 100644
+--- a/drivers/media/platform/nvidia/tegra-vde/vde.h
++++ b/drivers/media/platform/nvidia/tegra-vde/vde.h
+@@ -138,6 +138,7 @@ struct tegra_vde {
+ 	struct iova *iova_resv_last_page;
+ 	const struct tegra_vde_soc *soc;
+ 	struct tegra_vde_bo *secure_bo;
++	struct tegra_vde_bo *mpeg2_bo;	/* MBE working buffer (MPEG-2) */
+ 	dma_addr_t bitstream_data_addr;
+ 	dma_addr_t iram_lists_addr;
+ 	u32 *iram;
+@@ -162,9 +163,16 @@ struct tegra_ctx_h264 {
+ 	const struct v4l2_ctrl_h264_pps *pps;
+ };
+ 
++struct tegra_ctx_mpeg2 {
++	const struct v4l2_ctrl_mpeg2_sequence *sequence;
++	const struct v4l2_ctrl_mpeg2_picture *picture;
++	const struct v4l2_ctrl_mpeg2_quantisation *quantisation;
++};
++
+ struct tegra_ctx {
+ 	struct tegra_vde *vde;
+ 	struct tegra_ctx_h264 h264;
++	struct tegra_ctx_mpeg2 mpeg2;
+ 	struct work_struct work;
+ 	struct v4l2_fh fh;
+ 	struct v4l2_ctrl_handler hdl;
+@@ -203,6 +211,15 @@ void tegra_vde_set_bits(struct tegra_vde *vde, u32 mask, void __iomem *base,
+ 
+ int tegra_vde_h264_decode_run(struct tegra_ctx *ctx);
+ int tegra_vde_h264_decode_wait(struct tegra_ctx *ctx);
++int tegra_vde_mpeg2_decode_run(struct tegra_ctx *ctx);
++int tegra_vde_mpeg2_decode_wait(struct tegra_ctx *ctx);
++
++/* shared by the H.264 and MPEG-2 decoders */
++int tegra_vde_wait_mbe(struct tegra_vde *vde);
++void tegra_vde_mbe_set_0xa_reg(struct tegra_vde *vde, int reg, u32 val);
++int tegra_vde_push_to_bsev_icmdqueue(struct tegra_vde *vde, u32 value,
++				     bool wait_dma);
++int tegra_vde_decode_end(struct tegra_vde *vde);
+ 
+ int tegra_vde_iommu_init(struct tegra_vde *vde);
+ void tegra_vde_iommu_deinit(struct tegra_vde *vde);
+-- 
+2.34.1
+

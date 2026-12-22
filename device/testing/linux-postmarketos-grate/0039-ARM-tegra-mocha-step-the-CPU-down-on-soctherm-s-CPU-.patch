@@ -1,0 +1,61 @@
+From 3ffc56199e2c545277197687b423d7891d720748 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 10 Dec 2026 19:12:32 +0000
+Subject: [PATCH] ARM: tegra: mocha: step the CPU down on soctherm's CPU sensor
+ at 85 C
+
+Under CPU load soctherm's CPU sensor reads ~12 C above the TMP451 diode (all
+four cores at 1.73 GHz: 79 C against 66 C), so the diode's 83 C CPU trip is
+reached only after the hardware throttle on this sensor (90 C, CPU clock cut
+by 85 %). Userspace capped the CPU at 1.02 GHz from 80 C to 70 C on this
+sensor instead, which under a steady load never released.
+
+Add a passive trip at 85 C on the CPU sensor that steps cpufreq down, so CPU
+loads settle below the hardware throttle and keep the highest clock that
+holds.
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 27 +++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 06d3540cc..3039eecbb 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2939,6 +2939,33 @@ &gpu_throttle_trip {
+ 	temperature = <90000>;
+ };
+ 
++/*
++ * CPU loads heat soctherm's CPU sensor ~12 C above the TMP451 diode (all four cores at 1.73 GHz: 79 C vs 66 C), so
++ * the diode's CPU trip (83 C) comes after the hardware throttle at 90 C on this sensor, which cuts the CPU clock by
++ * 85 %. Step the CPU down from 85 C on this sensor instead.
++ */
++&{/thermal-zones/cpu-thermal} {
++	polling-delay-passive = <250>;
++
++	trips {
++		cpu_balanced_trip: cpu-balanced {
++			temperature = <85000>;
++			hysteresis = <2000>;
++			type = "passive";
++		};
++	};
++
++	cooling-maps {
++		map-cpu-balanced {
++			trip = <&cpu_balanced_trip>;
++			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++					 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++					 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++					 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++		};
++	};
++};
++
+ &{/thermal-zones/gpu-thermal} {
+ 	polling-delay-passive = <250>;
+ 
+-- 
+2.34.1
+

@@ -1,0 +1,109 @@
+From 10574b851922e459de2dea403222b856d4166c1f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 16 Dec 2026 18:49:55 +0000
+Subject: [PATCH] drm/nouveau: tegra: LP0 rail gating without
+ nouveau.tegra_railgate
+
+The LP0 rail gating (0128) went through nouveau_platform_runtime_suspend(). That function returns
+-EBUSY unless runtime rail gating (nouveau.tegra_railgate=1, a boot parameter) is enabled, so the GPU
+stayed powered ("GPU rail gating failed: -16"). Split the save-and-gate and ungate-and-restore steps
+into nouveau_platform_railgate_suspend()/_resume(). The runtime PM path keeps its check; the LP0
+path calls them directly.
+
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c      | 21 +++++++++++++++++----
+ drivers/gpu/drm/nouveau/nouveau_drv.h      |  2 ++
+ drivers/gpu/drm/nouveau/nouveau_platform.c |  5 +++--
+ 3 files changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index d79f88ee5..9d8b9c307 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -1255,11 +1255,18 @@ nouveau_pmops_runtime_resume(struct device *dev)
+ int
+ nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
+ {
+-	int ret;
+-
+ 	if (!nouveau_platform_runpm(drm->dev->dev))
+ 		return -EBUSY;
+ 
++	return nouveau_platform_railgate_suspend(drm);
++}
++
++/* save the GPU state and rail-gate it, with or without nouveau.tegra_railgate (LP0 uses it too) */
++int
++nouveau_platform_railgate_suspend(struct nouveau_drm *drm)
++{
++	int ret;
++
+ 	ret = nouveau_do_suspend(drm, true);
+ 	if (ret)
+ 		return ret;
+@@ -1277,11 +1284,17 @@ nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
+ int
+ nouveau_platform_runtime_resume(struct nouveau_drm *drm)
+ {
+-	int ret;
+-
+ 	if (!nouveau_platform_runpm(drm->dev->dev))
+ 		return 0;
+ 
++	return nouveau_platform_railgate_resume(drm);
++}
++
++int
++nouveau_platform_railgate_resume(struct nouveau_drm *drm)
++{
++	int ret;
++
+ 	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
+ 	if (ret) {
+ 		NV_ERROR(drm, "rail ungate: %d\n", ret);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index fd0b0d408..8d37296ec 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -337,6 +337,8 @@ bool nouveau_pmops_runtime(void);
+ 
+ int nouveau_platform_runtime_suspend(struct nouveau_drm *);
+ int nouveau_platform_runtime_resume(struct nouveau_drm *);
++int nouveau_platform_railgate_suspend(struct nouveau_drm *);
++int nouveau_platform_railgate_resume(struct nouveau_drm *);
+ struct drm_device *
+ nouveau_platform_device_create(const struct nvkm_device_tegra_func *,
+ 			       struct platform_device *, struct nvkm_device **);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index f3609d2d1..37348b0a0 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -79,7 +79,7 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
+ 	if (ret || !drm || !nouveau_tegra_lp0_railgate || !tegra_pmc_lp0_armed())
+ 		return ret;
+ 
+-	ret = nouveau_platform_runtime_suspend(drm);
++	ret = nouveau_platform_railgate_suspend(drm);
+ 	if (ret) {
+ 		dev_warn(dev, "LP0: GPU rail gating failed: %d, keeping it powered\n", ret);
+ 		gk20a_devfreq_resume(dev);
+@@ -87,6 +87,7 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
+ 	}
+ 	nvkm_device_tegra_rail_off(drm->nvkm);
+ 	nouveau_platform_lp0_gated = true;
++	dev_info(dev, "LP0: GPU rail-gated and clamped\n");
+ 	return 0;
+ }
+ 
+@@ -98,7 +99,7 @@ static int __maybe_unused nouveau_platform_resume(struct device *dev)
+ 		int ret;
+ 
+ 		nouveau_platform_lp0_gated = false;
+-		ret = nouveau_platform_runtime_resume(drm);
++		ret = nouveau_platform_railgate_resume(drm);
+ 		if (ret)
+ 			dev_err(dev, "LP0: GPU power-up failed: %d\n", ret);
+ 	} else if (nouveau_platform_rail_gated(dev)) {
+-- 
+2.34.1
+

@@ -1,0 +1,81 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nvc0: compressed colour render targets on GK20A
+
+Tegra K1 (GK20A) has only LPDDR3 behind its ROPs, so blending and clears are bandwidth bound: an alpha-blended
+full-screen fill moves ~13 GB/s of the ~15 GB/s available, at about half the rate of NVIDIA's driver, which
+compresses colour render targets. Give private single-sample 32-bit colour render targets the colour-reduction
+kind C32_2CRA (0xdb) and enable compression for them per render target (RT_COMP_ENABLE, never set by nvc0).
+
+nvc0_magic_3d_init() sets the UNORM8 colour-reduction threshold to 0xff and never disables the thresholds
+(SET_REDUCE_COLOR_THRESHOLDS_ENABLE, 0x0d9c), so the reduction kind merged colours that were merely close:
+that is the blur behind nvc0's "makes things blurry" note on 0xdb (~395 piglit failures here). Disable the
+thresholds on GK20A, as NVK does. C32_2C (0xd8, NVK's choice) gave no fill gain.
+
+Shared, scanout and linear resources stay uncompressed; the kernel maps the buffer uncompressed unless it has
+compression tags for it (nouveau.tegra_comp). NVC0_C32_KIND=<hex> overrides the kind, 0 disables it.
+
+---
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c	2026-12-10 15:50:32.080261070 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c	2026-12-10 16:23:56.163832447 +0000
+@@ -194,6 +194,26 @@
+    if (unlikely(mt->base.base.flags & NOUVEAU_RESOURCE_FLAG_LINEAR))
+       return 0;
+ 
++   /* Tegra K1 (GK20A) has only LPDDR3 behind its ROPs: blending and clears are bandwidth bound, and NVIDIA's
++    * driver compresses colour render targets. Use the colour-reduction kind C32_2CRA for private single-sample
++    * 32-bit colour render targets: it is what makes blended fills fast (C32_2C gave no gain). Its reduction used
++    * to blur ("makes things blurry") because the lossy reduction thresholds were left enabled; nvc0_screen_create()
++    * now disables them on GK20A, so only identical colours are merged. Compression is switched on per render
++    * target in nvc0_validate_fb(); the kernel maps the buffer uncompressed unless it has compression tags for it.
++    * NVC0_C32_KIND=<hex kind> overrides the kind, 0 keeps them uncompressed.
++    */
++   if (compressed && !ms && nouveau_screen(pscreen)->device->chipset == 0xea &&
++       (mt->base.base.bind & PIPE_BIND_RENDER_TARGET) &&
++       !(mt->base.base.bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
++                               PIPE_BIND_LINEAR)) &&
++       !util_format_is_depth_or_stencil(mt->base.base.format) &&
++       util_format_get_blocksizebits(mt->base.base.format) == 32) {
++      const char *k = getenv("NVC0_C32_KIND");
++      const uint32_t kind = k ? strtoul(k, NULL, 16) : 0xdb;
++      if (kind)
++         return kind;
++   }
++
+    return nvc0_choose_tiled_storage_type(pscreen, mt->base.base.format, ms, compressed);
+ }
+ 
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c	2026-12-10 16:23:56.143832051 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c	2026-12-10 16:23:56.163832447 +0000
+@@ -1021,6 +1021,15 @@
+ 
+    nvc0_magic_3d_init(push, screen->eng3d->oclass);
+ 
++   /* GK20A compresses colour render targets with the colour-reduction kind (nvc0_mt_choose_storage_type()):
++    * turn the lossy reduction thresholds off (SET_REDUCE_COLOR_THRESHOLDS_ENABLE = FALSE, as NVK does) so the ROPs
++    * only merge identical colours.
++    */
++   if (dev->chipset == 0xea) {
++      BEGIN_NVC0(push, SUBC_3D(0x0d9c), 1);
++      PUSH_DATA (push, 0);
++   }
++
+    ret = nvc0_screen_resize_text_area(screen, push, 1 << 19);
+    if (ret)
+       FAIL_SCREEN_INIT("Error allocating TEXT area: %d\n", ret);
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_state_validate.c	2026-12-10 15:50:32.088261227 +0000
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_state_validate.c	2026-12-10 15:50:32.123261915 +0000
+@@ -188,6 +188,14 @@
+          PUSH_DATA(push, mt->layer_stride >> 2);
+          PUSH_DATA(push, sf->base.first_layer);
+ 
++         /* GK20A: the ROPs only compress a render target whose compression is enabled; enable it for the
++          * compressed 32-bit colour kinds (nvc0_mt_choose_storage_type()), keep it off otherwise.
++          */
++         if (nvc0->screen->base.device->chipset == 0xea) {
++            const uint32_t kind = nouveau_bo_memtype(bo);
++            IMMED_NVC0(push, NVC0_3D(RT_COMP_ENABLE(i)), kind >= 0xd8 && kind <= 0xe5);
++         }
++
+          ms_mode = mt->ms_mode;
+       } else {
+          if (res->base.target == PIPE_BUFFER) {

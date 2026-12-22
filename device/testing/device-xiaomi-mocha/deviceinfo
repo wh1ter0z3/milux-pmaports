@@ -1,0 +1,27 @@
+# Reference: <https://postmarketos.org/deviceinfo>
+# Please use double quotes only. You can source this file in shell
+# scripts.
+
+deviceinfo_format_version="0"
+deviceinfo_name="Xiaomi Mi Pad"
+deviceinfo_manufacturer="Xiaomi"
+deviceinfo_codename="xiaomi-mocha"
+deviceinfo_year="2014"
+deviceinfo_dtb="tegra124-xiaomi-mocha"
+deviceinfo_arch="armv7"
+
+# Device related
+deviceinfo_chassis="tablet"
+deviceinfo_external_storage="true"
+
+# Bootloader related
+deviceinfo_generate_extlinux_config="true"
+
+# Mi Pad 1 GPU bring-up (GK20A on nouveau, Tegra fixes in Mesa): working DRM, so graphical UIs
+deviceinfo_drm="true"
+deviceinfo_screen_width="1536"
+deviceinfo_screen_height="2048"
+# mem=1612M: stay below the bootloader-reserved VPR carveout (0xe4c00000)
+# plain text boot: kernel + systemd messages on the console; Plymouth off (initramfs starts it only with "splash",
+# plymouth.enable=0 skips the systemd plymouth units; mocha-charger then prints its status on tty1)
+deviceinfo_kernel_cmdline="hw_protection=reboot clk_ignore_unused console=tty0 panic=30 plymouth.enable=0 fbcon=font:TER16x32 \${mocha_bootargs}"

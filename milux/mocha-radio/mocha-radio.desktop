@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FM Radio
+GenericName=Radio
+Comment=Listen to FM radio (plug in headphones: the cable is the antenna)
+Exec=mocha-radio
+Icon=goodvibes
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=fm;radio;tuner;

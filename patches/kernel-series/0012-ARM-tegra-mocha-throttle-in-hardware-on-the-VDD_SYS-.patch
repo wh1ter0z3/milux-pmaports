@@ -1,0 +1,49 @@
+From 1f9a0e8b5eb84f3a1c0d16bfeb6d4220bffdf196 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 9 Dec 2026 04:16:54 +0000
+Subject: [PATCH] ARM: tegra: mocha: throttle in hardware on the VDD_SYS droop
+ comparator (soctherm OC1)
+
+U903 (NCS2202) compares VDD_SYS, divided by 619k/732k, against VDD_1V8 and
+pulls DROOP_ALERT (KB_ROW15, SOC_THERM_OC1) low when VDD_SYS falls below
+~3.32 V. It reacts within microseconds, unlike the INA231 behind OC4 with
+its 2 ms conversions, so it catches the fast collapse when a large load step
+(e.g. the GPU jumping to 852 MHz with all CPUs busy) hits a worn battery.
+Configure OC1 as an active-low alarm without filtering, at the highest
+priority, cutting the CPU by 75 % and the GPU to the high throttle level for
+100 ms per alarm. NVIDIA's downstream sysedp named this line voltmon_oc1.
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts   | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 788363ef5..3126a4d4b 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2716,7 +2716,22 @@ vdd_3v3_hph: regulator-hph {
+ 	thermal-sensor@700e2000 {
+ 		throttle-cfgs {
+ 			/*
+-			 * U902 (INA231 on VDD_BAT) drives SOC_THERM_OC4 with its ALERT output: each alert counts
++			 * U903 (NCS2202 comparator) pulls DROOP_ALERT (KB_ROW15, SOC_THERM_OC1) low as soon as VDD_SYS
++			 * falls below ~3.32 V (VDD_SYS * 732k / (619k + 732k) against VDD_1V8). It reacts within
++			 * microseconds, so it catches the fast collapse when a load step hits a weak battery, which the
++			 * INA231's 2 ms conversions are too slow for. NVIDIA's sysedp named it voltmon_oc1.
++			 */
++			oc1 {
++				nvidia,priority = <100>;
++				nvidia,polarity-active-low;
++				nvidia,alarm-filter = <0>;
++				nvidia,throttle-period-us = <100000>;
++				nvidia,cpu-throt-percent = <75>;
++				nvidia,gpu-throt-level = <TEGRA_SOCTHERM_THROT_LEVEL_HIGH>;
++			};
++
++			/*
++			 * U902 (INA231 on VDD_BAT) drives SOC_THERM_OC4 (PG_OC on GPIO_PJ2) with its ALERT output: each alert counts
+ 			 * once on OC4 and on no other line. Armed as a bus under-voltage alert from userspace (the
+ 			 * ina2xx driver), a sagging battery then cuts the CPU and GPU clocks in hardware, within
+ 			 * microseconds, before a worn cell browns the tablet out. Xiaomi's sysedp named the line
+-- 
+2.34.1
+

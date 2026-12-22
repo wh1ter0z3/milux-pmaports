@@ -1,0 +1,84 @@
+From 437149dddf200f549c77b7dbe9e76d5dbfca87c1 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 8 Dec 2026 15:23:13 +0530
+Subject: [PATCH 5/8] ARM: tegra: mocha: start secondary CPUs through TLK's
+ reset-vector SIP call (no PSCI)
+
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 12 +++--------
+ arch/arm/mach-tegra/reset.c                   | 21 ++++++++++++++++++-
+ 2 files changed, 23 insertions(+), 10 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index ba9eb38de..ddb5186ba 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -14,6 +14,9 @@ / {
+ 	compatible = "xiaomi,mocha", "nvidia,tegra124";
+ 	chassis-type = "tablet";
+ 
++	/* TLK locks the CPU reset vector: install it via TLK's SIP call (arch/arm/mach-tegra/reset.c) */
++	nvidia,mocha-secure-reset-vector;
++
+ 	aliases {
+ 		mmc0 = &sdmmc4; /* eMMC */
+ 		mmc1 = &sdmmc3; /* uSD slot */
+@@ -30,15 +33,6 @@ chosen {
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
+-	/* the stock bootloader leaves the CPU non-secure under NVIDIA's TLK: secondary cores can only be started
+-	 * through its PSCI 0.1 calls (same IDs as mocha's Android 3.10 device tree) */
+-	psci {
+-		compatible = "arm,psci";
+-		method = "smc";
+-		cpu_suspend = <0x84000001>;
+-		cpu_on = <0x84000003>;
+-	};
+-
+ 	memory@80000000 {
+ 		reg = <0 0x80000000 0 0x80000000>;
+ 	};
+diff --git a/arch/arm/mach-tegra/reset.c b/arch/arm/mach-tegra/reset.c
+index ea706fac6..81bc5b6fe 100644
+--- a/arch/arm/mach-tegra/reset.c
++++ b/arch/arm/mach-tegra/reset.c
+@@ -5,7 +5,9 @@
+  * Copyright (C) 2011,2012 NVIDIA Corporation.
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/bitops.h>
++#include <linux/of.h>
+ #include <linux/cpumask.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+@@ -66,7 +68,24 @@ static void __init tegra_cpu_reset_handler_enable(void)
+ 	memcpy_toio(iram_base, (void *)__tegra_cpu_reset_handler_start,
+ 			tegra_cpu_reset_handler_size);
+ 
+-	err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
++	/*
++	 * Xiaomi Mi Pad (mocha): NVIDIA's TLK locks EVP_CPU_RESET_VECTOR before Linux runs. Like the vendor
++	 * kernel (and mocha-moze), hand it the reset handler through TLK's SIP call, then the usual PMC/flow
++	 * controller SMP path works. Opt-in from the DT; a refusal leaves us on one CPU instead of BUG().
++	 */
++	if (of_property_read_bool(of_root, "nvidia,mocha-secure-reset-vector")) {
++		struct arm_smccc_res res;
++
++		arm_smccc_smc(0x82000001, reset_address, 0, 0, 0, 0, 0, 0, &res);
++		err = (s32)res.a0;
++		pr_info("mocha: TLK reset vector %#x -> %d\n", reset_address, err);
++		if (err) {
++			pr_err("mocha: TLK refused the reset vector, secondary CPUs stay off\n");
++			return;
++		}
++	} else {
++		err = call_firmware_op(set_cpu_boot_addr, 0, reset_address);
++	}
+ 	switch (err) {
+ 	case -ENOSYS:
+ 		tegra_cpu_reset_handler_set(reset_address);
+-- 
+2.53.0
+

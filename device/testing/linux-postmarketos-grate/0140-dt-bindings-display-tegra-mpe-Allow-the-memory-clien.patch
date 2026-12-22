@@ -1,0 +1,40 @@
+From 3ea50aa7c8263ef282cfeaf6c784142f35e38af5 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 05:28:22 +0000
+Subject: [PATCH 140/142] dt-bindings: display: tegra: mpe: Allow the memory
+ client reset
+
+The video encoder is a memory client, and its traffic has to be flushed
+and blocked in the memory controller before the MPE partition is powered
+down, the same as for the video decoder. Allow an optional second reset,
+named "mc", that refers to the memory controller hot reset of the
+engine.
+
+---
+ .../devicetree/bindings/display/tegra/nvidia,tegra20-mpe.yaml | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-mpe.yaml b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-mpe.yaml
+index 36b76fa8f..95e48f948 100644
+--- a/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-mpe.yaml
++++ b/Documentation/devicetree/bindings/display/tegra/nvidia,tegra20-mpe.yaml
+@@ -39,12 +39,16 @@ properties:
+       - description: module clock
+ 
+   resets:
++    minItems: 1
+     items:
+       - description: module reset
++      - description: memory client reset (flush)
+ 
+   reset-names:
++    minItems: 1
+     items:
+       - const: mpe
++      - const: mc
+ 
+   iommus:
+     maxItems: 1
+-- 
+2.34.1
+

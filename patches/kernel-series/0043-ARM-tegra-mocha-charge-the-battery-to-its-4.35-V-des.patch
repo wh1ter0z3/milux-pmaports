@@ -1,0 +1,38 @@
+From 32bbdb788e10db309798bde40c4324f2cda6c833 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 11 Dec 2026 17:47:59 +0000
+Subject: [PATCH] ARM: tegra: mocha: charge the battery to its 4.35 V design
+ voltage
+
+The Mi Pad's cell is a 4.35 V lithium-ion polymer pack (the bq27520 gauge
+reports voltage_max_design 4350 mV, the battery node says the same), but
+the battery node has no constant-charge voltage, so the bq24192 stays at
+its 4.208 V power-on default and the cell is never charged full. Xiaomi's
+stock kernel and the LineageOS kernels program VREG 4.352 V (REG04 0xd6/
+0xd4) and ICHG 2.496 A (REG02 0x7c); give the battery node the same values,
+which bq24190_get_config() picks up and writes at probe.
+
+The input current stays limited by the board's ILIM resistor (about 1.8 A),
+so the charge current only matters on stronger inputs.
+
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 98151713e..9e52a266f 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2544,6 +2544,9 @@ battery: battery-cell {
+ 
+ 		precharge-current-microamp = <256000>;
+ 		charge-term-current-microamp = <400000>;
++		/* stock bq2419x platform data: VREG 4.352 V (REG04 0xd6), ICHG 2.496 A (REG02 0x7c) */
++		constant-charge-voltage-max-microvolt = <4352000>;
++		constant-charge-current-max-microamp = <2496000>;
+ 
+ 		operating-range-celsius = <0 45>;
+ 	};
+-- 
+2.34.1
+
