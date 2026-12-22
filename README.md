@@ -15,7 +15,7 @@ device-independent repository, `milux-shell`.
 | Path | Package / content |
 |---|---|
 | `device/testing/device-xiaomi-mocha/` | device package: deviceinfo, power and charger services, FM radio (`mocha-fm`), automatic brightness, ALSA UCM2 and PulseAudio profile, tuned profiles, charger theme, MiLux branding, the Sxmo device profile and the MiLux shell's `device.conf` |
-| `device/testing/linux-postmarketos-grate/` | kernel: grate (libre-tegra) 7.3.1 at `eab1ff1e` + our series (r193) |
+| `device/testing/linux-postmarketos-grate/` | kernel: grate (libre-tegra) 7.3.1 at `eab1ff1e` + our series (r194) |
 | `temp/mesa/` | Mesa 26.3.1 + our Tegra/nouveau fixes (r70) |
 | `milux/milux-mocha/` | meta-package: device package, kernel, milux-shell and the MiLux apps |
 | `milux/mocha-radio/` | FM radio app (BCM4354 FM through `mocha-fm`) |

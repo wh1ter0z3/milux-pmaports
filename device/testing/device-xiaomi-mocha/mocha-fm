@@ -66,11 +66,28 @@ gates() {   # the FM chain to both outputs, both off (stock: "FM Switch" then se
     a "Speakers Switch" off; a "HPO MIX DAC1 Switch" off
 }
 
-fmswitch() {    # the codec's FM input, by hand (no AIF4 widgets): after every mixer change, as DAPM writes these
+fmctl() { amixer -c 0 cget name="FM Switch" >/dev/null 2>&1; }   # kernel r194+: the codec driver sets the FM input
+fmswitch() {    # the codec's FM input. With "FM Switch" the driver keeps it in its register cache, so DAPM and
+                # suspend leave it alone; older kernels: by hand, and DAPM undoes it (see guard)
+    if fmctl; then a "FM Switch" on; return; fi
     rmw 0x61 0x0400 0x0400          # I2S4 power
     rmw 0x29 0x0f00 0x0f00          # DAC1 from IF4
     rmw 0x83 0x4400 0x0000          # no ASRC on IF4
     [ $(rd 0xc2) = $((0x0d00)) ] || { wr 0xc1 0x8000; wr 0xc2 0x0d00; }   # FM pin setup (the r97 card does this)
+}
+fmok() {        # is the FM input still as fmswitch left it?
+    [ $(( $(rd 0x61) & 0x0400 )) != 0 ] && [ $(( $(rd 0x29) & 0x0f00 )) = $((0x0f00)) ] &&
+        [ $(( $(rd 0x83) & 0x4400 )) = 0 ] && [ $(rd 0xc2) = $((0x0d00)) ]
+}
+fmoff() {
+    if fmctl; then a "FM Switch" off; else rmw 0x29 0x0f00 0x0000; rmw 0x61 0x0400 0x0000; fi
+}
+guard() {   # older kernels only: DAPM rewrites the hand-set FM input whenever any codec path powers up or down
+            # (a recording, a microphone): check it every second while the radio plays and put it back
+    fmctl && return
+    [ -f $RUN/guard.pid ] && kill -0 $(cat $RUN/guard.pid) 2>/dev/null && return
+    setsid sh -c "while [ -f $RUN/hold.pid ]; do sleep 1; $0 fmcheck; done" </dev/null >/dev/null 2>&1 &
+    echo $! > $RUN/guard.pid
 }
 
 path() {    # stock setAudioPath: speaker (1) | headset (2; also "headphones") | none (0)
@@ -139,7 +156,7 @@ on)
     # the mixer as the desktop (UCM) left it, put back by "off" (not again when already playing: resume, output)
     playing || alsactl -f $RUN/mixer.pre-fm store 0 2>/dev/null || true
     # "FM Switch": the codec path, outputs off, kept powered by the silent stream
-    gates; hold; fmswitch
+    gates; hold; fmswitch; guard
     tune $F
     path $OUT
     setvol $(getvol)
@@ -169,7 +186,13 @@ rec)        # rec start|stop|status: record the radio (codec loopback DAC MIX ->
         d=$H/Music/Radio; mkdir -p "$d"; chown "$U" "$H/Music" "$d"
         out="$d/$(date +%Y-%m-%d_%H%M)_$(cat $RUN/freq 2>/dev/null || echo fm)MHz.opus"
         setsid sh -c "arecord -q -D hw:0,0 -f S16_LE -r 48000 -c 2 -t raw | su -s /bin/sh $U -c 'opusenc --quiet --raw --raw-rate 48000 --raw-chan 2 --bitrate 128 - \"$out\"'" </dev/null >/dev/null 2>&1 &
-        echo $! > $RUN/rec.pid; echo "$out" > $RUN/rec.file; echo "recording $out" ;;
+        echo $! > $RUN/rec.pid; echo "$out" > $RUN/rec.file
+        # older kernels: the capture side powering up clears the hand-set FM input, put it back once running
+        if ! fmctl; then
+            i=0; while [ $i -lt 20 ] && ! grep -qs RUNNING /proc/asound/card0/pcm0c/sub0/status; do sleep 0.1; i=$((i + 1)); done
+            fmswitch
+        fi
+        echo "recording $out" ;;
     stop)
         [ -f $RUN/rec.pid ] || { echo "not recording"; exit 0; }
         kill -- -$(cat $RUN/rec.pid) 2>/dev/null || true; rm -f $RUN/rec.pid
@@ -177,10 +200,12 @@ rec)        # rec start|stop|status: record the radio (codec loopback DAC MIX ->
         # the microphones' capture chain (UCM HiFi) again
         a "Stereo1 ADC 2 Mux" DMIC; a "Sto1 ADC MIXL ADC2 Switch" off; a "Sto1 ADC MIXR ADC2 Switch" off
         a "Sto1 ADC MIXL ADC1 Switch" on; a "Sto1 ADC MIXR ADC1 Switch" on
+        fmctl || { sleep 0.3; playing && fmswitch; }    # older kernels: powering down clears it too
         echo "saved $(cat $RUN/rec.file)" ;;
     *)  [ -f $RUN/rec.pid ] && [ -d /proc/$(cat $RUN/rec.pid) ] && echo "recording $(cat $RUN/rec.file)" || echo "not recording" ;;
     esac ;;
 rssi) rssi ;;
+fmcheck) playing && ! fmok && fmswitch; exit 0 ;;   # used by the guard
 rds)  # rds [secs]: PS=<station name> / RT=<RadioText> of the current station (cached in $RUN/rds-<kHz>)
     exec python3 /usr/libexec/mocha-fm-rds ${2:-4} ;;
 scan)       # repeated hardware seeks up the band (as stock's auto-scan); prints "MHz  dBm" per station found
@@ -197,7 +222,8 @@ off)
     # tolerate already-dead processes (set -e would stop here and skip the cleanup)
     [ -f $RUN/rec.pid ] && { kill -- -$(cat $RUN/rec.pid) 2>/dev/null || true; rm -f $RUN/rec.pid; }
     [ -f $RUN/hold.pid ] && { kill -- -$(cat $RUN/hold.pid) 2>/dev/null || true; }; rm -f $RUN/hold.pid
-    rmw 0x29 0x0f00 0x0000; rmw 0x61 0x0400 0x0000
+    [ -f $RUN/guard.pid ] && { kill -- -$(cat $RUN/guard.pid) 2>/dev/null || true; }; rm -f $RUN/guard.pid
+    fmoff
     fm 0x00 0x00 0x00 >/dev/null
     # stock leaves DAC1 on IF4 and the FM gates set; here the desktop's (UCM) mixer comes back as it was
     if [ -f $RUN/mixer.pre-fm ]; then alsactl -f $RUN/mixer.pre-fm restore 0 >/dev/null 2>&1 || true; rm -f $RUN/mixer.pre-fm; fi
