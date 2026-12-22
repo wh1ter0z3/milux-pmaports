@@ -48,4 +48,17 @@ rm -f "$R/etc/systemd/system/multi-user.target.wants/greetd.service" "$R/etc/sys
 
 ## --- the MiLux shell for the user ---
 sh "$R/usr/bin/milux-shell-setup" --rootfs "$R" --user "$U"
+
+# Pin the packages MiLux patches (they have the same names as Alpine's/postmarketOS's): "apk upgrade" must never
+# replace them with the stock ones (no Tegra GPU fixes, no NB12 video path, ...). New MiLux builds update them.
+PIN="linux-postmarketos-grate device-xiaomi-mocha gst-plugins-bad wvkbd wvkbd-mobintl"
+PIN="$PIN $(awk -F: '$1 == "P" && $2 ~ /^mesa($|-)/ { print $2 }' "$R/lib/apk/db/installed" | tr '\n' ' ')"
+for p in $PIN; do
+	v=$(awk -F: -v p="$p" '$1 == "P" { n = $2 } $1 == "V" && n == p { print $2; exit }' "$R/lib/apk/db/installed")
+	[ -n "$v" ] || continue
+	grep -v -E "^$p([<>=~].*)?\$" "$R/etc/apk/world" > "$R/etc/apk/world.new" || true
+	echo "$p=$v" >> "$R/etc/apk/world.new"
+	sort -u "$R/etc/apk/world.new" > "$R/etc/apk/world"; rm -f "$R/etc/apk/world.new"
+	echo "pinned $p=$v"
+done
 echo "customize-rootfs: done"
