@@ -1,0 +1,5 @@
+# MiLux: the hardware H.264 encoder (Tegra124 MSENC) for the video group, and
+# the camera auto-exposure shutter limit that the camera app sets while it
+# records video (sharper motion in dim light).
+KERNEL=="tegra-msenc", GROUP="video", MODE="0660"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="tegra_video", TEST=="parameters/isp_ae_max_exp_us", RUN+="/bin/chgrp video /sys/module/tegra_video/parameters/isp_ae_max_exp_us", RUN+="/bin/chmod 0664 /sys/module/tegra_video/parameters/isp_ae_max_exp_us"
