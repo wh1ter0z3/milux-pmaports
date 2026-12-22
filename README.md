@@ -5,6 +5,9 @@ mainline kernel with our patch series, our Mesa fork for the GK20A GPU on nouvea
 scripts and the hardware notes. The user interface is the MiLux shell (Sxmo on sway), which lives in its own,
 device-independent repository, `milux-shell`.
 
+**Installing MiLux on your tablet?** Read [docs/INSTALL.md](docs/INSTALL.md): backup, flashing, first start and
+firmware. The rest of this page is for building the packages and images yourself.
+
 > **Do not mix this repository with postmarketOS's own mocha packages.** The device package keeps the name
 > `device-xiaomi-mocha`, because pmbootstrap derives it from the codename. It **replaces** postmarketOS upstream's
 > package of the same name (and this `linux-postmarketos-grate` and `temp/mesa` replace theirs). Use the directories
@@ -91,7 +94,7 @@ to USB fastboot.
 | `system` (APP) | the boot partition |
 | `userdata` (UDA) | the root partition |
 
-After the first boot, grow the root filesystem: `sudo resize2fs /dev/mmcblk0p29`. USB networking: the tablet is at
+The root filesystem is sized for the 16 GB model; on the 64 GB model grow it once after the first boot: `sudo resize2fs /dev/mmcblk0p29`. USB networking: the tablet is at
 postmarketOS's usual USB network address (DHCP for the host from unudhcpd).
 
 Before flashing, take a full backup of every eMMC partition of your own tablet (from TWRP). `image/check-partitions.sh`
@@ -105,7 +108,8 @@ does not need. It is not needed with the MiLux shell.
 This repository ships no firmware and no proprietary blobs. The open firmware comes from Alpine/postmarketOS
 packages (`linux-firmware-brcm`, `linux-firmware-nvidia`, `firmware-xiaomi-mocha-brcm`). The rest (Bluetooth
 patchram, speaker amplifier DSP files, sensor hub application, camera ISP settings) must be extracted from your own
-tablet: see `docs/FIRMWARE.md`. Without them the tablet still boots and runs; the affected parts fall back
+tablet: see `docs/FIRMWARE.md`; `sudo milux-firmware-import <your system backup>` on the tablet installs the speaker and
+Bluetooth files. Without them the tablet still boots and runs; the affected parts fall back
 (Bluetooth on ROM firmware, speakers in DSP bypass) or stay off (auto-rotate, front camera ISP).
 
 ## Known gaps
