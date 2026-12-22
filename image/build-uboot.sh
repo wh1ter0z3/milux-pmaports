@@ -50,7 +50,9 @@ $C -e ENV_IS_NOWHERE -d ENV_IS_IN_MMC -d CMD_SAVEENV -e CMD_SYSBOOT -e CMD_PXE -
 make CROSS_COMPILE=$X olddefconfig > /dev/null
 grep -E '^CONFIG_(TEXT_BASE|SKIP_LOWLEVEL_INIT|TEGRA_PRAM|TEGRA_PRAM_SIZE|ENV_IS_NOWHERE|OF_BOARD_SETUP|FASTBOOT|CMD_SYSBOOT|VIDEO|SYS_DCACHE_OFF|CMD_BMP|BMP_24BPP|EFI_LOADER|TEGRA_GPU|USB_KEYBOARD)=' .config
 make CROSS_COMPILE=$X -j"$(nproc)" u-boot-dtb.bin > "$WORKDIR"/uboot-upstream-build.log 2>&1 || { tail -30 "$WORKDIR"/uboot-upstream-build.log; exit 1; }
-python3 "$(command -v "${MKBOOTIMG:-mkbootimg.py}")" --header_version 0 --kernel u-boot-dtb.bin --base 0x10000000 \
+MK=${MKBOOTIMG:-$(command -v mkbootimg.py)}          # a path to mkbootimg.py, or mkbootimg.py on PATH
+[ -f "$MK" ] || { echo "mkbootimg.py not found: set MKBOOTIMG=/path/to/mkbootimg.py" >&2; exit 1; }
+python3 "$MK" --header_version 0 --kernel u-boot-dtb.bin --base 0x10000000 \
   --kernel_offset 0x00008000 --ramdisk_offset 0x02000000 --second_offset 0x00f00000 --tags_offset 0x00000100 \
   --pagesize 2048 --board Mocha-UBoot --output "$WORKDIR/$OUT"
 ls -la "$WORKDIR/$OUT"; sha256sum "$WORKDIR/$OUT"
