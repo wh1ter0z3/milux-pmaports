@@ -6,13 +6,15 @@ F=/run/mocha-fm/freq
 while :; do
     cur=$(cat $F 2>/dev/null || echo 98.3)
     on=$( [ -f /run/mocha-fm/hold.pid ] && kill -0 $(cat /run/mocha-fm/hold.pid) 2>/dev/null && echo yes)
-    pick=$(printf '%s\n' "${on:+Off}" "${on:-On (speaker)}" "${on:-On (headphones)}" "Tune ($cur)" "Scan" \
+    pick=$(printf '%s\n' "${on:+Off}" "${on:-On (speaker)}" "${on:-On (headphones)}" "Next station" "Previous station" "Tune ($cur)" "Scan" \
            "Volume high" "Volume mid" "Volume low" "Close" | grep -v '^$' | sxmo_dmenu.sh -p "FM $cur${on:+ playing}")
     case $pick in
         "On (speaker)")    sudo mocha-fm on $cur speaker ;;
         "On (headphones)") sudo mocha-fm on $cur headphones ;;
         Off)               sudo mocha-fm off ;;
-        Tune*)  f=$(printf '%s\n' 91.1 93.5 98.3 104.0 | sxmo_dmenu.sh -p "MHz") && [ -n "$f" ] && sudo mocha-fm tune $f ;;
+        "Next station")     sudo mocha-fm next ;;
+        "Previous station") sudo mocha-fm prev ;;
+        Tune*)  f=$(printf '%s\n' 91.1 93.5 94.3 95.0 98.3 101.9 102.8 106.4 | sxmo_dmenu.sh -p "MHz") && [ -n "$f" ] && sudo mocha-fm tune $f ;;
         Scan)   f=$(sudo mocha-fm scan | sxmo_dmenu.sh -p "Stations") && [ -n "$f" ] && sudo mocha-fm tune ${f%% *} ;;
         "Volume high") sudo mocha-fm vol 255 ;;
         "Volume mid")  sudo mocha-fm vol 128 ;;

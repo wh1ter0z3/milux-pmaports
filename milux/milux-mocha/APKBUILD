@@ -1,0 +1,27 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+# MiLux for the Xiaomi Mi Pad 1 (mocha): one package that pulls in the whole system. The Mesa fork (temp/mesa) is
+# picked up from this repository by version; milux-camera has no APKBUILD yet.
+pkgname=milux-mocha
+pkgver=0.1
+pkgrel=0
+pkgdesc="MiLux for the Xiaomi Mi Pad 1: device package, kernel, MiLux shell and apps"
+url="https://postmarketos.org"
+arch="armv7"
+license="MIT"
+depends="
+	device-xiaomi-mocha
+	linux-postmarketos-grate
+	milux-shell
+	milux-home
+	milux-lock
+	milux-settings
+	milux-videos
+	wvkbd-mobintl
+	mocha-radio
+	milux-video
+	"
+options="!check"
+
+package() {
+	mkdir -p "$pkgdir"
+}

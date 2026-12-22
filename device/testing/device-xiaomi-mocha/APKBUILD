@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=92
+pkgrel=93
 url="https://postmarketos.org"
 license="MIT"
 arch="armv7"
@@ -82,6 +82,11 @@ source="
 	milux-autobrightness.conf
 	90-mocha-light-sensor.rules
 	90-device-xiaomi-mocha-user.preset
+	milux-shell-device.conf
+	sxmo_deviceprofile_xiaomi,mocha.sh
+	sxmo-radio-userscript
+	91-mocha-geoclue.conf
+	milux-backlight-floor-mocha.conf
 "
 
 build() {
@@ -125,6 +130,15 @@ package() {
 	install -Dm644 "$srcdir"/90-mocha-light-sensor.rules -t "$pkgdir"/usr/lib/udev/rules.d/
 	install -Dm644 "$srcdir"/90-device-xiaomi-mocha-user.preset \
 		"$pkgdir"/usr/lib/systemd/user-preset/90-device-xiaomi-mocha.preset
+	# MiLux shell (milux-shell): this device's backlight, battery, panel, keys, FM radio and cameras
+	install -Dm644 "$srcdir"/milux-shell-device.conf "$pkgdir"/etc/milux-shell/device.conf
+	# Sxmo device profile (power/volume keys are one gpio-keys device, scale 2, no modem, haptics)
+	install -Dm755 "$srcdir"/sxmo_deviceprofile_xiaomi,mocha.sh -t "$pkgdir"/usr/bin/
+	# Sxmo FM radio menu; milux-shell-setup copies it into ~/.config/sxmo/userscripts
+	install -Dm755 "$srcdir"/sxmo-radio-userscript "$pkgdir"/usr/share/milux-shell/userscripts/radio
+	install -Dm644 "$srcdir"/91-mocha-geoclue.conf "$pkgdir"/etc/geoclue/conf.d/91-mocha.conf
+	install -Dm644 "$srcdir"/milux-backlight-floor-mocha.conf \
+		"$pkgdir"/usr/lib/systemd/system/milux-backlight-floor.service.d/90-mocha.conf
 	# Bluetooth patchram /lib/firmware/brcm/BCM4354.xiaomi,mocha.hcd: proprietary, not shipped here; extract it
 	# from your own tablet's stock system (docs/FIRMWARE.md). Without it the BCM4354 runs its ROM firmware.
 	install -Dm644 "$srcdir"/mocha-powercap.service -t "$pkgdir"/usr/lib/systemd/system/
@@ -225,4 +239,9 @@ ff802a2224044c834ebc139b1c44867bdd7cef4eb5e038d6ceb38fcf7f547abbf05b39260d10c6ba
 23362a93ed5a01b5b6d135fc244afee979332058a89531fcd63adb6d7e5ee3abda42f394d8572ce495d285f2ab122e90b6ccf68c78f9e3d902bf0b462a6175e0  milux-autobrightness.conf
 bdecfba6d390951dba9ce5514de1fcd355ef37806fe78008af2e352b26c722129bd00d134e6a8d4d86c72bb9cb096f8e3563841b897553680d10cd71d8b3ef81  90-mocha-light-sensor.rules
 30d505d5424863816e02f00d122c31344e911d9067f900dda25f9c633f7cde6e0b74f8e63a845e26d2df5492ce10f9a43d960748357408de8939cd4020a899ad  90-device-xiaomi-mocha-user.preset
+e16faf8fee6e8302466721ad2b91021dc8033aea1f222c84e3a5a0530439607a711e6a07cbb27b1bdaa21539d42d99f02b07c82dfe8de911448ddf20109db4a1  milux-shell-device.conf
+28dde973d0382e854ba9e24fbd010f2294cf6b01d7ab4b141a997f2922153abe75208e2de1314da2bb68190cffe7418abd95fcfb7c00442cc9d1013871a54dcb  sxmo_deviceprofile_xiaomi,mocha.sh
+55b64e0907155ae594b291b7f90817f3b9095190884290e5893ad0b4eb3108b254a4d3aed41310a47b5371c1c3a8cbcee2b1c013a21c7aa24db02c9bbfef0f21  sxmo-radio-userscript
+dd61783dccdad8b3f082826f84a242d970202d52dc785adb35b062d2b8c5ccafbc02046c58aafca42e77b32a69ae4d673d40a1ddbef339747a5124b755463b23  91-mocha-geoclue.conf
+88d1e70b048fb50ed8bd953ab1aec9ec9335b56cd1ccf7617c2c2ef6e385f6f36d1a48973ddcae43d344db5cf53d3dd3cb3e79dbb81339b4582e855b181c25a3  milux-backlight-floor-mocha.conf
 "
