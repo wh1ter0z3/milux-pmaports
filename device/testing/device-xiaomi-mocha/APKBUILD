@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=97
+pkgrel=98
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -61,6 +61,7 @@ source="
 	mocha-fm-rds
 	mocha-fm.sleep
 	mocha-top
+	milux-firmware-import
 	90-mocha-pulse.conf
 	charger-theme/mocha-charge.plymouth
 	charger-theme/mocha-charge.script
@@ -119,6 +120,7 @@ package() {
 	install -Dm755 "$srcdir"/mocha-fm-rds "$pkgdir"/usr/libexec/mocha-fm-rds
 	install -Dm755 "$srcdir"/mocha-fm.sleep "$pkgdir"/usr/lib/systemd/system-sleep/mocha-fm
 	install -Dm755 "$srcdir"/mocha-top "$pkgdir"/usr/bin/mocha-top
+	install -Dm755 "$srcdir"/milux-firmware-import "$pkgdir"/usr/bin/milux-firmware-import
 	install -Dm644 "$srcdir"/90-mocha-pulse.conf "$pkgdir"/etc/pulse/daemon.conf.d/90-mocha.conf
 	# ALSA UCM2: speaker, headphones (jack), internal and headset mics; PulseAudio switches ports on jack events
 	install -Dm644 "$srcdir"/Xiaomi-Mi-Pad-RT5671.conf "$pkgdir"/usr/share/alsa/ucm2/Tegra/rt5671/Xiaomi-Mi-Pad.conf
@@ -227,6 +229,7 @@ de085d172438c23fa9a751df6add9b39a7b298aa36d787cceb6fc0bba7b3096931f28115f90352ac
 466fa271687e2bbdab739d30481045133016a187cf346cdb36a932deac347341fdb93c9a7cfb748086ae8b36232ad12f562f5fabed8d35211341f88ff0ca8f9d  mocha-fm-rds
 b4e7819521f58cb2fdcdc48e072988350bc1ad3e1d0935f1b6cfad4876e51bc306808cbe065a52a1199e5d2ff5d43bb9ebdf60ad36c837c016b699607229ace8  mocha-fm.sleep
 b3a96260f486267cd9fa7f8727b08d7c1dec967148416831aeaf700a56eb0f1d602bb3276c35361aab07d655026dad27a9697946d74bf1eacbfdd4556a163dd8  mocha-top
+716cd20a802a38b76caa2d98b35378454ffcd90969c6cb886d187a34929aeda43c4b51e3946a6bb14cda221c686e3966da84c530da52552c1d53eb14f588512d  milux-firmware-import
 77af24199cb19f287f625f6704d9bb5e4ff890874b9048454254d1312b2f48d2b2e84cf282d46fc7ac100b97fa133ab6359e02a900a98b609378b7e6fe471fd8  90-mocha-pulse.conf
 7a2a7df99bbefc2b5524d610abaa77990c1c872723b1c18bbec1a0300e9f5dcfbd9330e7fca049916133f3eaeee137e5b04c7c0bc718cfd6cbeaeb81c30261d7  mocha-charge.plymouth
 e88b857367cd1011f77dc65c999f15120b79aaa94f81902c55fb275ce466433886475ec5645b8a453af9d66a7c459f806e51fc02c878050a39848a426464a03b  mocha-charge.script

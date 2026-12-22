@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-firmware-import SOURCE: install the Mi Pad 1 firmware that MiLux cannot ship, from YOUR OWN stock
+# system (docs/FIRMWARE.md in milux-pmaports). Run it on the tablet as root (sudo) after installing MiLux.
+#
+# SOURCE is one of:
+#   - a directory with the stock system (the files under it as in /system: etc/firmware/...)
+#   - an ext4 image of the stock system partition (from a full backup, e.g. APP.img / system.img)
+#   - a TWRP backup archive of the system partition (system.ext4.win, also split as .win000, .win001, ...)
+#
+# Installs, when found:
+#   etc/firmware/tfa9890*        -> /usr/lib/firmware/tfa9890/       speaker amplifiers (DSP tuning)
+#   etc/firmware/BCM4350C0.hcd   -> /usr/lib/firmware/brcm/BCM4354.xiaomi,mocha.hcd   Bluetooth patchram
+#   a sensor hub image, if the backup has one under a sensor hub name (see docs/FIRMWARE.md otherwise)
+# Nothing is sent anywhere; the files stay on this tablet. Reboot afterwards.
+set -eu
+
+[ $# -eq 1 ] || { sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+FW=${MILUX_FW_DIR:-/usr/lib/firmware}      # MILUX_FW_DIR: install somewhere else (testing)
+[ "$(id -u)" = 0 ] || [ -n "${MILUX_FW_DIR:-}" ] || { echo "run it as root: sudo $0 $1" >&2; exit 1; }
+SRC=$1
+T=$(mktemp -d /var/tmp/milux-fw.XXXXXX)
+MNT=""
+cleanup() {
+	[ -n "$MNT" ] && umount "$MNT" 2>/dev/null || true
+	rm -rf "$T"
+}
+trap cleanup EXIT INT TERM
+
+# a directory to search, whatever SOURCE is
+case $SRC in
+	*.win|*.win000)
+		base=${SRC%000}
+		echo "Unpacking the TWRP backup (only the firmware files)..."
+		mkdir -p "$T/root"
+		if [ "$base" != "$SRC" ]; then cat "$base"[0-9][0-9][0-9]; else cat "$SRC"; fi |
+			tar -x -C "$T/root" --wildcards '*etc/firmware/tfa9890*' '*etc/firmware/BCM4350C0.hcd' \
+				'*sensorhub*' '*sensor_hub*' 2>/dev/null || true
+		DIR=$T/root ;;
+	*)
+		if [ -d "$SRC" ]; then
+			DIR=$SRC
+		elif [ -f "$SRC" ]; then
+			MNT=$T/mnt; mkdir -p "$MNT"
+			mount -o loop,ro "$SRC" "$MNT" || { echo "cannot mount $SRC (not an ext4 system image?)" >&2; exit 1; }
+			DIR=$MNT
+		else
+			echo "$SRC: no such file or directory" >&2; exit 1
+		fi ;;
+esac
+
+found=0
+# speaker amplifiers: every tfa9890* file of the stock firmware directory
+tfa=$(find "$DIR" -path '*etc/firmware/tfa9890*' -type f 2>/dev/null | head -50)
+if [ -n "$tfa" ]; then
+	install -d "$FW/tfa9890"
+	echo "$tfa" | while read -r f; do install -m 644 "$f" "$FW/tfa9890/$(basename "$f")"; done
+	echo "speakers: $(echo "$tfa" | wc -l) TFA9890 files installed"
+	found=1
+else
+	echo "speakers: no etc/firmware/tfa9890* files found"
+fi
+
+# Bluetooth patchram, under the name btbcm asks for on this board
+hcd=$(find "$DIR" -path '*etc/firmware/BCM4350C0.hcd' -type f 2>/dev/null | head -1)
+if [ -n "$hcd" ]; then
+	install -D -m 644 "$hcd" "$FW/brcm/BCM4354.xiaomi,mocha.hcd"
+	echo "bluetooth: patchram installed"
+	found=1
+else
+	echo "bluetooth: etc/firmware/BCM4350C0.hcd not found (Bluetooth still works on the chip's ROM firmware)"
+fi
+
+# sensor hub application: only under a sensor hub file name; never guessed from other files
+hub=$(find "$DIR" -type f \( -iname '*sensorhub*.bin' -o -iname '*sensor_hub*.bin' \) 2>/dev/null | head -1)
+if [ -n "$hub" ]; then
+	install -D -m 644 "$hub" "$FW/xiaomi/mocha-sensorhub.bin"
+	echo "sensors: sensor hub image installed ($(basename "$hub"))"
+	found=1
+else
+	echo "sensors: no sensor hub image found in this backup (see docs/FIRMWARE.md); no auto-rotate without it"
+fi
+
+[ $found = 1 ] && echo "Done. Reboot the tablet to use the new firmware." || { echo "Nothing found in $SRC." >&2; exit 1; }

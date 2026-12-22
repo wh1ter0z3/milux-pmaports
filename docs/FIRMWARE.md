@@ -7,6 +7,11 @@ last column says what you lose.
 Get the stock files from a dump of your own system partition (for example a TWRP backup or a fastboot `system.img`
 of the ROM your unit shipped with): `simg2img system.img system.raw`, then
 `debugfs -R "rdump /etc /vendor /lib/hw <outdir>" system.raw` copies the directories out without mounting.
+**The easy way:** copy your backup to the tablet and run `sudo milux-firmware-import <backup>`, where `<backup>` is
+the stock system as a folder, an ext4 image (`system.raw`, `APP.img`) or a TWRP archive (`system.ext4.win`). It
+installs the speaker and Bluetooth files below under the right names, and the sensor hub image when the backup has
+one under a sensor hub name; then reboot. Nothing leaves the tablet.
+
 Data that lives on the tablet itself (factory calibration, the Bluetooth address) is read on the tablet at runtime
 and needs no extraction.
 
