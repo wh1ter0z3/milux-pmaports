@@ -3,7 +3,7 @@
 # MiLux fork: + 0100 (Tegra VDE NB12 frames as DMA_DRM YUV420 + NVIDIA block-linear modifier)
 pkgname=gst-plugins-bad
 pkgver=1.28.9
-pkgrel=10
+pkgrel=11
 # NOTE: Upgrade together with the whole GStreamer suite &
 # only to even-numbered versions (e.g. 1.18.x, 1.20.x)!
 pkgdesc="GStreamer streaming media framework bad plug-ins"
