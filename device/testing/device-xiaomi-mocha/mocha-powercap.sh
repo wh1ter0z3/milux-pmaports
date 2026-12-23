@@ -3,6 +3,9 @@
 # Copyright (C) 2026 psigod
 # mocha-powercap: CPU/GPU clock ceilings for the Mi Pad 1 (mocha).
 #  - the power profile (Settings / quick settings, via tuned-ppd) sets the ceiling
+#  - launch boost (like Android's): a line "boost" written to /run/mocha-powercap.fifo (milux-home does on an app tap)
+#    gives the CPU the whole budget for BOOST_S seconds and pins its minimum to that clock (no ramp from 204 MHz):
+#    an app starts ~30 % faster at 2.1 GHz than at 1.2 GHz. The budget and the droop/thermal limits still apply.
 #  - reactive capping against the battery: a worn cell sags hard under load, so when VDD_BAT droops the clocks
 #    step down, and they climb back once it has recovered (like NVIDIA's sysedp reactive capping, in userspace)
 #  - heat is the kernel's: step-wise trips on soctherm's CPU sensor (85 C) and the TMP451 diode (80/83/90 C), then
@@ -58,9 +61,13 @@ IN_MA_FILE=/run/mocha-input-ma; in_ma=3000         # mocha-power: the input limi
 on_since=-1000; OM=0                               # SECONDS when the charger last came online; OCV from VDD_BAT (mV)
 STAT=${STAT:-/proc/stat}
 OCV_SOC=(0 5 10 20 50 80 100); OCV_MV=(3400 3585 3739 3829 3959 4169 4350)   # tegra124-mocha-sysedp.dtsi
-# the loop sleeps in read -t (no fork) on power-supply uevents; a dummy pipe if udevadm is missing or dies
+# the loop sleeps in read -t (no fork) on a FIFO: power-supply uevents (udevadm writes them in) and boost requests
 UDEV="udevadm monitor --kernel --subsystem-match=power_supply"
-if command -v udevadm > /dev/null; then exec {T}< <(exec $UDEV 2>/dev/null); else exec {T}<> <(:); fi
+FIFO=/run/mocha-powercap.fifo; BOOST_S=${BOOST_S:-6}; boost_until=0; bmin=0
+rm -f $FIFO; mkfifo -m 0622 $FIFO                  # anyone may ask for a boost: it stays within the budget
+exec {T}<> $FIFO                                   # read-write: no EOF when a writer closes
+command -v udevadm > /dev/null && { $UDEV > $FIFO 2>/dev/null & }
+CMIN=$(cat $CPU/cpuinfo_min_freq 2>/dev/null || echo 204000)
 log() { printf '%(%F %T)T %s\n' -1 "$*" >> $LOG; }
 lvl=$TOP; ok=0; hold=0; tick=0; bc=100; prof=""; cur=""; step=1; online=""; i=0; v=4000; bmsg=""; ev=0
 mode=cpu; want=cpu; wsince=0; util=0; cb0=0; ct0=0; bcap_c=${CF[CTOP]}; bcap_g=${GF[GTOP]}; g=${GF[GTOP]}; blog=0
@@ -134,9 +141,14 @@ RR=$(rres)
 while :; do
     case $step in 1) t=0.1 ;; 5) t=0.5 ;; 20) t=2 ;; *) t=1 ;; esac
     prev=$tick
-    if read -t $t -u $T _; then ev=1                  # a power-supply uevent (charger in or out): act now
+    if read -t $t -u $T line; then
+        case $line in
+            boost*) (( EPOCHSECONDS >= boost_until )) && log "boost ${BOOST_S} s"; boost_until=$((EPOCHSECONDS + BOOST_S)) ;;
+            *) ev=1 ;;                                # a power-supply uevent (charger in or out): act now
+        esac
     elif (( $? <= 128 )); then exec {T}<&-; exec {T}<> <(:); log "uevent monitor gone: polling only"
     else tick=$((tick + step)); fi
+    boosting=0; (( EPOCHSECONDS < boost_until )) && boosting=1
     pc=0
     if due 10 || [ -z "$online" ] || (( ev )); then             # a bq24190 register read: once a second, or now
         o0=$online; read -r online < $CHG; ev=0
@@ -185,17 +197,21 @@ while :; do
     fi
     if due 100 || (( prev == 0 )); then read -r bc < $BAT/capacity 2>/dev/null || bc=100; fi
     due 100 && RR=$(rres)                                         # every 10 s
-    busy; budget
+    busy; (( boosting )) && mode=cpu; budget                  # boost: the CPU gets the budget
     c=${LCPU[$lvl]}; g=${LGPU[$lvl]}                              # reactive capping on droop
     (( c > bcap_c )) && c=$bcap_c; (( g > bcap_g )) && g=$bcap_g
     (( c > PC )) && c=$PC; (( g > PG )) && g=$PG
     # mocha-charge-gate holds a nearly empty battery at a low CPU clock until the desktop may start
     [ -r /run/mocha-charge-gate ] && { read -r gc < /run/mocha-charge-gate; (( c > gc )) && c=$gc; }
     if [ "$c $g" != "$cur" ]; then
+        (( c < bmin )) && { echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; bmin=0; }   # min never above max
         echo $c > $CPU/scaling_max_freq 2>/dev/null
         echo $g > $GPU/max_freq 2>/dev/null
         cur="$c $g"
     fi
+    # boost: the CPU starts at its ceiling at once (ondemand would ramp from 204 MHz); afterwards back to the minimum
+    if (( boosting )); then (( bmin != c )) && { echo $c > $CPU/scaling_min_freq 2>/dev/null; bmin=$c; }
+    elif (( bmin )); then echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; bmin=0; fi
     due 600 && health                                     # every minute
     due 3000 && [ $(stat -c %s $LOG 2>/dev/null || echo 0) -gt 1000000 ] && mv $LOG $LOG.1
     # next poll interval; the 1 s V/I ring for the resistance estimate restarts whenever fast mode starts
@@ -203,6 +219,7 @@ while :; do
     elif (( -i >= FAST_MA || util >= FAST_UTIL || v < V_WARN + 100 || lvl < TOP || hold > 0 )); then n=1
     elif (( -i < IDLE_MA && util < IDLE_UTIL )); then n=20
     else n=5; fi
+    (( boosting )) && n=1                               # follow the boost closely (and end it on time)
     (( n == 1 && step != 1 )) && { HV=(); HI=(); }
     step=$n
 done
