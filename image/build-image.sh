@@ -46,7 +46,7 @@ if [ -n "${SSH_KEYS:-}" ]; then KEYS=True; else KEYS=False; fi
 
 cat > "$C" <<CFG
 [pmbootstrap]
-boot_size = 1275
+boot_size = 512
 aports = $APORTS
 build_pkgs_on_install = False
 ccache_size = 2G
@@ -96,8 +96,9 @@ UG=$(awk -F: -v u="$USERNAME" '$1 == u { print $3 ":" $4 }' "$W/chroot_rootfs_xi
 sudo rsync -aHAX --exclude=/.ssh/ "$W/chroot_rootfs_xiaomi-mocha$H/" "$M/r$H/"
 sudo chown "$UG" "$M/r$H"
 sync; sudo umount "$M/r"; sudo rmdir "$M/r" "$M"
-# fill the partitions: APP 2612431 sectors (fs 326553 4k blocks), UDA 26841088 sectors (3355136 blocks)
-sudo truncate -s 1337564672 "$P/xiaomi-mocha-boot.img"
+# boot: 512 MiB (stock fastboot enforces partition-size:system = 0x28000000 / 640 MiB even when APP is merged to 1.27 GiB)
+# root: UDA 26841088 sectors (3355136 4k blocks)
+sudo truncate -s 536870912 "$P/xiaomi-mocha-boot.img"
 sudo truncate -s 13742637056 "$P/xiaomi-mocha-root.img"
 for i in boot root; do
 	sudo chroot "$W/chroot_native" /sbin/e2fsck -fy "/home/pmos/rootfs/xiaomi-mocha-$i.img" || [ $? -le 1 ]
