@@ -9,13 +9,17 @@ also where the speaker and sensor firmware comes from (step 5).
 ## What works
 
 Display and GPU (OpenGL ES 3 on nouveau), touchscreen and keys, Wi-Fi, Bluetooth (also audio), speakers, headphones,
-microphones, FM radio (headphone cable as antenna, recording too), both cameras (photos and 720p30 video with
-hardware H.264 encoding), hardware H.264/MPEG-2 video decoding (up to 4K), auto-rotate, light sensor, battery and
-charging (also with the tablet off), suspend and deep sleep, USB networking and USB host (OTG), EasyEye night light.
+microphones, FM radio (headphone cable as antenna, recording too), both cameras (photos up to the full 8 MP / 5 MP,
+video in HD 720p or FHD 1080p at up to 30 fps with hardware H.264 encoding), hardware H.264/MPEG-2 video decoding up
+to 3840x2160 for mpv, ffmpeg, GStreamer apps and Smedio (VA-API), auto-rotate, light sensor, battery and charging
+(also with the tablet off), suspend and deep sleep, USB networking and USB host (OTG), EasyEye night light.
 
-Known issues: occasional random restart; Wi-Fi drops now and then; camera image quality is still being tuned
-(focus, sharpness, colours); the display can stay dark after toggling it with the Sxmo power-button menu (use the
-power key); H.264 videos with custom scaling matrices are decoded in software. Details: [HARDWARE.md](HARDWARE.md).
+Known issues: occasional random restart; Wi-Fi drops now and then; the front camera can tear or streak at the top of
+the picture when something moves fast; camera image quality is still being tuned (focus, sharpness, colours; rear
+corners a little pink under warm light); the display can stay dark after toggling it with the Sxmo power-button menu
+(use the power key); H.264 videos with custom scaling matrices are decoded in software, 4096-wide (DCI 4K) videos not
+at all; Firefox decodes video in software unless started with `MOZ_DISABLE_RDD_SANDBOX=1` (that runs its media
+decoders unsandboxed). Details: [HARDWARE.md](HARDWARE.md).
 
 ## You need
 
@@ -53,6 +57,8 @@ The first boot takes about a minute (Mi logo, MiLux logo, a short vibration, the
 **setup** opens by itself: Wi-Fi, your PIN, light or dark look and a wallpaper; every step can be skipped.
 
 - The starting PIN is **147147**. Change it in the setup (step "PIN") or later in Settings → PIN & encryption.
+  This beta also runs an SSH server that accepts that PIN as the password: change the PIN before using public
+  Wi-Fi, or turn SSH off (`sudo systemctl disable --now sshd`).
 - 64 GB model: grow the root filesystem once: `sudo resize2fs /dev/mmcblk0p29` (in the Console/Foot terminal).
 
 ## 5. Firmware from your own backup
