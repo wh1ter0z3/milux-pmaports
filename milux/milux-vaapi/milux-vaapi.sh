@@ -17,3 +17,7 @@ export GST_PLUGIN_FEATURE_RANK="vah264dec:258,vampeg2dec:258${GST_PLUGIN_FEATURE
 # the sandbox off makes Firefox decode on the VDE (tested), at the cost of
 # running the media decoders unsandboxed. Opt in per user, not by default:
 #export MOZ_DISABLE_RDD_SANDBOX=1
+
+# Badwolf (WebKitGTK): the app grid and xdg-open find /usr/share/milux-vaapi/applications/badwolf.desktop first,
+# which starts it through milux-badwolf (JavaScript on, H.264 preferred).
+export XDG_DATA_DIRS="/usr/share/milux-vaapi:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"

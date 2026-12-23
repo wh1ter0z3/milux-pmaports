@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-badwolf: Badwolf with JavaScript on in every tab (-S; Badwolf starts tabs with it off) and the VP9/AV1
+# decoders hidden from WebKit, so YouTube and other adaptive players pick H.264, which the VDE decodes in
+# hardware (vah264dec, see milux-vaapi.sh). VP9/AV1 would decode in software, too slow on a Tegra K1.
+# MILUX_BADWOLF_VP9=1 keeps them (e.g. a site that only offers VP9).
+if [ -z "$MILUX_BADWOLF_VP9" ]; then
+	GST_PLUGIN_FEATURE_RANK="${GST_PLUGIN_FEATURE_RANK:+$GST_PLUGIN_FEATURE_RANK,}avdec_vp9:0,vp9dec:0,vp9alphadecodebin:0,av1dec:0,dav1ddec:0,avdec_av1:0"
+	export GST_PLUGIN_FEATURE_RANK
+fi
+exec badwolf -S "$@"
