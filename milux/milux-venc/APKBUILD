@@ -1,7 +1,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-venc
 pkgver=0.1
-pkgrel=0
+pkgrel=1
 pkgdesc="H.264 encoder on the Tegra124 MSENC engine (raw I420 in, Annex-B out)"
 url="https://github.com/wh1ter0z3/milux-pmaports"
 arch="armv7"

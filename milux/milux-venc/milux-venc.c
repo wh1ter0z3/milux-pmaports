@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +42,8 @@
 #define BS_SIZE		0x0600000
 #define OFF_Y		0x0800000
 #define OFF_UV		0x1800000
+#define IN_Y_STEP	0x0800000	/* second input slot (tiled while the first encodes) */
+#define IN_UV_STEP	0x0400000	/* 1920x1088: Y 2 MiB, UV 1 MiB per slot */
 #define OFF_REC0	0x2000000	/* recon/ref slots: 32 MiB aligned, and the  */
 #define OFF_REC1	0x4000000	/* writer's row -1 lands at slot + 32M - 64K */
 #define OFF_COL0	0x5000000
@@ -355,8 +358,9 @@ static void rc_update(struct venc *e, int idr, int qp, double bits)
 
 /* ----------------------------------------------------------------- job -- */
 
-static int run_job(struct venc *e, int frame, int idr, int f)
+static int run_job(struct venc *e, int frame, int idr, int f, int slot)
 {
+	uint32_t in_y = OFF_Y + slot * IN_Y_STEP, in_uv = OFF_UV + slot * IN_UV_STEP;
 	struct tegra_msenc_job job;
 	uint32_t rec = (f & 1) ? OFF_REC1 : OFF_REC0;
 	uint32_t ref = (f & 1) ? OFF_REC0 : OFF_REC1;
@@ -374,8 +378,8 @@ static int run_job(struct venc *e, int frame, int idr, int f)
 	B(0x718, OFF_STAT);
 	B(0x724, OFF_RC);
 	B(0x71c, OFF_BS);
-	B(0x734, OFF_Y);
-	B(0x740, OFF_UV);
+	B(0x734, in_y);
+	B(0x740, in_uv);
 	B(0x72c, col_out);
 	B(0x730, rec);
 	if (!idr) {
@@ -392,8 +396,8 @@ static int run_job(struct venc *e, int frame, int idr, int f)
 	job.num_to_device = 4;
 	job.to_device[0] = (struct tegra_msenc_range){ OFF_SETUP, 0x600 };
 	job.to_device[1] = (struct tegra_msenc_range){ OFF_STAT, 256 };
-	job.to_device[2] = (struct tegra_msenc_range){ OFF_Y, (uint32_t)e->mbx * 16 * e->hp };
-	job.to_device[3] = (struct tegra_msenc_range){ OFF_UV, (uint32_t)e->mbx * 16 * e->hp / 2 };
+	job.to_device[2] = (struct tegra_msenc_range){ in_y, (uint32_t)e->mbx * 16 * e->hp };
+	job.to_device[3] = (struct tegra_msenc_range){ in_uv, (uint32_t)e->mbx * 16 * e->hp / 2 };
 	job.num_from_device = 1;
 	job.from_device[0] = (struct tegra_msenc_range){ OFF_STAT, 256 };
 	if (ioctl(e->fd, TEGRA_MSENC_IOC_RUN, &job) < 0)
@@ -439,6 +443,50 @@ static int write_full(int fd, const uint8_t *p, size_t n)
 		p += r; n -= r;
 	}
 	return 0;
+}
+
+/* ------------------------------------------------------------- reader -- */
+
+/*
+ * Reading and tiling a frame costs the CPU about as long as the engine takes to encode one (1080p:
+ * ~20 ms vs ~11 ms), so a reader thread fills one input slot while the engine encodes the other.
+ */
+struct reader {
+	struct venc *e;
+	uint8_t *frame;
+	size_t fsz;
+	pthread_mutex_t mtx;
+	pthread_cond_t cond;
+	int full[2];			/* slot holds a tiled frame not yet encoded */
+	int eof, quit;
+};
+
+static void *reader_thread(void *arg)
+{
+	struct reader *rd = arg;
+	int slot = 0;
+
+	for (;;) {
+		pthread_mutex_lock(&rd->mtx);
+		while (rd->full[slot] && !rd->quit)
+			pthread_cond_wait(&rd->cond, &rd->mtx);
+		int quit = rd->quit;
+		pthread_mutex_unlock(&rd->mtx);
+		if (quit || read_full(0, rd->frame, rd->fsz) != (ssize_t)rd->fsz)
+			break;
+		tile_frame(rd->e, rd->frame, rd->e->mem + OFF_Y + slot * IN_Y_STEP,
+			   rd->e->mem + OFF_UV + slot * IN_UV_STEP);
+		pthread_mutex_lock(&rd->mtx);
+		rd->full[slot] = 1;
+		pthread_cond_broadcast(&rd->cond);
+		pthread_mutex_unlock(&rd->mtx);
+		slot ^= 1;
+	}
+	pthread_mutex_lock(&rd->mtx);
+	rd->eof = 1;
+	pthread_cond_broadcast(&rd->cond);
+	pthread_mutex_unlock(&rd->mtx);
+	return NULL;
 }
 
 static void usage(void)
@@ -523,21 +571,33 @@ int main(int argc, char **argv)
 			e.w, e.h, e.mbx, e.mby, e.fps, e.gop, e.fixed_qp ? "qp" : "bitrate",
 			e.fixed_qp ? (double)e.fixed_qp : e.bitrate, info.clk_rate);
 
-	for (;;) {
-		ssize_t r = read_full(0, frame, fsz);
+	struct reader rd = { .e = &e, .frame = frame, .fsz = fsz,
+			     .mtx = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+	pthread_t rth;
+	if (pthread_create(&rth, NULL, reader_thread, &rd) != 0)
+		return 1;
+	for (int slot = 0;; slot ^= 1) {
 		int f = (int)(nframes % e.gop), idr = f == 0, qp;
 		uint32_t nbytes;
 		struct timespec t0, t1;
 
-		if (r != (ssize_t)fsz)
+		pthread_mutex_lock(&rd.mtx);
+		while (!rd.full[slot] && !rd.eof)
+			pthread_cond_wait(&rd.cond, &rd.mtx);
+		int have = rd.full[slot];
+		pthread_mutex_unlock(&rd.mtx);
+		if (!have)
 			break;
-		tile_frame(&e, frame, e.mem + OFF_Y, e.mem + OFF_UV);
 		qp = rc_qp(&e, idr);
 		build_setup(&e, e.mem + OFF_SETUP, idr, f, qp);
 		memset(e.mem + OFF_STAT, 0, 256);
 		clock_gettime(CLOCK_MONOTONIC, &t0);
-		ret = run_job(&e, f, idr, (int)nframes);
+		ret = run_job(&e, f, idr, (int)nframes, slot);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
+		pthread_mutex_lock(&rd.mtx);
+		rd.full[slot] = 0;		/* the engine is done with it: the reader may refill it */
+		pthread_cond_broadcast(&rd.cond);
+		pthread_mutex_unlock(&rd.mtx);
 		if (ret < 0) {
 			fprintf(stderr, "milux-venc: frame %ld failed: %s\n", nframes, strerror(-ret));
 			break;
@@ -561,8 +621,15 @@ int main(int argc, char **argv)
 			fprintf(stderr, "frame %ld %s qp %d %u B\n", nframes, idr ? "I" : "P", qp, nbytes);
 		nframes++;
 	}
+	pthread_mutex_lock(&rd.mtx);
+	rd.quit = 1;
+	pthread_cond_broadcast(&rd.cond);
+	pthread_mutex_unlock(&rd.mtx);
 	if (e.verbose && nframes)
 		fprintf(stderr, "milux-venc: %ld frames, %.1f ms/frame in the job\n", nframes, t_hw / nframes);
+	if (!rd.eof)		/* stopped early: the reader may still be in read() or tiling; exit takes it down */
+		return ret < 0 ? 1 : 0;
+	pthread_join(rth, NULL);
 	munmap(e.mem, e.mem_size);
 	close(e.fd);
 	free(frame);
