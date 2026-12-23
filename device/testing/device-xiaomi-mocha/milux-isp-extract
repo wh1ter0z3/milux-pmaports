@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+"""Generate Tegra124 ISP configuration files for the Xiaomi Mi Pad 1 (mocha)
+from the owner's own stock /system/vendor/lib/libnvodm_imager.so.
+
+Contains no proprietary firmware tables or vendor tuning curves:
+  - isp-ov5693.bin ("TISP" v1): clean open baseline using hardware register
+    init, ITU-R BT.601 RGB<->YCbCr matrices, linear tone LUTs, identity 3x3
+    CCM, unity white balance, flat unity 10x12 LSC mesh, and neutral filter
+    defaults so both cameras open and stream without proprietary blobs.
+  - isp-imx179.cal / isp-ov5693.cal ("TCAL" v1): per-sensor CCM tables parsed
+    directly from the owner's libnvodm_imager.so (never redistributed).
+
+Usage:
+  milux-isp-extract [--lib PATH] [--out-dir DIR] [--open-only] [--force]
+                    [--with-bl] [--chroma N] [--luma N]
+"""
+import argparse
+import os
+import re
+import struct
+import sys
+
+ISP_CLASS_B = 0x34
+SETCLASS = ISP_CLASS_B << 6
+TISP_MAGIC = 0x50534954  # "TISP"
+TISP_VERSION = 1
+
+REC_OPEN = 1
+REC_WARMUP = 2
+REC_PLAIN = 3
+REC_REAL = 4
+REC_CAL = 5
+
+TCAL_MAGIC = 0x4C414354  # "TCAL"
+TCAL_VERSION = 1
+TCAL_FLAG_BL = 1 << 0
+TCAL_FLAG_CCM = 1 << 3
+
+SENSOR_IDS = {
+    "imx179": ("Model: XIAOMI X6", "Sensor: IMX179"),
+    "ov5693": ("Model: XIAOMI X6", "Sensor: OV5693"),
+}
+
+
+def encode_host1x(writes, close=True):
+    if close:
+        writes = list(writes) + [(0x000, 0x26)]
+    words = [SETCLASS]
+    i = 0
+    n = len(writes)
+    while i < n:
+        m = writes[i][0]
+        j = i + 1
+        if j < n and writes[j][0] == m:
+            while j < n and writes[j][0] == m and j - i < 0xFFFF:
+                j += 1
+            words.append((2 << 28) | (m << 16) | (j - i))
+        else:
+            while j < n and writes[j][0] == writes[j - 1][0] + 1 and j - i < 0xFFFF:
+                j += 1
+            words.append((1 << 28) | (m << 16) | (j - i))
+        words.extend(v for _, v in writes[i:j])
+        i = j
+    return words
+
+
+def s16_q12(x):
+    return int(round(x * 4096.0)) & 0xFFFF
+
+
+def pack10(x):
+    x &= 0x3FF
+    return (x << 20) | (x << 10) | x
+
+
+def bt601_rgb_to_yuv():
+    """ITU-R BT.601 full-range RGB -> YCbCr (Cr, Y, Cb rows), packed s4.12."""
+    return [
+        (0x605, s16_q12(0.5000) | (s16_q12(-0.4187) << 16)),
+        (0x606, s16_q12(-0.0813)),
+        (0x607, s16_q12(0.2990) | (s16_q12(0.5870) << 16)),
+        (0x608, s16_q12(0.1140)),
+        (0x609, s16_q12(-0.1687) | (s16_q12(-0.3313) << 16)),
+        (0x60A, s16_q12(0.5000)),
+    ]
+
+
+def bt601_yuv_to_rgb():
+    """ITU-R BT.601 full-range YCbCr -> RGB with [0.0, 1.0] stage clamps."""
+    return [
+        (0x920, 0x2),
+        (0x921, s16_q12(1.402) | (s16_q12(1.0) << 16)),
+        (0x922, 0),
+        (0x923, s16_q12(-0.714) | (s16_q12(1.0) << 16)),
+        (0x924, s16_q12(-0.344)),
+        (0x925, s16_q12(1.0) << 16),
+        (0x926, s16_q12(1.772)),
+        (0x927, 0x30001000),
+        (0x928, 0x30001000),
+        (0x929, 0x30001000),
+    ]
+
+
+def linear_tone_table():
+    """257-entry linear ramp in ISP 4.12 range (0x1000..0x3000 over i=64..192)."""
+    t = []
+    for i in range(257):
+        if i <= 64:
+            y = 0
+        elif i >= 192:
+            y = 0x2000
+        else:
+            y = ((i - 64) * 0x2000 + 64) // 128
+        t.append(0x1000 + y)
+    return t
+
+
+def zero_pass_writes():
+    w = [(m, 0) for m in range(0x200, 0x209)]
+    w.extend((m, 0) for m in range(0x700, 0x710))
+    w.extend((m, 0) for m in range(0x750, 0x760))
+    w.extend((m, 0) for m in range(0xD00, 0xD0C))
+    w.extend([(0xD0B, 0)] * 479)
+    w.extend([(0xD0C, 0), (0xD0D, 0)])
+    w.extend((m, 0) for m in range(0xD20, 0xD26))
+    w.extend([(0x900, 0), (0x901, 0), (0x902, 0), (0x903, 0)])
+    w.extend([(0x903, 0)] * 63)
+    w.extend([(0x904, 0), (0x905, 0), (0x906, 0), (0x907, 0)])
+    w.extend([(0x907, 0)] * 35)
+    w.append((0x908, 0))
+    w.extend((m, 0) for m in range(0x920, 0x92A))
+    w.extend((m, 0) for m in range(0x909, 0x91B))
+    w.extend([(0x91A, 0)] * 8)
+    w.extend([(0x91B, 0), (0x91C, 0)])
+    w.extend([(0x91C, 0)] * 8)
+    w.extend([(0x91D, 0), (0x91E, 0)])
+    w.extend([(0x91E, 0)] * 8)
+    w.append((0x91F, 0x2))
+    w.extend((m, 0) for m in range(0x506, 0x50F))
+    w.extend((m, 0) for m in range(0x600, 0x610))
+    w.extend([(0x650, 0), (0x651, 0)])
+    for port in (0x652, 0x654, 0x656, 0x658):
+        if port != 0x652:
+            w.append((port - 1, 0))
+        w.extend([(port, 0)] * 257)
+    w.extend((m, 0) for m in range(0x300, 0x308))
+    w.extend([(0x053, 0), (0x054, 0), (0x00C, 0xF)])
+    return w
+
+
+def wb_unity_block():
+    w = [(0x700, 0x1)]
+    for m in range(0x701, 0x710):
+        if m in (0x705, 0x70A, 0x70B):
+            val = 0x1000
+        elif m == 0x707:
+            val = 0x10000000
+        elif 0x70C <= m <= 0x70F:
+            val = 0x30001000
+        else:
+            val = 0
+        w.append((m, val))
+    return w
+
+
+def ccm_identity_block():
+    w = [(0x750, 0x3)]
+    for m in range(0x751, 0x760):
+        if m in (0x755, 0x75A):
+            val = 0x1000
+        elif m == 0x757:
+            val = 0x10000000
+        elif 0x75C <= m <= 0x75F:
+            val = 0x30001000
+        else:
+            val = 0
+        w.append((m, val))
+    return w
+
+
+def csc_600_block():
+    w = [(0x600, 0x5)]
+    w.extend((m, 0) for m in range(0x601, 0x605))
+    w.extend(bt601_rgb_to_yuv())
+    w.extend([
+        (0x60B, 0),
+        (0x60C, 0x3FFF0000),
+        (0x60D, 0x3FFF0000),
+        (0x60E, 0x3FFF0000),
+        (0x60F, 0x10001000),
+    ])
+    return w
+
+
+def window_930_block(ctrl):
+    w = [(0x930, ctrl)]
+    for grp in range(4):
+        b = 0x931 + grp * 3
+        w.extend([(b, 0x88888888), (b + 1, 0x78787800), (b + 2, 0x78)])
+    w.extend((m, 0) for m in range(0x93D, 0x942))
+    return w
+
+
+def build_open_tisp(chroma=0x00, luma=0x80):
+    tone = linear_tone_table()
+
+    open0 = zero_pass_writes()
+    open0.extend([
+        (0x018, 0), (0x019, 0x400), (0x01A, 0), (0x01B, 0x200), (0x01C, 0x2),
+        (0x01E, 0), (0x01F, 0x1), (0x05F, 0x10),
+    ])
+    open0.extend(zero_pass_writes())
+    open0.extend([
+        (0x018, 0x0A00500A),
+        (0x019, 0x00008089),
+        (0x01A, 0x013645CB),
+        (0x01B, 0x000001E7),
+        (0x01C, 0x00000001),
+    ])
+
+    open_init = [
+        (0x400, 0x1), (0x401, 0x4B0000), (0x402, 0x930000), (0x403, 0x220000),
+        (0x404, 0x2FF01000), (0x405, 0x2FF01000), (0x406, 0x2FF01000), (0x407, 0x2FF01000),
+        (0x408, 0x30000), (0x409, 0), (0x40A, 0x20000), (0x40B, 0),
+        (0x800, 0), (0x801, 0), (0x802, 0),
+        (0x820, 0), (0x821, 0), (0x822, 0),
+    ]
+    open_init.extend(window_930_block(0x1C))
+    open_init.extend([
+        (0xC00, 0x101), (0xC01, 0), (0xC02, 0x100000),
+        (0x202, 0x1), (0x203, 0x00400040), (0x204, 0x00400040),
+        (0x200, 0x1), (0x201, 0), (0x205, 0), (0x206, 0x000600C8), (0x207, 0x000F000F), (0x208, 0),
+    ])
+    open_init.extend(wb_unity_block())
+    open_init.extend(ccm_identity_block())
+    open_init.extend([
+        (0xD20, 0x1101), (0xD21, 0), (0xD22, 0x210000), (0xD23, 0x210000),
+        (0xD24, 0x210000), (0xD25, 0x210000),
+        (0x900, 0x1), (0x901, 0x1), (0x904, 0), (0x905, 0), (0x908, 0),
+    ])
+    open_init.extend(bt601_yuv_to_rgb())
+    # Symmetric 10-bit tri-channel interpolation weights
+    open_init.extend([
+        (0x506, 0x3F3FCFF3), (0x507, 0),
+        (0x508, pack10(64)), (0x509, pack10(128)), (0x50A, 0),
+        (0x50B, pack10(64)), (0x50C, pack10(128)), (0x50D, pack10(32)), (0x50E, pack10(128)),
+    ])
+    open_init.extend(csc_600_block())
+    open_init.extend([(0x650, 0x3), (0x651, 0)])
+    open_init.extend((0x652, v) for v in tone)
+    for port in (0x654, 0x656, 0x658):
+        open_init.append((port - 1, 0))
+        open_init.extend((port, v) for v in tone)
+    open_init.extend([(0x053, 0x1), (0x054, 0)])
+
+    open4 = window_930_block(0x1D)
+    open4.extend([(0x053, 0x1), (0x054, 0)])
+
+    def warmup(enable_pipe):
+        w = [
+            (0xE00, 0x70000), (0xE01, 0x70000), (0xE02, 0x10000C9),
+            (0xE03, 0), (0xE04, 0), (0xE05, 0), (0xE06, 0x100),
+            (0x500, 0x3), (0x501, 0xCA4), (0x502, 0x14400000),
+            (0x503, 0xF300000), (0x504, 0), (0x505, 0x80008),
+        ]
+        if enable_pipe:
+            w.append((0x015, 0x4040007))
+        w.extend([
+            (0x100, 0), (0x101, 0), (0x102, 0), (0x103, 0),
+            (0x000, 0x424), (0x000, 0x525), (0x000, 0x627),
+            (0x00C, 0x5),
+        ])
+        return w
+
+    plain = [(0x902, 0)]
+    c3_word = ((chroma & 0x7FF) << 16) | (chroma & 0x7FF)
+    plain.extend((0x903, 0 if i % 2 == 0 else c3_word) for i in range(64))
+    plain.extend([(0x904, 0x4444), (0x905, 0x1), (0x906, 0)])
+    plain.extend((0x907, 0 if i % 2 == 0 else (luma & 0x7FF)) for i in range(36))
+    plain.extend([(0x908, 0x4334), (0x053, 0x1), (0x054, 0)])
+
+    w_eff, h_eff = 2592, 1944
+    rows = h_eff
+    div = 1
+    while rows > 128:
+        div <<= 1
+        rows = h_eff // div
+    k = 1 << 35
+    real = [
+        (0x400, 0x1), (0x401, 0x4B0000), (0x402, 0x930000), (0x403, 0x220000),
+        (0x404, 0x2FF01000), (0x405, 0x2FF01000), (0x406, 0x2FF01000), (0x407, 0x2FF01000),
+        (0x408, 0x280010), (0x409, 0x3003F), (0x40A, 0x1D002C), (0x40B, 0x2003F),
+        (0x800, 0), (0x801, 0x100010), (0x802, ((h_eff - 32) << 16) | (w_eff - 32)),
+        (0x820, 0), (0x821, 0x100010), (0x822, ((h_eff - 32) << 16) | (w_eff - 32)),
+        (0xC00, (rows << 8) | 0x01), (0xC01, 0), (0xC02, (259 << 16) | w_eff),
+    ]
+    real.extend(wb_unity_block())
+    real.extend(ccm_identity_block())
+    real.extend([
+        (0xD00, 0x1),
+        (0xD01, (k // w_eff) & ~0xF),
+        (0xD02, ((k >> 1) // w_eff) & ~0xF),
+        (0xD03, (k // w_eff) & ~0xF),
+        (0xD04, ((k << 2) // (3 * w_eff)) & ~0xF),
+        (0xD05, ((k << 1) // (3 * w_eff)) & ~0xF),
+        (0xD06, ((k << 2) // (3 * w_eff)) & ~0xF),
+        (0xD07, ((w_eff // 2) << 16) | (w_eff // 4)),
+        (0xD08, (((w_eff * 3 // 4) // 2) << 16) | ((w_eff * 3 // 4) // 4)),
+        (0xD09, 0x21), (0xD0A, 0),
+    ])
+    real.extend([(0xD0B, 0x00010000)] * 480)
+    real.extend(csc_600_block())
+    real.extend([(0x053, 0x1), (0x054, 0)])
+
+    recs = [
+        (REC_OPEN, 0, 0, encode_host1x(open0)),
+        (REC_OPEN, 0, 0, encode_host1x(open_init)),
+        (REC_OPEN, 0, 0, encode_host1x(open4)),
+        (REC_WARMUP, 0, 0, encode_host1x(warmup(True))),
+        (REC_PLAIN, 0, 0, encode_host1x(plain)),
+        (REC_WARMUP, 0, 0, encode_host1x(warmup(False))),
+        (REC_REAL, 0, 0, encode_host1x(real)),
+        (REC_CAL, 0, 0, encode_host1x([(0x053, 0x1), (0x054, 0)], close=False)),
+    ]
+    buf = bytearray(struct.pack("<3I", TISP_MAGIC, TISP_VERSION, len(recs)))
+    for t, ww, hh, words in recs:
+        buf += struct.pack("<4I", t, ww, hh, len(words))
+        buf += struct.pack(f"<{len(words)}I", *words)
+    return bytes(buf)
+
+
+def find_sensor_block(data, sensor):
+    model, name = SENSOR_IDS[sensor]
+    best = None
+    best_ver = (-1, -1)
+    for chunk in data.split(b"\0"):
+        if b"colorCorrection.Set[0]" not in chunk:
+            continue
+        text = chunk.decode("latin-1")
+        if model not in text or name not in text:
+            continue
+        mv = re.search(r"Version:\s*v?(\d+)\.(\d+)", text)
+        ver = (int(mv.group(1)), int(mv.group(2))) if mv else (0, 0)
+        if ver >= best_ver:
+            best_ver = ver
+            best = text
+    return best, best_ver
+
+
+def parse_tcal(text, with_bl=False):
+    sets = {}
+    for m in re.finditer(r"colorCorrection\.Set\[(\d+)\]\.cct\s*=\s*(\d+)", text):
+        sets.setdefault(int(m.group(1)), {})["ct"] = int(m.group(2))
+    for m in re.finditer(r"colorCorrection\.Set\[(\d+)\]\.ccMatrix\[(\d)\]\s*=\s*\{([^}]*)\}", text):
+        vals = [float(x) for x in m.group(3).split(",")]
+        sets.setdefault(int(m.group(1)), {}).setdefault("cols", {})[int(m.group(2))] = vals
+    ccms = []
+    for i in sorted(sets):
+        s = sets[i]
+        if "ct" not in s or len(s.get("cols", {})) != 3:
+            continue
+        cols = [s["cols"][c] for c in range(3)]
+        rows = [[cols[c][r] for c in range(3)] for r in range(3)]
+        m9 = [int(round(v * 4096.0)) for r in rows for v in r]
+        ccms.append((s["ct"], m9))
+    ccms.sort(key=lambda x: x[0])
+    ccms = ccms[:4]
+    if not ccms:
+        return None, []
+
+    flags = TCAL_FLAG_CCM
+    body = bytearray()
+    if with_bl:
+        biases = [int(m.group(1)) for m in re.finditer(r"opticalBlack\.manualBias\w+\s*=\s*(\d+)", text)]
+        if biases:
+            bl = int(round(sum(biases) / len(biases))) & 0xFFFF
+            bl_pair = (bl << 16) | bl
+            flags |= TCAL_FLAG_BL
+            body += struct.pack("<2I", bl_pair, bl_pair)
+    body += struct.pack("<I", len(ccms))
+    for ct, m9 in ccms:
+        body += struct.pack("<I9i", ct, *m9)
+    return struct.pack("<3I", TCAL_MAGIC, TCAL_VERSION, flags) + bytes(body), [c[0] for c in ccms]
+
+
+def write_file(path, data, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Generate Tegra124 ISP config and calibration sidecars.")
+    ap.add_argument("--lib", help="path to stock /system/vendor/lib/libnvodm_imager.so")
+    ap.add_argument("--out-dir", default="/usr/lib/firmware/nvidia/tegra124")
+    ap.add_argument("--open-only", action="store_true", help="only write open isp-ov5693.bin baseline")
+    ap.add_argument("--force", action="store_true", help="overwrite an existing isp-ov5693.bin")
+    ap.add_argument("--with-bl", action="store_true", help="include opticalBlack pedestal in .cal sidecars")
+    ap.add_argument("--chroma", type=lambda x: int(x, 0), default=0x00, help="0x903 chroma table level (default 0x00)")
+    ap.add_argument("--luma", type=lambda x: int(x, 0), default=0x80, help="0x907 luma table level (default 0x80)")
+    args = ap.parse_args()
+
+    isp_bin = os.path.join(args.out_dir, "isp-ov5693.bin")
+    if args.force or not os.path.exists(isp_bin):
+        tisp = build_open_tisp(chroma=args.chroma, luma=args.luma)
+        write_file(isp_bin, tisp)
+        print(f"isp: installed open baseline {isp_bin} ({len(tisp)} bytes; monochrome until chroma is calibrated)")
+    else:
+        print(f"isp: kept existing {isp_bin} (pass --force to replace)")
+
+    if args.open_only or not args.lib:
+        return 0
+    if not os.path.isfile(args.lib):
+        print(f"isp: {args.lib} not found; skipped per-sensor calibration", file=sys.stderr)
+        return 0
+
+    data = open(args.lib, "rb").read()
+    wrote = 0
+    for sensor in ("imx179", "ov5693"):
+        text, ver = find_sensor_block(data, sensor)
+        if not text:
+            print(f"isp: {sensor} block not found in {args.lib}")
+            continue
+        tcal, ccts = parse_tcal(text, with_bl=args.with_bl)
+        if not tcal:
+            print(f"isp: no CCMs parsed for {sensor}")
+            continue
+        out = os.path.join(args.out_dir, f"isp-{sensor}.cal")
+        write_file(out, tcal)
+        print(f"isp: installed {out} ({len(tcal)} bytes, v{ver[0]}.{ver[1]}, CCM CCTs {ccts})")
+        wrote += 1
+    return 0 if wrote or os.path.exists(isp_bin) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

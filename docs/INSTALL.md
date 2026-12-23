@@ -64,14 +64,18 @@ The first boot takes about a minute (Mi logo, MiLux logo, a short vibration, the
 ## 5. Firmware from your own backup
 
 MiLux can't ship Xiaomi's firmware. Without it the speakers run without their tuning (quieter, flatter), Bluetooth
-uses the chip's built-in firmware and there are no motion sensors (no auto-rotate). Copy the System part of your
-backup (TWRP: `system.ext4.win`, or a `system.img`) to the tablet, then run in a terminal:
+uses the chip's built-in firmware, there are no motion sensors (no auto-rotate) and the cameras fail `STREAMON` until
+`isp-ov5693.bin` is installed. Copy the System part of your backup (TWRP: `system.ext4.win`, or a `system.img`) to the
+tablet, then run in a terminal:
 
 ```sh
 sudo milux-firmware-import ~/system.ext4.win
 ```
 
-and reboot. [FIRMWARE.md](FIRMWARE.md) lists the files and what each is for.
+This installs the speaker, Bluetooth and sensor firmware, runs `milux-isp-extract` to install the open baseline
+`isp-ov5693.bin` (monochrome until the chroma LUT is calibrated) plus your unit's `isp-imx179.cal` and
+`isp-ov5693.cal` colour calibration from `libnvodm_imager.so`, then reboot. [FIRMWARE.md](FIRMWARE.md) lists the
+files and what each is for.
 
 ## Using it
 

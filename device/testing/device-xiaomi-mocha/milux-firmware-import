@@ -12,6 +12,7 @@
 # Installs, when found:
 #   etc/firmware/tfa9890*        -> /usr/lib/firmware/tfa9890/       speaker amplifiers (DSP tuning)
 #   etc/firmware/BCM4350C0.hcd   -> /usr/lib/firmware/brcm/BCM4354.xiaomi,mocha.hcd   Bluetooth patchram
+#   vendor/lib/libnvodm_imager.so -> /usr/lib/firmware/nvidia/tegra124/isp-{ov5693.bin,imx179.cal,ov5693.cal}
 #   a sensor hub image, if the backup has one under a sensor hub name (see docs/FIRMWARE.md otherwise)
 # Nothing is sent anywhere; the files stay on this tablet. Reboot afterwards.
 set -eu
@@ -36,7 +37,7 @@ case $SRC in
 		mkdir -p "$T/root"
 		if [ "$base" != "$SRC" ]; then cat "$base"[0-9][0-9][0-9]; else cat "$SRC"; fi |
 			tar -x -C "$T/root" --wildcards '*etc/firmware/tfa9890*' '*etc/firmware/BCM4350C0.hcd' \
-				'*sensorhub*' '*sensor_hub*' 2>/dev/null || true
+				'*vendor/lib/libnvodm_imager.so' '*sensorhub*' '*sensor_hub*' 2>/dev/null || true
 		DIR=$T/root ;;
 	*)
 		if [ -d "$SRC" ]; then
@@ -80,6 +81,18 @@ if [ -n "$hub" ]; then
 	found=1
 else
 	echo "sensors: no sensor hub image found in this backup (see docs/FIRMWARE.md); no auto-rotate without it"
+fi
+
+# camera ISP: open baseline isp-ov5693.bin + per-sensor CCM calibration from libnvodm_imager.so
+ISP_EXTRACT=${MILUX_ISP_EXTRACT:-$(command -v milux-isp-extract || true)}
+imager=$(find "$DIR" -path '*vendor/lib/libnvodm_imager.so' -type f 2>/dev/null | head -1)
+if [ -n "$ISP_EXTRACT" ]; then
+	if [ -n "$imager" ]; then
+		"$ISP_EXTRACT" --lib "$imager" --out-dir "$FW/nvidia/tegra124" && found=1
+	else
+		echo "isp: vendor/lib/libnvodm_imager.so not found; installing open baseline isp-ov5693.bin only"
+		"$ISP_EXTRACT" --open-only --out-dir "$FW/nvidia/tegra124" && found=1
+	fi
 fi
 
 [ $found = 1 ] && echo "Done. Reboot the tablet to use the new firmware." || { echo "Nothing found in $SRC." >&2; exit 1; }

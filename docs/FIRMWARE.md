@@ -9,8 +9,10 @@ of the ROM your unit shipped with): `simg2img system.img system.raw`, then
 `debugfs -R "rdump /etc /vendor /lib/hw <outdir>" system.raw` copies the directories out without mounting.
 **The easy way:** copy your backup to the tablet and run `sudo milux-firmware-import <backup>`, where `<backup>` is
 the stock system as a folder, an ext4 image (`system.raw`, `APP.img`) or a TWRP archive (`system.ext4.win`). It
-installs the speaker and Bluetooth files below under the right names, and the sensor hub image when the backup has
-one under a sensor hub name; then reboot. Nothing leaves the tablet.
+installs the speaker and Bluetooth files below under the right names, the sensor hub image when the backup has one
+under a sensor hub name, and runs `milux-isp-extract` to install the camera ISP configuration (`isp-ov5693.bin`
+open baseline + per-sensor `isp-imx179.cal` and `isp-ov5693.cal` CCM calibration from `vendor/lib/libnvodm_imager.so`);
+then reboot. Nothing leaves the tablet.
 
 Data that lives on the tablet itself (factory calibration, the Bluetooth address) is read on the tablet at runtime
 and needs no extraction.
@@ -20,7 +22,8 @@ and needs no extraction.
 | `/usr/lib/firmware/brcm/BCM4354.xiaomi,mocha.hcd` | BCM4354 Bluetooth patchram (the name btbcm asks for on this board) | the workbench used the patchram LineageOS ships for the Mi Pad (BCM4354_003.001.012.0387, also in the libre-tegra firmware collection); the stock system has the board-tuned original, `/system/etc/firmware/BCM4350C0.hcd` | Bluetooth runs on the chip's ROM firmware |
 | `/usr/lib/firmware/tfa9890/tfa9890_{left,right}*` and `tfa9890.config` | NXP TFA9890 speaker amplifier DSP patch, config, speaker files, presets and EQ | the stock TFA9890 files in your system dump (search it for `tfa9890`); the factory calibration is read from the tablet at runtime | the amplifiers run in DSP bypass |
 | `/usr/lib/firmware/xiaomi/mocha-sensorhub.bin` | the STM32 sensor hub application (accelerometer, gyroscope, magnetometer) | the stock sensor hub firmware in your system dump | no motion sensors, no auto-rotate |
-| `/usr/lib/firmware/nvidia/tegra124/isp-ov5693.bin` | front camera ISP settings | derived from the stock camera tuning in `/system/vendor/lib/libnvodm_imager.so` (the tool is not public yet) | front camera without ISP tuning |
+| `/usr/lib/firmware/nvidia/tegra124/isp-ov5693.bin` | Tegra124 ISP configuration container (both cameras) | generated locally by `milux-isp-extract` (run automatically by `milux-firmware-import`): clean open baseline with BT.601 matrices, linear tone LUT, identity CCM and flat LSC (monochrome until chroma LUT `0x903` is calibrated or replaced with a tuned file) | cameras fail `STREAMON` (`-ENOENT`) |
+| `/usr/lib/firmware/nvidia/tegra124/isp-imx179.cal`, `isp-ov5693.cal` | per-sensor CCM calibration sidecars | parsed locally by `milux-isp-extract` from `/system/vendor/lib/libnvodm_imager.so` in your own backup | default identity colour matrix |
 
 `image/customize-rootfs.sh` installs the files it finds in an `INPUTS` directory laid out as `tfa9890/*`,
 `xiaomi/mocha-sensorhub.bin`, `camera-isp/isp-ov5693.bin` and `brcm/BCM4354.xiaomi,mocha.hcd`
