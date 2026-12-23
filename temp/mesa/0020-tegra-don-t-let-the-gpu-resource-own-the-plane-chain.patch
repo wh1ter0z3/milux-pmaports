@@ -1,0 +1,62 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] tegra: don't let the GPU resource own the plane chain of
+ imported images
+
+The DRI frontend imports multi-planar images (NV12, YUV420, ...) by
+calling resource_from_handle() once per plane, linking the planes through
+pipe_resource::next: it puts the previous plane in templ.next and hands
+its reference over to the new resource.
+
+tegra_screen_resource_from_handle() passed that template unchanged to the
+GPU driver, which copies it, so both the GPU resource and the tegra
+wrapper (memcpy'd from the GPU resource) pointed at the next plane while
+holding only one reference. When the image was destroyed,
+pipe_resource_destroy() of the first plane released the GPU resource,
+whose own destroy walked ->next and freed the next tegra plane; the outer
+loop then dereferenced the freed plane:
+
+  pipe_reference_described () at u_inlines.h:88
+  pipe_resource_destroy () at u_inlines.h:185
+  pipe_resource_reference () at u_inlines.h:200
+  dri2_destroy_image () at dri_helpers.c:319
+  dri2_destroy_image_khr () at egl_dri2.c:2668
+
+This crashed Wayland compositors (sway/wlroots) as soon as a client that
+had shown linux-dmabuf YUV buffers (camera, VA-API video) went away.
+
+Clear next in the template handed to the GPU driver and keep the link on
+the wrapper only.
+---
+--- a/src/gallium/drivers/tegra/tegra_screen.c
++++ b/src/gallium/drivers/tegra/tegra_screen.c
+@@ -246,12 +246,21 @@
+ {
+    struct tegra_screen *screen = to_tegra_screen(pscreen);
+    struct tegra_resource *resource;
++   struct pipe_resource tmpl = *template;
+ 
+    resource = calloc(1, sizeof(*resource));
+    if (!resource)
+       return NULL;
+ 
+-   resource->gpu = screen->gpu->resource_from_handle(screen->gpu, template,
++   /*
++    * Multi-planar imports chain the planes through template->next, and the
++    * new resource takes over the reference to the next plane. Keep that link
++    * on the wrapper only: if the GPU resource had a copy of it as well, the
++    * next plane would be released twice when the image is destroyed.
++    */
++   tmpl.next = NULL;
++
++   resource->gpu = screen->gpu->resource_from_handle(screen->gpu, &tmpl,
+                                                      handle, usage);
+    if (!resource->gpu) {
+       free(resource);
+@@ -261,6 +270,7 @@
+    memcpy(&resource->base, resource->gpu, sizeof(*resource->gpu));
+    pipe_reference_init(&resource->base.reference, 1);
+    resource->base.screen = &screen->base;
++   resource->base.next = template->next;
+ 
+    return &resource->base;
+ }
