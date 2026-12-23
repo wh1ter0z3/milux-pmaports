@@ -1,14 +1,14 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=milux-venc
 pkgver=0.1
-pkgrel=1
-pkgdesc="H.264 encoder on the Tegra124 MSENC engine (raw I420 in, Annex-B out)"
+pkgrel=2
+pkgdesc="H.264 encoder on the Tegra124 MSENC engine (I420 frames or camera dma-bufs in, Annex-B out)"
 url="https://github.com/wh1ter0z3/milux-pmaports"
 arch="armv7"
 license="GPL-3.0-or-later"
-makedepends="linux-headers"
+makedepends="linux-headers mesa-dev"
 options="!check"
-source="milux-venc.c tegra-msenc-uapi.h Makefile"
+source="milux-venc.c venc-gpu.c venc-gpu.h milux-venc-proto.h tegra-msenc-uapi.h Makefile"
 builddir="$srcdir"
 
 build() {
@@ -19,7 +19,10 @@ package() {
 	make DESTDIR="$pkgdir" PREFIX=/usr install
 }
 sha512sums="
-dc5aac21213a51fd1ce3a75b2a80aec69a24c6654a4f117c2bb8778e938ab2197eec0752d3d28dca2c2cccf99d9385a4d95553c52d0ebf92b00798d043b8aa79  milux-venc.c
-79c6fc45f486974e3b5f5b81e9d7faac448003efb7215b028553ccf38e9215154f6f6201e3d09a44fb005188ccf08b5637fd45ee405e21490c1d9d2b193a8f22  tegra-msenc-uapi.h
-5c16b04a6ac83dbeee77d653cc0d4afb0dca046813b2d6bf7777483ab8c95fee9f43dd8935fa37f24a5c68b2e1f6c58d71753372379225f240ef5e151494b541  Makefile
+87f347fce11b4eb3675c6f5990e331e5a0f263ae3b18c9da31390d1baca7d08640309ccf4962ba79dba5a54bc823c8f99e0afb2d9b612cb2bfa9bebe70f9ef80  milux-venc.c
+7fb9caf6935fff9c320c8b533d72d363960ea3afa6db1535eba191a47d62907c77fd88a2f6c14b4cef50d5f7883a0485b88714b3c7b43f7bf8d4d63b606920d8  venc-gpu.c
+91df0c58ce58f8f984963375d407c5571339342d77ef9259dc386ab0c9f207ec232b39bf8f76b4d1604ed03d8ba5e9b40ffcb6ad9b9fbcb5c59926df187d77f2  venc-gpu.h
+ba07eda50ef2c751afd97f64955c87e3c23236a3d4b2f46997c64992c0548bb398233737ea15d0d2a0df6cd7719d3e7d4c2a88fb5c4a9690439638bd5f808162  milux-venc-proto.h
+cb173e8b84d2b755a0134a0ef873c8ebe09414ca1a8839b6c8d064b1de9c20121de6ed87f1fc9845a0e6b748f61cddea2bbe2062cc831388b3138a7c5452e8f1  tegra-msenc-uapi.h
+f84eeb94cd3f8689bafa909c338ef046f8bfd25e95f380e5141b74dd3698fb66c38a4ea9f3c8472e0259cfd3d9f97881952fec4e0f4aa0842514b103bd9067c3  Makefile
 "

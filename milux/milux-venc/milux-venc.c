@@ -13,7 +13,11 @@
  *  - frame-level rate control (the firmware runs in constant-QP mode and the
  *    QP of each frame is chosen here)
  *
- * Usage: milux-venc -s WxH [-r fps] [-b bitrate] [-q qp] [-g gop] [-f] [-v]
+ * With -d the frames come as camera dma-bufs on a socket instead
+ * (milux-venc-proto.h) and the GPU tiles them straight into the engine's
+ * input (venc-gpu.c): no pixel passes through the CPU.
+ *
+ * Usage: milux-venc -s WxH [-r fps] [-b bitrate] [-q qp] [-g gop] [-f] [-d] [-v]
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -26,10 +30,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "tegra-msenc-uapi.h"
+#include "venc-gpu.h"
 
 /* work area layout (byte offsets, all 256-byte aligned) */
 #define OFF_SETUP	0x0000000
@@ -44,6 +50,8 @@
 #define OFF_UV		0x1800000
 #define IN_Y_STEP	0x0800000	/* second input slot (tiled while the first encodes) */
 #define IN_UV_STEP	0x0400000	/* 1920x1088: Y 2 MiB, UV 1 MiB per slot */
+#define GPU_Y_STEP	0x0200000	/* -d: three input slots the GPU writes */
+#define GPU_UV_STEP	0x0100000
 #define OFF_REC0	0x2000000	/* recon/ref slots: 32 MiB aligned, and the  */
 #define OFF_REC1	0x4000000	/* writer's row -1 lands at slot + 32M - 64K */
 #define OFF_COL0	0x5000000
@@ -358,9 +366,10 @@ static void rc_update(struct venc *e, int idr, int qp, double bits)
 
 /* ----------------------------------------------------------------- job -- */
 
-static int run_job(struct venc *e, int frame, int idr, int f, int slot)
+/* in_y/in_uv: the input planes; cpu_input: the CPU wrote them (clean the cache) */
+static int run_job(struct venc *e, int frame, int idr, int f, uint32_t in_y, uint32_t in_uv,
+		   int cpu_input)
 {
-	uint32_t in_y = OFF_Y + slot * IN_Y_STEP, in_uv = OFF_UV + slot * IN_UV_STEP;
 	struct tegra_msenc_job job;
 	uint32_t rec = (f & 1) ? OFF_REC1 : OFF_REC0;
 	uint32_t ref = (f & 1) ? OFF_REC0 : OFF_REC1;
@@ -393,7 +402,8 @@ static int run_job(struct venc *e, int frame, int idr, int f, int slot)
 #undef B
 	job.num_methods = n;
 	/* cache maintenance only for what the CPU touched */
-	job.num_to_device = 4;
+	/* never the GPU's input: a clean would write stale CPU lines over its picture */
+	job.num_to_device = cpu_input ? 4 : 2;
 	job.to_device[0] = (struct tegra_msenc_range){ OFF_SETUP, 0x600 };
 	job.to_device[1] = (struct tegra_msenc_range){ OFF_STAT, 256 };
 	job.to_device[2] = (struct tegra_msenc_range){ in_y, (uint32_t)e->mbx * 16 * e->hp };
@@ -489,10 +499,230 @@ static void *reader_thread(void *arg)
 	return NULL;
 }
 
+struct enc_state {
+	uint8_t hdr[512];
+	size_t hdr_len;
+	long nframes;
+	double t_hw;
+};
+
+/* one frame from the input planes to stdout; < 0: stop */
+static int encode_one(struct venc *e, struct enc_state *es, uint32_t in_y, uint32_t in_uv,
+		      int cpu_input)
+{
+	int f = (int)(es->nframes % e->gop), idr = f == 0, qp, ret;
+	uint32_t nbytes;
+	struct timespec t0, t1;
+
+	qp = rc_qp(e, idr);
+	build_setup(e, e->mem + OFF_SETUP, idr, f, qp);
+	memset(e->mem + OFF_STAT, 0, 256);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	ret = run_job(e, f, idr, (int)es->nframes, in_y, in_uv, cpu_input);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	if (ret < 0) {
+		fprintf(stderr, "milux-venc: frame %ld failed: %s\n", es->nframes, strerror(-ret));
+		return ret;
+	}
+	es->t_hw += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+	nbytes = get32(e->mem, OFF_STAT + 17 * 4);
+	if (!nbytes || nbytes > BS_SIZE) {
+		fprintf(stderr, "milux-venc: frame %ld: bad size %u\n", es->nframes, nbytes);
+		return -EIO;
+	}
+	sync_range(e, OFF_BS, nbytes, 0);
+	if (idr && write_full(1, es->hdr, es->hdr_len) < 0)
+		return -EPIPE;
+	if (write_full(1, e->mem + OFF_BS, nbytes) < 0)
+		return -EPIPE;
+	rc_update(e, idr, qp, nbytes * 8.0);
+	if (idr)
+		e->idr_id++;
+	if (e->verbose > 1)
+		fprintf(stderr, "frame %ld %s qp %d %u B\n", es->nframes, idr ? "I" : "P", qp, nbytes);
+	es->nframes++;
+	return 0;
+}
+
+/* ------------------------------------------------------- -d: GPU input -- */
+
+#define GPU_SLOTS 3
+
+struct gpu_in {
+	struct venc *e;
+	pthread_mutex_t mtx;
+	pthread_cond_t cond;
+	int init;			/* 1 ready, -1 failed */
+	int ready, enc, last;		/* slots: newest unencoded picture, being encoded, last encoded */
+	unsigned long pictures;
+	int eof;
+	uint32_t y_off[GPU_SLOTS], uv_off[GPU_SLOTS];
+};
+
+static int sock_send(int type, unsigned int idx)
+{
+	struct venc_msg m = { .type = (uint32_t)type, .idx = idx };
+
+	return send(0, &m, sizeof(m), MSG_NOSIGNAL) == sizeof(m) ? 0 : -1;
+}
+
+/* one message; *fd: an attached fd or -1. 0 on end of stream */
+static ssize_t sock_recv(struct venc_msg *m, int *fd)
+{
+	char cbuf[CMSG_SPACE(sizeof(int))];
+	struct iovec iov = { .iov_base = m, .iov_len = sizeof(*m) };
+	struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1,
+			     .msg_control = cbuf, .msg_controllen = sizeof(cbuf) };
+	ssize_t n;
+
+	*fd = -1;
+	do
+		n = recvmsg(0, &mh, MSG_CMSG_CLOEXEC);
+	while (n < 0 && errno == EINTR);
+	for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c))
+		if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+			memcpy(fd, CMSG_DATA(c), sizeof(int));
+	return n;
+}
+
+/* the GPU's own thread (EGL context): socket messages, tiling into a free slot */
+static void *gpu_thread(void *arg)
+{
+	struct gpu_in *gi = arg;
+	struct venc *e = gi->e;
+	struct gtile *g = gtile_new(e->w, e->h, e->flip, e->fd, GPU_SLOTS, gi->y_off, gi->uv_off);
+
+	pthread_mutex_lock(&gi->mtx);
+	gi->init = g ? 1 : -1;
+	pthread_cond_broadcast(&gi->cond);
+	pthread_mutex_unlock(&gi->mtx);
+	sock_send(g ? VENC_READY : VENC_FAIL, 0);
+
+	while (g) {
+		struct venc_msg m;
+		int fd, slot;
+		ssize_t n = sock_recv(&m, &fd);
+
+		if (n != sizeof(m) || m.type == VENC_END) {
+			if (fd >= 0)
+				close(fd);
+			break;
+		}
+		if (m.type == VENC_BUF) {
+			if (fd < 0 || gtile_import(g, m.idx, fd, m.stride) < 0)
+				fprintf(stderr, "milux-venc: buffer %u not usable\n", m.idx);
+			if (fd >= 0)
+				close(fd);
+			continue;
+		}
+		if (fd >= 0)
+			close(fd);
+		if (m.type != VENC_FRAME)
+			continue;
+
+		pthread_mutex_lock(&gi->mtx);
+		for (slot = 0; slot < GPU_SLOTS; slot++)
+			if (slot != gi->ready && slot != gi->enc && slot != gi->last)
+				break;
+		pthread_mutex_unlock(&gi->mtx);
+		int err = slot < GPU_SLOTS ? gtile_draw(g, m.idx, slot) : -1;
+		sock_send(VENC_DONE, m.idx);	/* the GPU is done with the camera buffer */
+		if (err < 0)
+			continue;
+		pthread_mutex_lock(&gi->mtx);
+		gi->ready = slot;		/* a newer picture replaces an unencoded one */
+		gi->pictures++;
+		pthread_cond_broadcast(&gi->cond);
+		pthread_mutex_unlock(&gi->mtx);
+	}
+
+	pthread_mutex_lock(&gi->mtx);
+	gi->eof = 1;
+	pthread_cond_broadcast(&gi->cond);
+	pthread_mutex_unlock(&gi->mtx);
+	return NULL;
+}
+
+static double mono_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* -d: one frame every 1/fps s, the newest picture or the last one again */
+static int run_gpu(struct venc *e, struct enc_state *es)
+{
+	struct gpu_in gi = { .e = e, .mtx = PTHREAD_MUTEX_INITIALIZER,
+			     .cond = PTHREAD_COND_INITIALIZER, .ready = -1, .enc = -1, .last = -1 };
+	uint32_t ysz = gtile_plane_bytes(e->w, e->h, 0), uvsz = gtile_plane_bytes(e->w, e->h, 1);
+	pthread_t th;
+	double t0 = 0, period = 1.0 / e->fps;
+	unsigned long dups = 0;
+	int ret = 0;
+
+	if (ysz > GPU_Y_STEP || uvsz > GPU_UV_STEP) {
+		sock_send(VENC_FAIL, 0);
+		return -EINVAL;
+	}
+	for (int s = 0; s < GPU_SLOTS; s++) {
+		gi.y_off[s] = OFF_Y + s * GPU_Y_STEP;
+		gi.uv_off[s] = OFF_UV + s * GPU_UV_STEP;
+	}
+	if (pthread_create(&th, NULL, gpu_thread, &gi) != 0)
+		return -ENOMEM;
+
+	for (;;) {
+		int slot;
+
+		pthread_mutex_lock(&gi.mtx);
+		while (!gi.eof && gi.init >= 0 && gi.ready < 0 && gi.last < 0)
+			pthread_cond_wait(&gi.cond, &gi.mtx);
+		if (gi.eof || gi.init < 0) {
+			pthread_mutex_unlock(&gi.mtx);
+			break;
+		}
+		if (gi.ready >= 0) {
+			slot = gi.ready;
+			gi.ready = -1;
+		} else {
+			slot = gi.last;
+			dups++;
+		}
+		gi.enc = slot;
+		pthread_mutex_unlock(&gi.mtx);
+
+		if (!t0)
+			t0 = mono_s();
+		ret = encode_one(e, es, gi.y_off[slot], gi.uv_off[slot], 0);
+
+		pthread_mutex_lock(&gi.mtx);
+		gi.last = slot;
+		gi.enc = -1;
+		pthread_mutex_unlock(&gi.mtx);
+		if (ret < 0)
+			break;
+
+		/* the next frame's time; far behind (> 0.5 s): skip frames, keep the clock */
+		double next = t0 + es->nframes * period, now = mono_s();
+		if (now > next + 0.5)
+			es->nframes += (long)((now - next) / period);
+		else if (next > now) {
+			struct timespec ts = { (time_t)(next - now), (long)((next - now - (time_t)(next - now)) * 1e9) };
+			nanosleep(&ts, NULL);
+		}
+	}
+	if (e->verbose)
+		fprintf(stderr, "milux-venc: %lu pictures from the camera, %lu repeated\n", gi.pictures, dups);
+	/* the GPU thread may sit in recvmsg(): exit takes it down */
+	return ret;
+}
+
 static void usage(void)
 {
-	fprintf(stderr, "usage: milux-venc -s WxH [-r fps] [-b bitrate] [-q qp] [-g gop] [-f] [-v]\n"
-		"  stdin: raw I420 frames, stdout: H.264 Annex B\n"
+	fprintf(stderr, "usage: milux-venc -s WxH [-r fps] [-b bitrate] [-q qp] [-g gop] [-f] [-d] [-v]\n"
+		"  stdin: raw I420 frames (-d: a socket with dma-bufs), stdout: H.264 Annex B\n"
 		"  -b bits/s (default 6000000 for 720p, 12000000 for 1080p), -q constant QP,\n"
 		"  -g IDR interval (default 2*fps, max 127), -f turn the picture 180 degrees\n");
 	exit(2);
@@ -502,13 +732,12 @@ int main(int argc, char **argv)
 {
 	struct venc e = { .fps = 30, .gop = 0 };
 	struct tegra_msenc_info info;
-	uint8_t hdr[512], *frame;
-	size_t fsz, hdr_len;
-	int c, ret = 0;
-	long nframes = 0;
-	double t_hw = 0;
+	struct enc_state es = { 0 };
+	uint8_t *frame;
+	size_t fsz;
+	int c, ret = 0, dmabuf = 0;
 
-	while ((c = getopt(argc, argv, "s:r:b:q:g:fv")) != -1) {
+	while ((c = getopt(argc, argv, "s:r:b:q:g:fdv")) != -1) {
 		switch (c) {
 		case 's': if (sscanf(optarg, "%dx%d", &e.w, &e.h) != 2) usage(); break;
 		case 'r': e.fps = atoi(optarg); break;
@@ -516,6 +745,7 @@ int main(int argc, char **argv)
 		case 'q': e.fixed_qp = atoi(optarg); break;
 		case 'g': e.gop = atoi(optarg); break;
 		case 'f': e.flip = 1; break;
+		case 'd': dmabuf = 1; break;
 		case 'v': e.verbose++; break;
 		default: usage();
 		}
@@ -543,6 +773,8 @@ int main(int argc, char **argv)
 	e.fd = open("/dev/tegra-msenc", O_RDWR | O_CLOEXEC);
 	if (e.fd < 0) {
 		perror("milux-venc: /dev/tegra-msenc");
+		if (dmabuf)
+			sock_send(VENC_FAIL, 0);
 		return 1;
 	}
 	if (ioctl(e.fd, TEGRA_MSENC_IOC_INFO, &info) < 0 || info.work_size < WORK_MIN) {
@@ -561,26 +793,30 @@ int main(int argc, char **argv)
 	sync_range(&e, OFF_RC, 0x1000, 1);
 	sync_range(&e, OFF_ME0, OFF_BS - OFF_ME0, 1);
 
-	fsz = (size_t)e.w * e.h * 3 / 2;
-	frame = malloc(fsz);
-	if (!frame)
-		return 1;
-	hdr_len = write_sps_pps(&e, hdr);
+	es.hdr_len = write_sps_pps(&e, es.hdr);
 	if (e.verbose)
 		fprintf(stderr, "milux-venc: %dx%d (%dx%d MBs) %d fps, gop %d, %s %.0f, clk %u\n",
 			e.w, e.h, e.mbx, e.mby, e.fps, e.gop, e.fixed_qp ? "qp" : "bitrate",
 			e.fixed_qp ? (double)e.fixed_qp : e.bitrate, info.clk_rate);
 
+	if (dmabuf) {
+		ret = run_gpu(&e, &es);
+		if (e.verbose && es.nframes)
+			fprintf(stderr, "milux-venc: %ld frames, %.1f ms/frame in the job\n",
+				es.nframes, es.t_hw / es.nframes);
+		return ret < 0 ? 1 : 0;
+	}
+
+	fsz = (size_t)e.w * e.h * 3 / 2;
+	frame = malloc(fsz);
+	if (!frame)
+		return 1;
 	struct reader rd = { .e = &e, .frame = frame, .fsz = fsz,
 			     .mtx = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
 	pthread_t rth;
 	if (pthread_create(&rth, NULL, reader_thread, &rd) != 0)
 		return 1;
 	for (int slot = 0;; slot ^= 1) {
-		int f = (int)(nframes % e.gop), idr = f == 0, qp;
-		uint32_t nbytes;
-		struct timespec t0, t1;
-
 		pthread_mutex_lock(&rd.mtx);
 		while (!rd.full[slot] && !rd.eof)
 			pthread_cond_wait(&rd.cond, &rd.mtx);
@@ -588,45 +824,21 @@ int main(int argc, char **argv)
 		pthread_mutex_unlock(&rd.mtx);
 		if (!have)
 			break;
-		qp = rc_qp(&e, idr);
-		build_setup(&e, e.mem + OFF_SETUP, idr, f, qp);
-		memset(e.mem + OFF_STAT, 0, 256);
-		clock_gettime(CLOCK_MONOTONIC, &t0);
-		ret = run_job(&e, f, idr, (int)nframes, slot);
-		clock_gettime(CLOCK_MONOTONIC, &t1);
+		ret = encode_one(&e, &es, OFF_Y + slot * IN_Y_STEP, OFF_UV + slot * IN_UV_STEP, 1);
 		pthread_mutex_lock(&rd.mtx);
 		rd.full[slot] = 0;		/* the engine is done with it: the reader may refill it */
 		pthread_cond_broadcast(&rd.cond);
 		pthread_mutex_unlock(&rd.mtx);
-		if (ret < 0) {
-			fprintf(stderr, "milux-venc: frame %ld failed: %s\n", nframes, strerror(-ret));
+		if (ret < 0)
 			break;
-		}
-		t_hw += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-		nbytes = get32(e.mem, OFF_STAT + 17 * 4);
-		if (!nbytes || nbytes > BS_SIZE) {
-			fprintf(stderr, "milux-venc: frame %ld: bad size %u\n", nframes, nbytes);
-			ret = -EIO;
-			break;
-		}
-		sync_range(&e, OFF_BS, nbytes, 0);
-		if (idr && write_full(1, hdr, hdr_len) < 0)
-			break;
-		if (write_full(1, e.mem + OFF_BS, nbytes) < 0)
-			break;
-		rc_update(&e, idr, qp, nbytes * 8.0);
-		if (idr)
-			e.idr_id++;
-		if (e.verbose > 1)
-			fprintf(stderr, "frame %ld %s qp %d %u B\n", nframes, idr ? "I" : "P", qp, nbytes);
-		nframes++;
 	}
 	pthread_mutex_lock(&rd.mtx);
 	rd.quit = 1;
 	pthread_cond_broadcast(&rd.cond);
 	pthread_mutex_unlock(&rd.mtx);
-	if (e.verbose && nframes)
-		fprintf(stderr, "milux-venc: %ld frames, %.1f ms/frame in the job\n", nframes, t_hw / nframes);
+	if (e.verbose && es.nframes)
+		fprintf(stderr, "milux-venc: %ld frames, %.1f ms/frame in the job\n", es.nframes,
+			es.t_hw / es.nframes);
 	if (!rd.eof)		/* stopped early: the reader may still be in read() or tiling; exit takes it down */
 		return ret < 0 ? 1 : 0;
 	pthread_join(rth, NULL);
