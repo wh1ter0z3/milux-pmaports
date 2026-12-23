@@ -1,0 +1,173 @@
+From dbbdfd9dfb9cba4ca46e11348d85f3c5329a4bcf Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 06:08:20 +0530
+Subject: [PATCH] media: tegra-msenc: core DVFS up to 480 MHz on Tegra124
+
+Add the MSENC core-voltage table (the VDE's row of L4T's tegra12_dvfs.c:
+up to 480 MHz at 1.10 V, 528 MHz at 1.15 V on the faster bins) and attach
+the encoder to pd_core.
+
+Load the table with devm_tegra_core_dev_init_opp_table_common(): it
+registers the SoC speedo and process IDs that every Tegra124 entry is
+qualified with (opp-supported-hw), which a plain OPP table load leaves
+out, dropping all entries. The driver already raises the voltage before
+pll_c3 and lowers it after; genpd drops the vote when the encoder
+runtime-suspends.
+---
+ .../boot/dts/nvidia/tegra124-core-dvfs.dtsi   | 100 ++++++++++++++++++
+ .../media/platform/nvidia/tegra-msenc/msenc.c |  14 ++-
+ 2 files changed, 112 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-core-dvfs.dtsi b/arch/arm/boot/dts/nvidia/tegra124-core-dvfs.dtsi
+index b496f16fa..0e34be15b 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-core-dvfs.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124-core-dvfs.dtsi
+@@ -337,6 +337,100 @@ opp-528000000-1150 {
+ 		};
+ 	};
+ 
++	msenc_dvfs_opp_table: opp-table-msenc {
++		compatible = "operating-points-v2";
++
++		opp-120000000-800 {
++			opp-hz = /bits/ 64 <120000000>;
++			opp-supported-hw = <0x1 0x1>, <0x1 0x2>, <0x2 0x3>;
++			required-opps = <&core_opp_800>;
++		};
++
++		opp-216000000-850 {
++			opp-hz = /bits/ 64 <216000000>;
++			opp-supported-hw = <0x1 0x1>;
++			required-opps = <&core_opp_850>;
++		};
++
++		opp-228000000-850 {
++			opp-hz = /bits/ 64 <228000000>;
++			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
++			required-opps = <&core_opp_850>;
++		};
++
++		opp-276000000-900 {
++			opp-hz = /bits/ 64 <276000000>;
++			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
++			required-opps = <&core_opp_900>;
++		};
++
++		opp-288000000-900 {
++			opp-hz = /bits/ 64 <288000000>;
++			opp-supported-hw = <0x1 0x1>;
++			required-opps = <&core_opp_900>;
++		};
++
++		opp-336000000-950 {
++			opp-hz = /bits/ 64 <336000000>;
++			opp-supported-hw = <0x1 0x1>;
++			required-opps = <&core_opp_950>;
++		};
++
++		opp-348000000-950 {
++			opp-hz = /bits/ 64 <348000000>;
++			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
++			required-opps = <&core_opp_950>;
++		};
++
++		opp-384000000-1000 {
++			opp-hz = /bits/ 64 <384000000>;
++			opp-supported-hw = <0x1 0x1>;
++			required-opps = <&core_opp_1000>;
++		};
++
++		opp-396000000-1000 {
++			opp-hz = /bits/ 64 <396000000>;
++			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
++			required-opps = <&core_opp_1000>;
++		};
++
++		opp-432000000-1050 {
++			opp-hz = /bits/ 64 <432000000>;
++			opp-supported-hw = <0x1 0x1>;
++			required-opps = <&core_opp_1050>;
++		};
++
++		opp-444000000-1050 {
++			opp-hz = /bits/ 64 <444000000>;
++			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
++			required-opps = <&core_opp_1050>;
++		};
++
++		opp-456000000-1100 {
++			opp-hz = /bits/ 64 <456000000>;
++			opp-supported-hw = <0x1 0x1>;
++			required-opps = <&core_opp_1100>;
++		};
++
++		opp-480000000-1100 {
++			opp-hz = /bits/ 64 <480000000>;
++			opp-supported-hw = <0x1 0x2>, <0x2 0x3>;
++			required-opps = <&core_opp_1100>;
++		};
++
++		opp-480000000-1150 {
++			opp-hz = /bits/ 64 <480000000>;
++			opp-supported-hw = <0x1 0x1>;
++			required-opps = <&core_opp_1150>;
++		};
++
++		opp-528000000-1150 {
++			opp-hz = /bits/ 64 <528000000>;
++			opp-supported-hw = <0x2 0x3>;
++			required-opps = <&core_opp_1150>;
++		};
++	};
++
+ 	sdmmc_dvfs_opp_table: opp-table-sdmmc {
+ 		compatible = "operating-points-v2";
+ 		/* sdmmc1/sdmmc3; any clock needs 900 mV, nothing listed at 800/850 mV */
+@@ -456,6 +550,12 @@ &vde {
+ 	power-domains = <&pd_core>;
+ };
+ 
++/* MSENC: same core-voltage table as the VDE in L4T (tegra12_dvfs.c), up to 480 MHz at 1.10 V */
++&{/host1x@50000000/msenc@544c0000} {
++	operating-points-v2 = <&msenc_dvfs_opp_table>;
++	power-domains = <&pd_core>;
++};
++
+ &{/mmc@700b0000} {
+ 	operating-points-v2 = <&sdmmc_dvfs_opp_table>;
+ 	power-domains = <&pd_core>;
+diff --git a/drivers/media/platform/nvidia/tegra-msenc/msenc.c b/drivers/media/platform/nvidia/tegra-msenc/msenc.c
+index 7304c107d..6ba883069 100644
+--- a/drivers/media/platform/nvidia/tegra-msenc/msenc.c
++++ b/drivers/media/platform/nvidia/tegra-msenc/msenc.c
+@@ -55,6 +55,7 @@
+ #include "tegra-msenc-uapi.h"
+ #include <linux/vmalloc.h>
+ 
++#include <soc/tegra/common.h>
+ #include <soc/tegra/pmc.h>
+ 
+ #define MSENC_FIRMWARE			"nvidia/tegra124/nvenc.bin"
+@@ -1830,8 +1831,17 @@ static int tegra_msenc_probe(struct platform_device *pdev)
+ 
+ 	msenc_iommu_init(msenc);
+ 
+-	err = devm_pm_opp_of_add_table(dev);
+-	if (!err && dev_pm_opp_get_opp_count(dev) > 0) {
++	/*
++	 * Core DVFS (pd_core): the Tegra helper registers the SoC speedo and
++	 * process IDs for opp-supported-hw (a plain OPP table would drop every
++	 * entry of the Tegra124 table) and syncs the vote with the current
++	 * clock. Without an OPP table the clock stays at or below 348 MHz.
++	 * The vote is dropped by genpd whenever the encoder runtime-suspends.
++	 */
++	err = devm_tegra_core_dev_init_opp_table_common(dev);
++	if (err)
++		return dev_err_probe(dev, err, "failed to set up the OPP table\n");
++	if (dev_pm_opp_get_opp_count(dev) > 0) {
+ 		msenc->has_opp = true;
+ 		dev_info(dev, "OPP table loaded (%d entries)\n",
+ 			 dev_pm_opp_get_opp_count(dev));
+-- 
+2.53.0
+
