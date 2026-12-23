@@ -1,0 +1,188 @@
+From b3db7474e95d8544a3bcc71188d5c319bac203be Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 09:29:41 +0530
+Subject: [PATCH 3/4] export NV12 chroma as its own udmabuf for
+ nouveau
+
+nouveau rejects dma-buf imports with a non-zero plane offset, so mpv's
+EGL interop failed on the GR88 layer. Pad the luma plane to a page
+multiple and export the chroma plane as a second udmabuf over the same
+memfd. mpv --hwdec=vaapi now plays 1080p30 with no drops and 1080p60
+with 2.5% drops under sway.
+---
+ src/surface.c      | 55 ++++++++++++++++++++++++++++++++++++++--------
+ src/v4l2_request.h |  5 +++++
+ 2 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/src/surface.c b/src/surface.c
+index 3184891..f09ba2c 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -284,6 +284,8 @@ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
+ 		if (backing->dmabuf_fd[i] >= 0)
+ 			close(backing->dmabuf_fd[i]);
+ 	}
++	if (backing->uv_fd >= 0)
++		close(backing->uv_fd);
+ 
+ 	free(backing);
+ 	surface->backing = NULL;
+@@ -307,6 +309,7 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+ 		backing->dmabuf_fd[i] = -1;
++	backing->uv_fd = -1;
+ 
+ 	/* Try each enumerated decoder until one produces the layout. */
+ 	for (unsigned int n = 0; n < drv->nb_decoders; n++) {
+@@ -478,11 +481,18 @@ VAStatus v4l2r_backing_alloc_udmabuf(struct v4l2r_surface *surface,
+ {
+ 	struct v4l2r_surface_backing *backing;
+ 	struct udmabuf_create create = { 0 };
+-	long page = sysconf(_SC_PAGESIZE);
+-	size_t size = (size_t)pitch * height * 3 / 2;
+-	int devfd, memfd, fd;
+-
+-	size = (size + page - 1) & ~(size_t)(page - 1);
++	size_t page = sysconf(_SC_PAGESIZE);
++	size_t luma, size;
++	int devfd, memfd, fd, uv_fd;
++
++	/* Pad the height so the chroma plane starts on a page boundary: it
++	 * gets its own udmabuf (offset 0) for importers that reject plane
++	 * offsets. */
++	while (((size_t)pitch * height) % page)
++		height += 2;
++	luma = (size_t)pitch * height;
++	size = luma + luma / 2;
++	size = (size + page - 1) & ~(page - 1);
+ 
+ 	devfd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+ 	if (devfd < 0)
+@@ -502,17 +512,23 @@ VAStatus v4l2r_backing_alloc_udmabuf(struct v4l2r_surface *surface,
+ 	create.offset = 0;
+ 	create.size = size;
+ 	fd = ioctl(devfd, UDMABUF_CREATE, &create);
++	create.offset = luma;
++	create.size = size - luma;
++	uv_fd = fd < 0 ? -1 : ioctl(devfd, UDMABUF_CREATE, &create);
+ 	close(memfd);
+ 	close(devfd);
+-	if (fd < 0) {
++	if (fd < 0 || uv_fd < 0) {
+ 		v4l2r_log("udmabuf allocation of %zu bytes failed: %s\n",
+ 			  size, strerror(errno));
++		if (fd >= 0)
++			close(fd);
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 	}
+ 
+ 	backing = calloc(1, sizeof(*backing));
+ 	if (!backing) {
+ 		close(fd);
++		close(uv_fd);
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+ 	}
+ 	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+@@ -525,6 +541,7 @@ VAStatus v4l2r_backing_alloc_udmabuf(struct v4l2r_surface *surface,
+ 	backing->nb_planes = 1;
+ 	backing->plane_size[0] = size;
+ 	backing->dmabuf_fd[0] = fd;
++	backing->uv_fd = uv_fd;
+ 
+ 	surface->backing = backing;
+ 	return VA_STATUS_SUCCESS;
+@@ -638,6 +655,7 @@ VAStatus v4l2r_surface_capture_view(struct v4l2r_surface *surface,
+ 	const struct v4l2_format *format;
+ 
+ 	memset(view, 0, sizeof(*view));
++	view->uv_fd = -1;
+ 
+ 	if (!ctx || surface->capture_index < 0)
+ 		return VA_STATUS_ERROR_INVALID_SURFACE;
+@@ -693,6 +711,7 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
+ 			    struct v4l2r_frame_view *view)
+ {
+ 	memset(view, 0, sizeof(*view));
++	view->uv_fd = -1;
+ 
+ 	/* With a conversion chain the decode CAPTURE buffer holds the raw
+ 	 * decoder format; what clients see is the converted NV12 backing. */
+@@ -721,6 +740,7 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
+ 	view->height = surface->backing->height;
+ 	view->pitch = surface->backing->pitch;
+ 	view->nb_planes = surface->backing->nb_planes;
++	view->uv_fd = surface->backing->uv_fd;
+ 
+ 	for (unsigned int i = 0; i < surface->backing->nb_planes; i++) {
+ 		view->plane_size[i] = surface->backing->plane_size[i];
+@@ -813,6 +833,23 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
+ 	}
+ #endif
+ 
++	/* Chroma in its own dma-buf (udmabuf backing): no plane offsets. */
++	if (view->uv_fd >= 0 && view->nb_planes == 1 && two_planes &&
++	    modifier == DRM_FORMAT_MOD_LINEAR) {
++		int fd = dup(view->uv_fd);
++
++		if (fd < 0) {
++			close(desc->objects[0].fd);
++			return VA_STATUS_ERROR_OPERATION_FAILED;
++		}
++		desc->num_objects = 2;
++		desc->objects[0].size = offset1;
++		desc->objects[1].fd = fd;
++		desc->objects[1].size = view->plane_size[0] - offset1;
++		desc->objects[1].drm_format_modifier = modifier;
++		offset1 = 0;
++	}
++
+ 	if ((flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS) && two_planes &&
+ 	    view->nb_planes == 1 &&
+ 	    (info->drm_format == DRM_FORMAT_NV12 ||
+@@ -828,7 +865,7 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
+ 		desc->layers[0].pitch[0] = pitch;
+ 		desc->layers[1].drm_format = p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
+ 		desc->layers[1].num_planes = 1;
+-		desc->layers[1].object_index[0] = 0;
++		desc->layers[1].object_index[0] = desc->num_objects - 1;
+ 		desc->layers[1].offset[0] = offset1;
+ 		desc->layers[1].pitch[0] = pitch1;
+ 
+@@ -842,8 +879,8 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
+ 	desc->layers[0].offset[0] = 0;
+ 	desc->layers[0].pitch[0] = pitch;
+ 	if (two_planes) {
+-		desc->layers[0].object_index[1] = view->nb_planes > 1 ? 1 : 0;
+-		desc->layers[0].offset[1] = view->nb_planes > 1 ? 0 : offset1;
++		desc->layers[0].object_index[1] = desc->num_objects - 1;
++		desc->layers[0].offset[1] = desc->num_objects > 1 ? 0 : offset1;
+ 		desc->layers[0].pitch[1] = pitch1;
+ 	}
+ 
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 6a9615e..a507b13 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -170,6 +170,10 @@ struct v4l2r_surface_backing {
+ 	uint32_t plane_size[VIDEO_MAX_PLANES];
+ 	int dmabuf_fd[VIDEO_MAX_PLANES];
+ 	void *map[VIDEO_MAX_PLANES];
++	/* Extra dma-buf covering only the chroma plane of a single-plane NV12
++	 * backing (at offset 0), for importers that cannot take a non-zero
++	 * plane offset (nouveau). -1 when absent. */
++	int uv_fd;
+ };
+ 
+ struct v4l2r_surface {
+@@ -206,6 +210,7 @@ struct v4l2r_frame_view {
+ 	uint32_t plane_size[VIDEO_MAX_PLANES];
+ 	int dmabuf_fd[VIDEO_MAX_PLANES];	/* borrowed, do not close */
+ 	void *map[VIDEO_MAX_PLANES];		/* valid when maps requested */
++	int uv_fd;				/* see v4l2r_surface_backing */
+ };
+ 
+ /* Resolve the memory view of a surface, allocating standalone backing
+-- 
+2.53.0
+

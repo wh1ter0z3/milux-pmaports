@@ -1,0 +1,602 @@
+From c9deead93c0c49123ba453bd5db9f33b4e1cfb5f Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 12:21:20 +0530
+Subject: [PATCH 5/5] detile NB12 on the GPU
+
+The CPU detiler costs ~17 ms per 4K frame on an A15. The converter's
+worker now renders NV12 from the NB12 planes on the GPU (EGL on the
+nouveau render node, the GOB math of gstnb12glconvert), straight into
+the surface backing (luma R8, chroma GR88 via uv_fd); the CPU path stays
+as the fallback (LIBVA_V4L2_REQUEST_CPU_DETILE=1 forces it).
+
+Cache rules found on the way:
+- a capture buffer imported by the GPU for the first time gets a read
+  sync: the CPU held dirty lines from zeroing it, and their write-back
+  overwrote parts of decoded frames under the GPU (frames 1-2 of a
+  90-frame 4K clip, timing dependent);
+- the backing is cleaned once before the GPU first writes it, and a CPU
+  reader (vaGetImage, DeriveImage) invalidates it on map after GPU
+  writes; GPU importers pay nothing.
+
+4K H.264 (90 frames): framemd5 equal to software in 9 of 9 runs; CPU
+1.7-1.95 s vs 2.6-2.9 s with the CPU detiler; the decoder itself stays
+the limit at ~30 fps.
+
+---
+ src/convert.c      |  64 ++++++++-
+ src/meson.build    |   4 +-
+ src/nb12_gpu.c     | 336 +++++++++++++++++++++++++++++++++++++++++++++
+ src/nb12_gpu.h     |  17 +++
+ src/surface.c      |  10 ++
+ src/v4l2_request.h |   3 +
+ 6 files changed, 432 insertions(+), 2 deletions(-)
+ create mode 100644 apps/vaapi/src/nb12_gpu.c
+ create mode 100644 apps/vaapi/src/nb12_gpu.h
+
+diff --git a/src/convert.c b/src/convert.c
+index 09bb82a..20b78d8 100644
+--- a/src/convert.c
++++ b/src/convert.c
+@@ -34,6 +34,7 @@
+ 
+ #include <linux/videodev2.h>
+ 
++#include "nb12_gpu.h"
+ #include "v4l2_request.h"
+ 
+ #define V4L2R_CONVERT_TIMEOUT_MS 2000
+@@ -59,12 +60,17 @@
+ struct sw_job {
+ 	struct v4l2r_surface *surface;
+ 	bool *cpu_access_started;
++	bool *gpu_written;
+ 	int capture_index;
+ 	const uint8_t *src[3];
+ 	uint8_t *dst;
+ 	int dst_fd;
+ 	uint32_t dst_pitch;
+ 	uint32_t dst_height;
++	/* GPU path: the same frame as dma-bufs */
++	int src_fd[3];
++	uint32_t src_size[3];
++	int dst_uv_fd;
+ };
+ 
+ struct v4l2r_sw_convert {
+@@ -77,13 +83,58 @@ struct v4l2r_sw_convert {
+ 	bool busy;		/* cur is being detiled */
+ 	bool stop;
+ 	uint32_t y_pitch, c_pitch, width, height;
++	/* GPU detile (nb12_gpu.c): made on the worker on its first job; 1 in use, -1 off */
++	struct nb12_gpu *gpu;
++	int gpu_state;
+ };
+ 
++/*
++ * The GPU path: GPU writes to the backing, so lines a CPU reader (vaGetImage,
++ * vaapi-copy) cached from an earlier frame must go before it reads; the
++ * backing is marked and the CPU map path (surface.c) invalidates, so GPU
++ * importers (mpv vo=gpu, the compositor) never pay for it.
++ */
++static bool gpu_run(struct v4l2r_sw_convert *sw, const struct sw_job *job)
++{
++	struct dma_buf_sync sync;
++	uint64_t t0 = v4l2r_now_ns();
++
++	if (sw->gpu_state != 1 || job->dst_uv_fd < 0 || job->src_fd[0] < 0)
++		return false;
++	/* lines the CPU dirtied in the backing (allocation, an earlier CPU
++	 * detile) must be written back before the GPU writes, not after */
++	if (!*job->cpu_access_started) {
++		sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
++		ioctl(job->dst_fd, DMA_BUF_IOCTL_SYNC, &sync);
++		sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++		ioctl(job->dst_fd, DMA_BUF_IOCTL_SYNC, &sync);
++		*job->cpu_access_started = true;
++	}
++	if (nb12_gpu_run(sw->gpu, job->src_fd, job->src_size, sw->y_pitch, sw->c_pitch,
++			 job->dst_fd, job->dst_uv_fd, job->dst_pitch, sw->width,
++			 job->dst_height) < 0) {
++		v4l2r_log("GPU detile failed, back to the CPU\n");
++		nb12_gpu_free(sw->gpu);
++		sw->gpu = NULL;
++		sw->gpu_state = -1;
++		return false;
++	}
++	*job->gpu_written = true;	/* CPU readers invalidate on map (surface.c) */
++
++	v4l2r_trace("NB12 GPU detile (surface 0x%08x buf #%d): %.2f ms\n",
++		    job->surface->id, job->capture_index,
++		    (v4l2r_now_ns() - t0) / 1e6);
++	return true;
++}
++
+ static void sw_run(struct v4l2r_sw_convert *sw, const struct sw_job *job)
+ {
+ 	struct dma_buf_sync sync;
+ 	uint64_t t0 = v4l2r_now_ns();
+ 
++	if (gpu_run(sw, job))
++		return;
++
+ 	/* The detiler overwrites the whole frame and nothing else writes it,
+ 	 * so the CPU never needs stale lines invalidated; only the cache clean
+ 	 * of SYNC_END matters (for the GPU). udmabuf builds its sg table in
+@@ -112,6 +163,11 @@ static void *sw_thread(void *arg)
+ 	struct v4l2r_sw_convert *sw = arg;
+ 	struct v4l2r_context *ctx = sw->ctx;
+ 
++	/* the GPU (EGL context, shaders) before the first frame, not inside it */
++	sw->gpu = getenv("LIBVA_V4L2_REQUEST_CPU_DETILE") ? NULL : nb12_gpu_new();
++	sw->gpu_state = sw->gpu ? 1 : -1;
++	v4l2r_log("detiling NB12 on the %s\n", sw->gpu ? "GPU" : "CPU");
++
+ 	pthread_mutex_lock(&ctx->mutex);
+ 	while (!sw->stop) {
+ 		if (!sw->count) {
+@@ -133,6 +189,8 @@ static void *sw_thread(void *arg)
+ 		pthread_cond_broadcast(&sw->cond);
+ 	}
+ 	pthread_mutex_unlock(&ctx->mutex);
++	nb12_gpu_free(sw->gpu);		/* its EGL context is current on this thread */
++	sw->gpu = NULL;
+ 
+ 	return NULL;
+ }
+@@ -214,7 +272,7 @@ static VAStatus convert_setup_nb12(struct v4l2r_context *ctx)
+ 	}
+ 
+ 	ctx->conv = conv;
+-	v4l2r_log("detiling NB12 to NV12 on the CPU (%ux%u, pitch %u)\n",
++	v4l2r_log("detiling NB12 to NV12 (%ux%u, pitch %u)\n",
+ 		  src->width, src->height, src->plane_fmt[0].bytesperline);
+ 
+ 	return VA_STATUS_SUCCESS;
+@@ -283,12 +341,16 @@ static void convert_kick_nb12(struct v4l2r_context *ctx,
+ 	*job = (struct sw_job) {
+ 		.surface = surface,
+ 		.cpu_access_started = &backing->cpu_access_started,
++		.gpu_written = &backing->gpu_written,
+ 		.capture_index = capture_index,
+ 		.src = { view.map[0], view.map[1], view.map[2] },
+ 		.dst = backing->map[0],
+ 		.dst_fd = backing->dmabuf_fd[0],
+ 		.dst_pitch = backing->pitch,
+ 		.dst_height = backing->height,
++		.src_fd = { view.dmabuf_fd[0], view.dmabuf_fd[1], view.dmabuf_fd[2] },
++		.src_size = { view.plane_size[0], view.plane_size[1], view.plane_size[2] },
++		.dst_uv_fd = backing->uv_fd,
+ 	};
+ 	sw->count++;
+ 	surface->convert_pending = true;
+diff --git a/src/meson.build b/src/meson.build
+index 33718db..ba45db0 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -4,6 +4,7 @@ sources = [
+   'context.c',
+   'convert.c',
+   'nb12.c',
++  'nb12_gpu.c',
+   'decode.c',
+   'surface.c',
+   'buffer.c',
+@@ -21,6 +22,7 @@ shared_module('v4l2_request_drv_video',
+               name_prefix: '',
+               include_directories: root_inc,
+               c_args: ['-fvisibility=hidden'],
+-              dependencies: [libva_dep, libdrm_dep, threads_dep],
++              dependencies: [libva_dep, libdrm_dep, threads_dep,
++                              dependency('egl'), dependency('glesv2'), dependency('gbm')],
+               install: true,
+               install_dir: driverdir)
+diff --git a/src/nb12_gpu.c b/src/nb12_gpu.c
+new file mode 100644
+index 0000000..0eea262
+--- /dev/null
++++ b/src/nb12_gpu.c
+@@ -0,0 +1,336 @@
++/*
++ * NB12 (Tegra VDE block-linear) to NV12 on the GPU.
++ *
++ * The CPU detiler (nb12.c) costs about half the decode time at 4K (17 ms per
++ * 3840x2160 frame on one A15). Here the GPU does it: each NB12 plane is
++ * imported from its dma-buf as a pitch-wide R8 texture (the raw bytes, as in
++ * apps/video/gstnb12glconvert.c), and a fragment shader computes the GOB
++ * address of every output byte, rendering straight into the surface's NV12
++ * backing (luma as R8, chroma as GR88; nouveau needs every plane at dma-buf
++ * offset 0, which the backing provides with its separate uv_fd).
++ *
++ * The GPU cannot sample NB12 with a format modifier instead: nouveau only
++ * takes the Tegra sector layout, the VDE writes the desktop one.
++ *
++ * All calls come from the converter's worker thread, which owns the EGL
++ * context. Imports are cached per dma-buf (keyed by inode: fd numbers are
++ * reused, buffers are not).
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#define _GNU_SOURCE
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES3/gl3.h>
++#include <GLES2/gl2ext.h>
++#include <gbm.h>
++#include <linux/dma-buf.h>
++
++#include "nb12_gpu.h"
++
++#ifndef DRM_FORMAT_R8
++#define DRM_FORMAT_R8 0x20203852	/* 'R8  ' */
++#endif
++#ifndef DRM_FORMAT_GR88
++#define DRM_FORMAT_GR88 0x38385247	/* 'GR88' */
++#endif
++
++#define CACHE_SIZE 64
++
++static const char *vs_src =
++	"#version 300 es\n"
++	"void main() {\n"
++	"	vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
++	"	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
++	"}\n";
++
++/* byte (x, y) of a plane: desktop GOB 64x8, block height 1 GOB (nb12.c) */
++#define BL_SRC \
++	"#version 300 es\n" \
++	"precision highp float;\n" \
++	"precision highp int;\n" \
++	"float bl(highp sampler2D t, int pitch, ivec2 p) {\n" \
++	"	int a = (p.x >> 6) * 512 + ((p.x >> 5) & 1) * 256 +\n" \
++	"		((p.y >> 1) & 3) * 64 + ((p.x >> 4) & 1) * 32 +\n" \
++	"		(p.y & 1) * 16 + (p.x & 15);\n" \
++	"	return texelFetch(t, ivec2(a % pitch, (p.y & ~7) + a / pitch), 0).r;\n" \
++	"}\n"
++
++static const char *luma_src = BL_SRC
++	"uniform highp sampler2D ty;\n"
++	"uniform int py;\n"
++	"out vec4 o;\n"
++	"void main() {\n"
++	"	o = vec4(bl(ty, py, ivec2(gl_FragCoord.xy)), 0.0, 0.0, 1.0);\n"
++	"}\n";
++
++static const char *chroma_src = BL_SRC
++	"uniform highp sampler2D tu, tv;\n"
++	"uniform int pc;\n"
++	"out vec4 o;\n"
++	"void main() {\n"
++	"	ivec2 p = ivec2(gl_FragCoord.xy);\n"
++	"	o = vec4(bl(tu, pc, p), bl(tv, pc, p), 0.0, 1.0);\n"
++	"}\n";
++
++struct img {
++	ino_t ino;
++	uint32_t fourcc, w, h, pitch;
++	EGLImageKHR image;
++	GLuint tex, fbo;
++	unsigned long used;
++};
++
++struct nb12_gpu {
++	int drm;
++	struct gbm_device *gbm;
++	EGLDisplay dpy;
++	EGLContext ctx;
++	GLuint luma, chroma;
++	GLint u_py, u_pc;
++	struct img cache[CACHE_SIZE];
++	unsigned long tick;
++};
++
++static PFNEGLCREATEIMAGEKHRPROC create_image;
++static PFNEGLDESTROYIMAGEKHRPROC destroy_image;
++static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_tex;
++
++static GLuint program(const char *fs_src)
++{
++	const char *src[2] = { vs_src, fs_src };
++	GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
++	GLuint prog = glCreateProgram();
++	GLint ok;
++
++	for (int i = 0; i < 2; i++) {
++		GLuint s = glCreateShader(type[i]);
++
++		glShaderSource(s, 1, &src[i], NULL);
++		glCompileShader(s);
++		glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++		if (!ok)
++			return 0;
++		glAttachShader(prog, s);
++	}
++	glLinkProgram(prog);
++	glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++	return ok ? prog : 0;
++}
++
++static int open_render_node(void)
++{
++	char path[64], link[256], drv[512];
++
++	for (int i = 128; i < 136; i++) {
++		snprintf(link, sizeof(link), "/sys/class/drm/renderD%d/device/driver", i);
++		ssize_t n = readlink(link, drv, sizeof(drv) - 1);
++		if (n <= 0)
++			continue;
++		drv[n] = 0;
++		if (strstr(drv, "/nouveau")) {
++			snprintf(path, sizeof(path), "/dev/dri/renderD%d", i);
++			return open(path, O_RDWR | O_CLOEXEC);
++		}
++	}
++	return -1;
++}
++
++struct nb12_gpu *nb12_gpu_new(void)
++{
++	struct nb12_gpu *g = calloc(1, sizeof(*g));
++
++	if (!g)
++		return NULL;
++	g->drm = open_render_node();
++	if (g->drm < 0)
++		goto fail;
++	g->gbm = gbm_create_device(g->drm);
++	if (!g->gbm)
++		goto fail;
++	g->dpy = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, g->gbm, NULL);
++	if (g->dpy == EGL_NO_DISPLAY || !eglInitialize(g->dpy, NULL, NULL))
++		goto fail;
++	eglBindAPI(EGL_OPENGL_ES_API);
++	EGLint cattr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
++	g->ctx = eglCreateContext(g->dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, cattr);
++	if (g->ctx == EGL_NO_CONTEXT ||
++	    !eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->ctx))
++		goto fail;
++	create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
++	destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
++	image_target_tex = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
++		eglGetProcAddress("glEGLImageTargetTexture2DOES");
++	if (!create_image || !destroy_image || !image_target_tex)
++		goto fail;
++
++	g->luma = program(luma_src);
++	g->chroma = program(chroma_src);
++	if (!g->luma || !g->chroma)
++		goto fail;
++	glUseProgram(g->luma);
++	glUniform1i(glGetUniformLocation(g->luma, "ty"), 0);
++	g->u_py = glGetUniformLocation(g->luma, "py");
++	glUseProgram(g->chroma);
++	glUniform1i(glGetUniformLocation(g->chroma, "tu"), 0);
++	glUniform1i(glGetUniformLocation(g->chroma, "tv"), 1);
++	g->u_pc = glGetUniformLocation(g->chroma, "pc");
++	return g;
++
++fail:
++	nb12_gpu_free(g);
++	return NULL;
++}
++
++static void img_drop(struct nb12_gpu *g, struct img *im)
++{
++	if (im->fbo)
++		glDeleteFramebuffers(1, &im->fbo);
++	if (im->tex)
++		glDeleteTextures(1, &im->tex);
++	if (im->image)
++		destroy_image(g->dpy, im->image);
++	memset(im, 0, sizeof(*im));
++}
++
++void nb12_gpu_free(struct nb12_gpu *g)
++{
++	if (!g)
++		return;
++	if (g->ctx) {
++		for (int i = 0; i < CACHE_SIZE; i++)
++			if (g->cache[i].image)
++				img_drop(g, &g->cache[i]);
++		eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++		eglDestroyContext(g->dpy, g->ctx);
++	}
++	if (g->dpy)
++		eglTerminate(g->dpy);
++	if (g->gbm)
++		gbm_device_destroy(g->gbm);
++	if (g->drm >= 0)
++		close(g->drm);
++	free(g);
++}
++
++/* the texture (and, for targets, framebuffer) of a dma-buf, imported once */
++static struct img *img_get(struct nb12_gpu *g, int fd, uint32_t fourcc,
++			   uint32_t w, uint32_t h, uint32_t pitch, int target)
++{
++	struct stat st;
++	struct img *im = NULL, *lru = &g->cache[0];
++
++	if (fstat(fd, &st) < 0)
++		return NULL;
++	for (int i = 0; i < CACHE_SIZE; i++) {
++		struct img *c = &g->cache[i];
++
++		if (c->image && c->ino == st.st_ino && c->fourcc == fourcc &&
++		    c->w == w && c->h == h && c->pitch == pitch && (!target || c->fbo)) {
++			im = c;
++			break;
++		}
++		if (c->used < lru->used)
++			lru = c;
++	}
++	if (!im) {
++		/*
++		 * A source imported for the first time: the CPU may still hold
++		 * dirty lines of it (the pages were zeroed through the cache when
++		 * allocated). Written back after the decoder's frame they would
++		 * overwrite parts of it under the GPU; a read sync drops them, as
++		 * the CPU detiler's own sync does.
++		 */
++		if (!target) {
++			struct dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
++
++			ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++			sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
++			ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++		}
++		EGLint attr[] = {
++			EGL_WIDTH, (EGLint)w, EGL_HEIGHT, (EGLint)h,
++			EGL_LINUX_DRM_FOURCC_EXT, (EGLint)fourcc,
++			EGL_DMA_BUF_PLANE0_FD_EXT, fd,
++			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
++			EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)pitch,
++			EGL_NONE,
++		};
++
++		im = lru;
++		if (im->image)
++			img_drop(g, im);
++		im->image = create_image(g->dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attr);
++		if (im->image == EGL_NO_IMAGE_KHR) {
++			im->image = NULL;
++			return NULL;
++		}
++		im->ino = st.st_ino;
++		im->fourcc = fourcc;
++		im->w = w;
++		im->h = h;
++		im->pitch = pitch;
++		glGenTextures(1, &im->tex);
++		glBindTexture(GL_TEXTURE_2D, im->tex);
++		image_target_tex(GL_TEXTURE_2D, im->image);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++		if (target) {
++			glGenFramebuffers(1, &im->fbo);
++			glBindFramebuffer(GL_FRAMEBUFFER, im->fbo);
++			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++					       GL_TEXTURE_2D, im->tex, 0);
++			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++				img_drop(g, im);
++				return NULL;
++			}
++		}
++	}
++	im->used = ++g->tick;
++	return im;
++}
++
++int nb12_gpu_run(struct nb12_gpu *g, const int src_fd[3], const uint32_t src_size[3],
++		 uint32_t y_pitch, uint32_t c_pitch, int dst_y_fd, int dst_uv_fd,
++		 uint32_t dst_pitch, uint32_t width, uint32_t height)
++{
++	struct img *sy = img_get(g, src_fd[0], DRM_FORMAT_R8, y_pitch, src_size[0] / y_pitch, y_pitch, 0);
++	struct img *su = img_get(g, src_fd[1], DRM_FORMAT_R8, c_pitch, src_size[1] / c_pitch, c_pitch, 0);
++	struct img *sv = img_get(g, src_fd[2], DRM_FORMAT_R8, c_pitch, src_size[2] / c_pitch, c_pitch, 0);
++	struct img *dy = img_get(g, dst_y_fd, DRM_FORMAT_R8, width, height, dst_pitch, 1);
++	struct img *duv = img_get(g, dst_uv_fd, DRM_FORMAT_GR88, width / 2, height / 2, dst_pitch, 1);
++
++	if (!sy || !su || !sv || !dy || !duv)
++		return -1;
++
++	glUseProgram(g->luma);
++	glUniform1i(g->u_py, (GLint)y_pitch);
++	glBindFramebuffer(GL_FRAMEBUFFER, dy->fbo);
++	glViewport(0, 0, width, height);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, sy->tex);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++
++	glUseProgram(g->chroma);
++	glUniform1i(g->u_pc, (GLint)c_pitch);
++	glBindFramebuffer(GL_FRAMEBUFFER, duv->fbo);
++	glViewport(0, 0, width / 2, height / 2);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, su->tex);
++	glActiveTexture(GL_TEXTURE1);
++	glBindTexture(GL_TEXTURE_2D, sv->tex);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++
++	glFinish();
++	return glGetError() == GL_NO_ERROR ? 0 : -1;
++}
+diff --git a/src/nb12_gpu.h b/src/nb12_gpu.h
+new file mode 100644
+index 0000000..152fc6d
+--- /dev/null
++++ b/src/nb12_gpu.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef NB12_GPU_H
++#define NB12_GPU_H
++
++#include <stdint.h>
++
++struct nb12_gpu;
++
++/* EGL on the nouveau render node, made current on the calling thread; NULL if unavailable */
++struct nb12_gpu *nb12_gpu_new(void);
++void nb12_gpu_free(struct nb12_gpu *g);
++/* NB12 planes (dma-bufs) -> NV12 backing (luma dma-buf, chroma dma-buf at offset 0); 0 when written */
++int nb12_gpu_run(struct nb12_gpu *g, const int src_fd[3], const uint32_t src_size[3],
++		 uint32_t y_pitch, uint32_t c_pitch, int dst_y_fd, int dst_uv_fd,
++		 uint32_t dst_pitch, uint32_t width, uint32_t height);
++
++#endif
+diff --git a/src/surface.c b/src/surface.c
+index f09ba2c..f69a325 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -16,6 +16,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
++#include <linux/dma-buf.h>
+ #include <sys/mman.h>
+ #include <linux/udmabuf.h>
+ #include <unistd.h>
+@@ -760,6 +761,15 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
+ 			}
+ 			view->map[i] = surface->backing->map[i];
+ 		}
++		/* the GPU wrote it: drop what the CPU cached from earlier frames */
++		if (surface->backing->gpu_written) {
++			struct dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
++
++			ioctl(surface->backing->dmabuf_fd[0], DMA_BUF_IOCTL_SYNC, &sync);
++			sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
++			ioctl(surface->backing->dmabuf_fd[0], DMA_BUF_IOCTL_SYNC, &sync);
++			surface->backing->gpu_written = false;
++		}
+ 	}
+ 
+ 	return VA_STATUS_SUCCESS;
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 2b952b4..9f1f08e 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -176,6 +176,9 @@ struct v4l2r_surface_backing {
+ 	int uv_fd;
+ 	/* DMA_BUF_SYNC_START done once on dmabuf_fd[0] (see convert.c). */
+ 	bool cpu_access_started;
++	/* Written by the GPU detiler since the last CPU map: a CPU reader must
++	 * invalidate its cache first (surface.c). */
++	bool gpu_written;
+ };
+ 
+ struct v4l2r_surface {
+-- 
+2.53.0
+

@@ -1,0 +1,414 @@
+From 64068419ca614fa8218586a98a236565aab8fc00 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 09:23:27 +0530
+Subject: [PATCH 2/4] report failed decodes, detile NB12 on a
+ worker thread
+
+Frames the kernel flags with V4L2_BUF_FLAG_ERROR (e.g. 4096x2160,
+beyond VDE limits) now fail vaSyncSurface/DeriveImage/export with
+VA_STATUS_ERROR_DECODING_ERROR instead of returning garbage.
+
+Detiling moves to a per-context worker thread so it overlaps the next
+decode: 4K goes from serialised decode+detile to 29.5 fps (decoder
+bound), 1080p to 130 fps.
+---
+ src/convert.c      | 219 +++++++++++++++++++++++++++++++++++++++------
+ src/decode.c       |   9 +-
+ src/surface.c      |  11 ++-
+ src/v4l2_request.h |   9 +-
+ 4 files changed, 214 insertions(+), 34 deletions(-)
+
+diff --git a/src/convert.c b/src/convert.c
+index 695c0dd..1a7a58a 100644
+--- a/src/convert.c
++++ b/src/convert.c
+@@ -48,11 +48,112 @@
+  * NB12 (Tegra VDE block-linear) to NV12 on the CPU: the destination is a
+  * linear NV12 surface backing whose pitch equals the NB12 luma pitch, so
+  * the interleaved UV rows (two half-pitch chroma rows) fit it exactly.
++ *
++ * Detiling runs on a per-context worker thread so it overlaps the next
++ * decode (at 4K it costs about half the decode time). Jobs are queued from
++ * the CAPTURE dequeue path with everything they touch resolved up front
++ * (mappings, backing), so the worker only reads/writes pixel memory and
++ * takes ctx->mutex just to pick up and retire jobs. ctx->mutex also guards
++ * the queue; sw->cond is signalled on every queue and retire.
+  */
++struct sw_job {
++	struct v4l2r_surface *surface;
++	int capture_index;
++	const uint8_t *src[3];
++	uint8_t *dst;
++	int dst_fd;
++	uint32_t dst_pitch;
++	uint32_t dst_height;
++};
++
++struct v4l2r_sw_convert {
++	struct v4l2r_context *ctx;
++	pthread_t thread;
++	pthread_cond_t cond;
++	struct sw_job queue[V4L2R_CONVERT_SLOTS];
++	unsigned int head, count;
++	struct sw_job cur;
++	bool busy;		/* cur is being detiled */
++	bool stop;
++	uint32_t y_pitch, c_pitch, width, height;
++};
++
++static void sw_run(struct v4l2r_sw_convert *sw, const struct sw_job *job)
++{
++	struct dma_buf_sync sync;
++	uint64_t t0 = v4l2r_now_ns();
++
++	sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
++	ioctl(job->dst_fd, DMA_BUF_IOCTL_SYNC, &sync);
++
++	v4l2r_nb12_to_nv12(job->dst, job->dst_pitch, job->dst_height,
++			   job->src[0], job->src[1], job->src[2],
++			   sw->y_pitch, sw->c_pitch, sw->width, sw->height);
++
++	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++	ioctl(job->dst_fd, DMA_BUF_IOCTL_SYNC, &sync);
++
++	v4l2r_trace("NB12 detile (surface 0x%08x buf #%d): %.2f ms\n",
++		    job->surface->id, job->capture_index,
++		    (v4l2r_now_ns() - t0) / 1e6);
++}
++
++static void *sw_thread(void *arg)
++{
++	struct v4l2r_sw_convert *sw = arg;
++	struct v4l2r_context *ctx = sw->ctx;
++
++	pthread_mutex_lock(&ctx->mutex);
++	while (!sw->stop) {
++		if (!sw->count) {
++			pthread_cond_wait(&sw->cond, &ctx->mutex);
++			continue;
++		}
++
++		sw->cur = sw->queue[sw->head];
++		sw->head = (sw->head + 1) % V4L2R_CONVERT_SLOTS;
++		sw->count--;
++		sw->busy = true;
++		pthread_mutex_unlock(&ctx->mutex);
++
++		sw_run(sw, &sw->cur);
++
++		pthread_mutex_lock(&ctx->mutex);
++		sw->busy = false;
++		sw->cur.surface->convert_pending = false;
++		pthread_cond_broadcast(&sw->cond);
++	}
++	pthread_mutex_unlock(&ctx->mutex);
++
++	return NULL;
++}
++
++/* Whether a queued or running job reads this CAPTURE buffer (or, with
++ * capture_index -1, writes this surface). ctx->mutex held. */
++static bool sw_in_flight(struct v4l2r_sw_convert *sw, int capture_index,
++			 struct v4l2r_surface *surface)
++{
++	if (sw->busy && (sw->cur.capture_index == capture_index ||
++			 sw->cur.surface == surface))
++		return true;
++
++	for (unsigned int i = 0; i < sw->count; i++) {
++		const struct sw_job *job =
++			&sw->queue[(sw->head + i) % V4L2R_CONVERT_SLOTS];
++
++		if (job->capture_index == capture_index ||
++		    job->surface == surface)
++			return true;
++	}
++
++	return false;
++}
++
+ static VAStatus convert_setup_nb12(struct v4l2r_context *ctx)
+ {
+ 	const struct v4l2_pix_format_mplane *src = &ctx->capture_format.fmt.pix_mp;
+ 	struct v4l2_pix_format_mplane *dst;
++	struct v4l2r_sw_convert *sw;
+ 	struct v4l2r_convert *conv;
+ 
+ 	if (!V4L2_TYPE_IS_MULTIPLANAR(ctx->capture_format.type) ||
+@@ -65,11 +166,16 @@ static VAStatus convert_setup_nb12(struct v4l2r_context *ctx)
+ 	}
+ 
+ 	conv = calloc(1, sizeof(*conv));
+-	if (!conv)
++	sw = calloc(1, sizeof(*sw));
++	if (!conv || !sw) {
++		free(conv);
++		free(sw);
+ 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++	}
+ 
+ 	conv->fd = -1;
+ 	conv->sw = true;
++	conv->swc = sw;
+ 	conv->output_format = ctx->capture_format;
+ 	conv->capture_format = (struct v4l2_format) {
+ 		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+@@ -85,6 +191,19 @@ static VAStatus convert_setup_nb12(struct v4l2r_context *ctx)
+ 	for (unsigned int i = 0; i < V4L2R_CONVERT_SLOTS; i++)
+ 		conv->jobs[i].capture_index = -1;
+ 
++	sw->ctx = ctx;
++	sw->y_pitch = src->plane_fmt[0].bytesperline;
++	sw->c_pitch = src->plane_fmt[1].bytesperline;
++	sw->width = src->plane_fmt[0].bytesperline;
++	sw->height = src->height;
++	pthread_cond_init(&sw->cond, NULL);
++	if (pthread_create(&sw->thread, NULL, sw_thread, sw)) {
++		pthread_cond_destroy(&sw->cond);
++		free(sw);
++		free(conv);
++		return VA_STATUS_ERROR_OPERATION_FAILED;
++	}
++
+ 	ctx->conv = conv;
+ 	v4l2r_log("detiling NB12 to NV12 on the CPU (%ux%u, pitch %u)\n",
+ 		  src->width, src->height, src->plane_fmt[0].bytesperline);
+@@ -92,16 +211,40 @@ static VAStatus convert_setup_nb12(struct v4l2r_context *ctx)
+ 	return VA_STATUS_SUCCESS;
+ }
+ 
+-static void convert_run_nb12(struct v4l2r_context *ctx,
+-			     struct v4l2r_surface *surface)
++static void convert_destroy_nb12(struct v4l2r_context *ctx)
++{
++	struct v4l2r_sw_convert *sw = ctx->conv->swc;
++
++	pthread_mutex_lock(&ctx->mutex);
++	sw->stop = true;
++	pthread_cond_broadcast(&sw->cond);
++	pthread_mutex_unlock(&ctx->mutex);
++	pthread_join(sw->thread, NULL);
++
++	/* Abandoned jobs: their frames are never read again. */
++	for (unsigned int i = 0; i < sw->count; i++)
++		sw->queue[(sw->head + i) % V4L2R_CONVERT_SLOTS].surface->convert_pending = false;
++
++	pthread_cond_destroy(&sw->cond);
++	free(sw);
++}
++
++/* Queue the detile of a decoded CAPTURE buffer; ctx->mutex held. */
++static void convert_kick_nb12(struct v4l2r_context *ctx,
++			      struct v4l2r_surface *surface, int capture_index)
+ {
+ 	struct v4l2r_convert *conv = ctx->conv;
+-	const struct v4l2_pix_format_mplane *src = &conv->output_format.fmt.pix_mp;
+-	const struct v4l2_pix_format_mplane *dst = &conv->capture_format.fmt.pix_mp;
++	struct v4l2r_sw_convert *sw = conv->swc;
+ 	struct v4l2r_surface_backing *backing;
+ 	struct v4l2r_frame_view view;
+-	struct dma_buf_sync sync;
+-	uint64_t t0 = v4l2r_now_ns();
++	struct sw_job *job;
++
++	if (v4l2r_surface_convert_backing(ctx->drv, surface) !=
++	    VA_STATUS_SUCCESS) {
++		v4l2r_log("no NV12 backing for surface, output will be wrong\n");
++		conv->failed = true;
++		return;
++	}
+ 
+ 	if (v4l2r_surface_capture_view(surface, true, &view) !=
+ 	    VA_STATUS_SUCCESS || view.nb_planes != 3) {
+@@ -124,21 +267,22 @@ static void convert_run_nb12(struct v4l2r_context *ctx,
+ 		backing->map[0] = addr;
+ 	}
+ 
+-	sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+-	ioctl(backing->dmabuf_fd[0], DMA_BUF_IOCTL_SYNC, &sync);
+-
+-	v4l2r_nb12_to_nv12(backing->map[0], backing->pitch, backing->height,
+-			   view.map[0], view.map[1], view.map[2],
+-			   src->plane_fmt[0].bytesperline,
+-			   src->plane_fmt[1].bytesperline,
+-			   dst->plane_fmt[0].bytesperline, src->height);
+-
+-	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+-	ioctl(backing->dmabuf_fd[0], DMA_BUF_IOCTL_SYNC, &sync);
+-
+-	v4l2r_trace("NB12 detile (surface 0x%08x buf #%d): %.2f ms\n",
+-		    surface->id, surface->capture_index,
+-		    (v4l2r_now_ns() - t0) / 1e6);
++	while (sw->count == V4L2R_CONVERT_SLOTS)
++		pthread_cond_wait(&sw->cond, &ctx->mutex);
++
++	job = &sw->queue[(sw->head + sw->count) % V4L2R_CONVERT_SLOTS];
++	*job = (struct sw_job) {
++		.surface = surface,
++		.capture_index = capture_index,
++		.src = { view.map[0], view.map[1], view.map[2] },
++		.dst = backing->map[0],
++		.dst_fd = backing->dmabuf_fd[0],
++		.dst_pitch = backing->pitch,
++		.dst_height = backing->height,
++	};
++	sw->count++;
++	surface->convert_pending = true;
++	pthread_cond_broadcast(&sw->cond);
+ }
+ 
+ VAStatus v4l2r_convert_setup(struct v4l2r_context *ctx)
+@@ -261,6 +405,13 @@ void v4l2r_convert_destroy(struct v4l2r_context *ctx)
+ 	if (!conv)
+ 		return;
+ 
++	if (conv->sw) {
++		convert_destroy_nb12(ctx);
++		free(conv);
++		ctx->conv = NULL;
++		return;
++	}
++
+ 	/* Abandon in-flight jobs: their frames are never read again. */
+ 	for (unsigned int i = 0; i < V4L2R_CONVERT_SLOTS; i++) {
+ 		if ((conv->busy & (1u << i)) && conv->jobs[i].surface)
+@@ -362,13 +513,7 @@ void v4l2r_convert_kick(struct v4l2r_context *ctx, int capture_index)
+ 		return;
+ 
+ 	if (conv->sw) {
+-		if (v4l2r_surface_convert_backing(ctx->drv, surface) !=
+-		    VA_STATUS_SUCCESS) {
+-			v4l2r_log("no NV12 backing for surface, output will be wrong\n");
+-			conv->failed = true;
+-			return;
+-		}
+-		convert_run_nb12(ctx, surface);
++		convert_kick_nb12(ctx, surface, capture_index);
+ 		return;
+ 	}
+ 
+@@ -448,6 +593,14 @@ void v4l2r_convert_drain_index(struct v4l2r_context *ctx, int capture_index)
+ 	if (!conv)
+ 		return;
+ 
++	if (conv->sw) {
++		pthread_mutex_lock(&ctx->mutex);
++		while (sw_in_flight(conv->swc, capture_index, NULL))
++			pthread_cond_wait(&conv->swc->cond, &ctx->mutex);
++		pthread_mutex_unlock(&ctx->mutex);
++		return;
++	}
++
+ 	pthread_mutex_lock(&ctx->mutex);
+ 	while (in_flight) {
+ 		in_flight = false;
+@@ -473,6 +626,14 @@ VAStatus v4l2r_convert_wait(struct v4l2r_surface *surface)
+ 	if (!ctx || !ctx->conv)
+ 		return VA_STATUS_SUCCESS;
+ 
++	if (ctx->conv->sw) {
++		pthread_mutex_lock(&ctx->mutex);
++		while (surface->convert_pending)
++			pthread_cond_wait(&ctx->conv->swc->cond, &ctx->mutex);
++		pthread_mutex_unlock(&ctx->mutex);
++		return VA_STATUS_SUCCESS;
++	}
++
+ 	pthread_mutex_lock(&ctx->mutex);
+ 	while (surface->convert_pending) {
+ 		if (convert_reap(ctx, true) < 0) {
+diff --git a/src/decode.c b/src/decode.c
+index cb8e9b8..30600e8 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -189,8 +189,12 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 	} else {
+ 		ctx->queued_capture &= ~(UINT64_C(1) << buffer.index);
+ 		ctx->completed++;
+-		if (buffer.flags & V4L2_BUF_FLAG_ERROR)
++		if (buffer.flags & V4L2_BUF_FLAG_ERROR) {
+ 			v4l2r_log("decode error on CAPTURE #%u\n", buffer.index);
++			if (buffer.index < ctx->nb_captures &&
++			    ctx->captures[buffer.index].surface)
++				ctx->captures[buffer.index].surface->decode_error = true;
++		}
+ 		v4l2r_trace("DQBUF CAPTURE #%u (surface 0x%08x) decode done, "
+ 			  "completed #%llu, %u still in flight\n", buffer.index,
+ 			  capture_surface_id(ctx, buffer.index),
+@@ -202,7 +206,7 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 				VASurfaceReady;
+ 			/* Start the format conversion right away so it
+ 			 * overlaps subsequent decodes. */
+-			if (ctx->conv)
++			if (ctx->conv && !(buffer.flags & V4L2_BUF_FLAG_ERROR))
+ 				v4l2r_convert_kick(ctx, buffer.index);
+ 		}
+ 	}
+@@ -524,6 +528,7 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
+ 
+ 	ctx->queued_request |= 1u << output->index;
+ 	target->status = VASurfaceRendering;
++	target->decode_error = false;
+ 
+ 	pthread_mutex_unlock(&ctx->mutex);
+ 	return VA_STATUS_SUCCESS;
+diff --git a/src/surface.c b/src/surface.c
+index 9e80a90..3184891 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -257,7 +257,16 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+-	return v4l2r_convert_wait(surface);
++	status = v4l2r_convert_wait(surface);
++	if (status != VA_STATUS_SUCCESS)
++		return status;
++
++	/* Report frames the hardware failed on (e.g. beyond its size limits)
++	 * instead of handing out garbage, so clients can fall back. */
++	if (surface->decode_error)
++		return VA_STATUS_ERROR_DECODING_ERROR;
++
++	return VA_STATUS_SUCCESS;
+ }
+ 
+ /* --- standalone surface backing --- */
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 3ea0f03..6a9615e 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -85,6 +85,7 @@ static inline uint64_t v4l2r_now_ns(void)
+ struct v4l2r_driver;
+ struct v4l2r_context;
+ struct v4l2r_codec;
++struct v4l2r_sw_convert;
+ 
+ void v4l2r_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ void v4l2r_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+@@ -184,6 +185,9 @@ struct v4l2r_surface {
+ 	/* A finished decode still needs (or is undergoing) format conversion
+ 	 * into the backing. Protected by ctx->mutex. */
+ 	bool convert_pending;
++	/* The kernel flagged the last decode into this surface as failed;
++	 * readers get VA_STATUS_ERROR_DECODING_ERROR. Protected by ctx->mutex. */
++	bool decode_error;
+ 	/* Codec scratch, e.g. the AV1 order hint of the decoded frame. */
+ 	uint32_t codec_tag;
+ };
+@@ -340,9 +344,10 @@ struct v4l2r_convert {
+ 		struct v4l2r_surface *surface;	/* destination surface */
+ 	} jobs[V4L2R_CONVERT_SLOTS];
+ 	bool failed;			/* chain broke (layout/queue error), disabled */
+-	/* CPU converter (NB12 detiling): no device, conversions run
+-	 * synchronously in v4l2r_convert_kick() and fd is -1. */
++	/* CPU converter (NB12 detiling): no device (fd is -1); conversions
++	 * run on a worker thread, see convert.c. */
+ 	bool sw;
++	struct v4l2r_sw_convert *swc;
+ };
+ 
+ /*
+-- 
+2.53.0
+

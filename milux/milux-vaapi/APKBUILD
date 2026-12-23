@@ -1,0 +1,28 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+# Hardware video decoding defaults for MiLux: mpv uses VA-API, GStreamer
+# playbin picks the VA decoder, Firefox may use VA-API (see milux-vaapi.sh).
+pkgname=milux-vaapi
+pkgver=0.1
+pkgrel=0
+pkgdesc="MiLux: hardware video decoding (Tegra VDE via VA-API) defaults for mpv, GStreamer and Firefox"
+url="https://postmarketos.org"
+arch="noarch"
+license="GPL-3.0-or-later"
+# gst-plugins-bad carries the va plugin (vah264dec)
+depends="libva-v4l2-request gst-plugins-bad"
+options="!check"
+source="mpv.conf milux-vaapi.sh milux-vaapi-prefs.js"
+builddir="$srcdir"
+
+package() {
+	install -Dm644 mpv.conf "$pkgdir"/etc/mpv/mpv.conf
+	install -Dm644 milux-vaapi.sh "$pkgdir"/etc/profile.d/milux-vaapi.sh
+	install -Dm644 milux-vaapi-prefs.js \
+		"$pkgdir"/usr/lib/firefox-esr/defaults/pref/milux-vaapi-prefs.js
+}
+
+sha512sums="
+de29f06d7ec379368d08dc1ef746df44572c3853df95f702730361a8601fae36bee2bc1208892d6df7578e32280f6af5924b18777fe08a55c9944220563ed9d7  mpv.conf
+42e985eaa72493aaa38f541f9e97740f704d720c6dfbf182c0f56188286b088d50d78ccd5bb75101430704e4fcbab08a5153faf4d2b3fd8012c8b64907425538  milux-vaapi.sh
+3b7e886ce4f7553df5b58087dd61566ddbed946f9a2e3d061332dddfaca335f1acf3806632d3147a67cca267b38f23f6b5eb5c4a55c89f31fced740d70b94988  milux-vaapi-prefs.js
+"

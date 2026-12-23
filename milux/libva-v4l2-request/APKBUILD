@@ -1,0 +1,62 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+# VA-API driver for V4L2 stateless decoders (megi's libva-v4l2_request) with
+# Tegra VDE support: the VDE's NB12 block-linear frames are detiled to linear
+# NV12 on the GPU (NEON on a worker thread as the fallback) and exported as
+# two udmabufs (nouveau rejects plane offsets). Reference: https://xff.cz/git/libva-v4l2_request
+#
+# xff.cz serves no snapshot tarballs: `abuild snapshot` makes the source
+# tarball from the pinned commit (git archive | gzip -n).
+pkgname=libva-v4l2-request
+pkgver=1.2_p20261215
+pkgrel=3
+_commit=cac6ece0e23ac1f944dd3af266680aff0c3184df
+_short=cac6ece
+pkgdesc="VA-API driver for V4L2 stateless (Request API) decoders, with Tegra VDE NB12 support"
+url="https://xff.cz/git/libva-v4l2_request"
+arch="armv7"
+license="GPL-3.0-or-later"
+makedepends="meson libva-dev libdrm-dev linux-headers mesa-dev"
+# mesa-va-gallium also ships nouveau_drv_video.so; GK20A has no video engine,
+# so its gallium VA driver cannot decode anything here
+replaces="mesa-va-gallium"
+options="!check"
+source="libva-v4l2-request-$_short.tar.gz
+	0001-decode-H.264-on-Tegra-VDE-NB12-detiled-to.patch
+	0002-report-failed-decodes-detile-NB12-on-a-wo.patch
+	0003-export-NV12-chroma-as-its-own-udmabuf-for.patch
+	0004-detile-line-by-line-one-SYNC_START-per-bu.patch
+	0005-detile-NB12-on-the-GPU.patch
+	"
+builddir="$srcdir/libva-v4l2-request-$_short"
+
+snapshot() {
+	mkdir -p "$srcdir"
+	cd "$srcdir"
+	[ -d libva-v4l2_request ] || git clone https://xff.cz/git/libva-v4l2_request
+	git -C libva-v4l2_request archive --format=tar \
+		--prefix=libva-v4l2-request-$_short/ $_commit \
+		| gzip -n > "$SRCDEST"/libva-v4l2-request-$_short.tar.gz
+}
+
+build() {
+	# Tegra K1 only: the NB12 detiler uses NEON
+	CFLAGS="$CFLAGS -mfpu=neon" abuild-meson . output
+	meson compile -C output
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C output
+	# libva derives the driver name from the DRM device: "tegra" for the
+	# display/Wayland device, "nouveau" for the GK20A render node
+	ln -s v4l2_request_drv_video.so "$pkgdir"/usr/lib/dri/tegra_drv_video.so
+	ln -s v4l2_request_drv_video.so "$pkgdir"/usr/lib/dri/nouveau_drv_video.so
+}
+
+sha512sums="
+38455942c1a53002a01e3f632e691065d6efc2f0540ff63a1831c921182545ef10cb1423327218bfc1819bdc5afe7f75a0caa6171b73169b8f3050bde78170ed  libva-v4l2-request-cac6ece.tar.gz
+a471836cc0a870a84ffb53bb5bb2cfce45ca3b4bc5b85d9c1a9d0b271bab46161c81f5864f184e1ea5f322cf51d9a8f1f95bddc55986a4e0aa41d1e25bdc8039  0001-decode-H.264-on-Tegra-VDE-NB12-detiled-to.patch
+afe80f6344af5a3ebb6a5155428020814827c1b73a460aaedd7807396240a541efc769a5e81c122d6a077599b2dcf4bd9e7c960185aa2872738ff00f125662c2  0002-report-failed-decodes-detile-NB12-on-a-wo.patch
+a269d8ee6a7eca7fa6ed619d0dad2f69310a07a1f1af225fa9cb2ea40e6aeebabb10f0de1890894fbfc7849ee1bc368d1db86f610955b9b8a3e555d1d2c5ec95  0003-export-NV12-chroma-as-its-own-udmabuf-for.patch
+afc7ff75649957b6b6c46bf0bde0d25204efaf2f29ac6612f87eac670996e1720db918d6ce1d504b2ef59ace5ee718a6c4e32fe91083ac7e1f8c33077a406744  0004-detile-line-by-line-one-SYNC_START-per-bu.patch
+f951eacff7562db973cf9de9052bcf1e9036e269ac3d59984eb12d4076739801aa6aa557d62ece48dc851b1bbad04d60243cd36f53109aaeed53da42d7f9a773  0005-detile-NB12-on-the-GPU.patch
+"

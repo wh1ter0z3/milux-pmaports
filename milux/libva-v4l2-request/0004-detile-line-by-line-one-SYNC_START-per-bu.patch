@@ -1,0 +1,264 @@
+From 9ff5b5536b6f373ebbd944ff45c291de82fe37f9 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 10:13:12 +0530
+Subject: [PATCH 4/4] detile line by line, one SYNC_START per
+ buffer
+
+Write each output line across the full width so the A15 streams whole
+cache lines instead of reading them first (1080p detile 4.4 -> 3.9 ms,
+bit-exact), and do udmabuf's begin_cpu_access only once per buffer:
+the detiler overwrites the whole frame, only the cache clean matters.
+---
+ src/convert.c      |  14 ++++-
+ src/nb12.c         | 128 +++++++++++++++++++++++++--------------------
+ src/v4l2_request.h |   2 +
+ 3 files changed, 86 insertions(+), 58 deletions(-)
+
+diff --git a/src/convert.c b/src/convert.c
+index 1a7a58a..09bb82a 100644
+--- a/src/convert.c
++++ b/src/convert.c
+@@ -58,6 +58,7 @@
+  */
+ struct sw_job {
+ 	struct v4l2r_surface *surface;
++	bool *cpu_access_started;
+ 	int capture_index;
+ 	const uint8_t *src[3];
+ 	uint8_t *dst;
+@@ -83,8 +84,16 @@ static void sw_run(struct v4l2r_sw_convert *sw, const struct sw_job *job)
+ 	struct dma_buf_sync sync;
+ 	uint64_t t0 = v4l2r_now_ns();
+ 
+-	sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+-	ioctl(job->dst_fd, DMA_BUF_IOCTL_SYNC, &sync);
++	/* The detiler overwrites the whole frame and nothing else writes it,
++	 * so the CPU never needs stale lines invalidated; only the cache clean
++	 * of SYNC_END matters (for the GPU). udmabuf builds its sg table in
++	 * begin_cpu_access, so START is done once per buffer, saving a 3 MB
++	 * invalidate (with a kmap per page on highmem) per 1080p frame. */
++	if (!*job->cpu_access_started) {
++		sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
++		ioctl(job->dst_fd, DMA_BUF_IOCTL_SYNC, &sync);
++		*job->cpu_access_started = true;
++	}
+ 
+ 	v4l2r_nb12_to_nv12(job->dst, job->dst_pitch, job->dst_height,
+ 			   job->src[0], job->src[1], job->src[2],
+@@ -273,6 +282,7 @@ static void convert_kick_nb12(struct v4l2r_context *ctx,
+ 	job = &sw->queue[(sw->head + sw->count) % V4L2R_CONVERT_SLOTS];
+ 	*job = (struct sw_job) {
+ 		.surface = surface,
++		.cpu_access_started = &backing->cpu_access_started,
+ 		.capture_index = capture_index,
+ 		.src = { view.map[0], view.map[1], view.map[2] },
+ 		.dst = backing->map[0],
+diff --git a/src/nb12.c b/src/nb12.c
+index a0c8dc2..a8c2acb 100644
+--- a/src/nb12.c
++++ b/src/nb12.c
+@@ -10,9 +10,8 @@
+  *   ((y >> 1) & 3) * 64 + ((x >> 4) & 1) * 32 + (y & 1) * 16 + (x & 15)
+  *
+  * (the same math as apps/video/gstnb12glconvert.c). Every 16-byte unit is
+- * contiguous, so a GOB is walked in source order - 32 units of 16 bytes -
+- * and each unit is stored to its row; chroma reads the Cb and Cr GOBs in
+- * step and interleaves them into NV12 UV with one NEON vst2.
++ * contiguous; each output line gathers four units per GOB, and chroma reads
++ * Cb and Cr in step and interleaves them into NV12 UV with NEON vst2.
+  *
+  * The decoder can only write this layout and nouveau cannot sample it from
+  * an imported dma-buf, so the VA driver presents the NV12 copy.
+@@ -30,58 +29,66 @@
+ 
+ #include "v4l2_request.h"
+ 
+-/* Row (0..7) and 16-byte column (0..3) of 16-byte unit u (0..31) of a GOB. */
+-static inline unsigned int unit_row(unsigned int u)
++/* Offset within a GOB of the 16-byte unit at row r (0..7), column c (0..3). */
++static inline unsigned int unit_offset(unsigned int r, unsigned int c)
+ {
+-	return (u & 1) | (((u >> 2) & 3) << 1);
+-}
+-
+-static inline unsigned int unit_col(unsigned int u)
+-{
+-	return ((u >> 1) & 1) | (((u >> 4) & 1) << 1);
++	return ((c >> 1) << 8) | ((r >> 1) << 6) | ((c & 1) << 5) | ((r & 1) << 4);
+ }
+ 
++/*
++ * Full GOB rows are written line by line across the whole width, so the
++ * destination is a sequential stream (the A15 then writes whole cache lines
++ * without reading them first); the source GOB row (8 lines of pitch bytes)
++ * stays in L1 across its 8 passes.
++ */
+ static void detile_luma(uint8_t *dst, unsigned int dst_pitch,
+ 			const uint8_t *src, unsigned int src_pitch,
+ 			unsigned int width, unsigned int height)
+ {
+ 	unsigned int gobs = (width + 63) / 64;
++	unsigned int full_gobs;
+ 
+ 	if (gobs > src_pitch / 64)
+ 		gobs = src_pitch / 64;
++	full_gobs = dst_pitch / 64 < gobs ? dst_pitch / 64 : gobs;
+ 
+ 	for (unsigned int gy = 0; gy < height; gy += 8) {
+ 		const uint8_t *row = src + (size_t)gy * src_pitch;
+-		uint8_t *drow = dst + (size_t)gy * dst_pitch;
+ 		unsigned int rows = height - gy < 8 ? height - gy : 8;
+ 
+-		for (unsigned int gx = 0; gx < gobs; gx++) {
+-			const uint8_t *gob = row + gx * 512;
+-			uint8_t *d = drow + gx * 64;
++		for (unsigned int r = 0; r < rows; r++) {
++			uint8_t *d = dst + (size_t)(gy + r) * dst_pitch;
++			const uint8_t *s0 = row + unit_offset(r, 0);
+ 
+-			if (rows == 8 && (gx + 1) * 64 <= dst_pitch) {
+-				for (unsigned int u = 0; u < 32; u++) {
+-					uint8_t *o = d + unit_row(u) * dst_pitch +
+-						     unit_col(u) * 16;
++			for (unsigned int gx = 0; gx < full_gobs; gx++) {
++				const uint8_t *g = s0 + gx * 512;
+ #ifdef NB12_NEON
+-					vst1q_u8(o, vld1q_u8(gob + u * 16));
++				uint8x16_t a = vld1q_u8(g), b = vld1q_u8(g + 32);
++				uint8x16_t c = vld1q_u8(g + 256), e = vld1q_u8(g + 288);
++				vst1q_u8(d, a);
++				vst1q_u8(d + 16, b);
++				vst1q_u8(d + 32, c);
++				vst1q_u8(d + 48, e);
+ #else
+-					memcpy(o, gob + u * 16, 16);
++				memcpy(d, g, 16);
++				memcpy(d + 16, g + 32, 16);
++				memcpy(d + 32, g + 256, 16);
++				memcpy(d + 48, g + 288, 16);
+ #endif
+-				}
+-				continue;
++				d += 64;
+ 			}
+ 
+-			/* Partial GOB at the bottom or right edge. */
+-			for (unsigned int u = 0; u < 32; u++) {
+-				unsigned int r = unit_row(u);
+-				unsigned int x = gx * 64 + unit_col(u) * 16;
++			/* Partial GOB at the right edge. */
++			for (unsigned int gx = full_gobs; gx < gobs; gx++) {
++				for (unsigned int c = 0; c < 4; c++) {
++					unsigned int x = gx * 64 + c * 16;
+ 
+-				if (r >= rows || x >= dst_pitch)
+-					continue;
+-				memcpy(d + r * dst_pitch + unit_col(u) * 16,
+-				       gob + u * 16,
+-				       dst_pitch - x < 16 ? dst_pitch - x : 16);
++					if (x >= dst_pitch)
++						break;
++					memcpy(dst + (size_t)(gy + r) * dst_pitch + x,
++					       row + gx * 512 + unit_offset(r, c),
++					       dst_pitch - x < 16 ? dst_pitch - x : 16);
++				}
+ 			}
+ 		}
+ 	}
+@@ -95,47 +102,56 @@ static void detile_chroma(uint8_t *dst, unsigned int dst_pitch,
+ 			  unsigned int width, unsigned int height)
+ {
+ 	unsigned int gobs = (width + 63) / 64;
++	unsigned int full_gobs;
+ 
+ 	if (gobs > src_pitch / 64)
+ 		gobs = src_pitch / 64;
++	full_gobs = dst_pitch / 128 < gobs ? dst_pitch / 128 : gobs;
+ 
+ 	for (unsigned int gy = 0; gy < height; gy += 8) {
+ 		size_t off = (size_t)gy * src_pitch;
+-		uint8_t *drow = dst + (size_t)gy * dst_pitch;
+ 		unsigned int rows = height - gy < 8 ? height - gy : 8;
+ 
+-		for (unsigned int gx = 0; gx < gobs; gx++) {
+-			const uint8_t *gu = cb + off + gx * 512;
+-			const uint8_t *gv = cr + off + gx * 512;
+-			uint8_t *d = drow + gx * 128;
+-			bool full = rows == 8 && (gx + 1) * 128 <= dst_pitch;
+-
+-			for (unsigned int u = 0; u < 32; u++) {
+-				unsigned int r = unit_row(u);
+-				unsigned int x = gx * 128 + unit_col(u) * 32;
+-				uint8_t *o = d + r * dst_pitch + unit_col(u) * 32;
++		for (unsigned int r = 0; r < rows; r++) {
++			uint8_t *d = dst + (size_t)(gy + r) * dst_pitch;
++			const uint8_t *u0 = cb + off + unit_offset(r, 0);
++			const uint8_t *v0 = cr + off + unit_offset(r, 0);
+ 
+-				if (full) {
++			for (unsigned int gx = 0; gx < full_gobs; gx++) {
++				const uint8_t *gu = u0 + gx * 512, *gv = v0 + gx * 512;
+ #ifdef NB12_NEON
++				static const unsigned int col[4] = { 0, 32, 256, 288 };
++				for (unsigned int c = 0; c < 4; c++) {
+ 					uint8x16x2_t uv = {
+-						{ vld1q_u8(gu + u * 16),
+-						  vld1q_u8(gv + u * 16) }
++						{ vld1q_u8(gu + col[c]), vld1q_u8(gv + col[c]) }
+ 					};
+-					vst2q_u8(o, uv);
++					vst2q_u8(d + c * 32, uv);
++				}
+ #else
++				for (unsigned int c = 0; c < 4; c++) {
++					unsigned int o = (c >> 1) * 256 + (c & 1) * 32;
+ 					for (unsigned int i = 0; i < 16; i++) {
+-						o[2 * i] = gu[u * 16 + i];
+-						o[2 * i + 1] = gv[u * 16 + i];
++						d[c * 32 + 2 * i] = gu[o + i];
++						d[c * 32 + 2 * i + 1] = gv[o + i];
+ 					}
+-#endif
+-					continue;
+ 				}
++#endif
++				d += 128;
++			}
+ 
+-				if (r >= rows || x >= dst_pitch)
+-					continue;
+-				for (unsigned int i = 0; i < 16 && x + 2 * i + 1 < dst_pitch; i++) {
+-					o[2 * i] = gu[u * 16 + i];
+-					o[2 * i + 1] = gv[u * 16 + i];
++			/* Partial GOB at the right edge. */
++			for (unsigned int gx = full_gobs; gx < gobs; gx++) {
++				const uint8_t *gu = cb + off + gx * 512;
++				const uint8_t *gv = cr + off + gx * 512;
++
++				for (unsigned int c = 0; c < 4; c++) {
++					unsigned int o = unit_offset(r, c);
++					unsigned int x = gx * 128 + c * 32;
++
++					for (unsigned int i = 0; i < 16 && x + 2 * i + 1 < dst_pitch; i++) {
++						d[x - full_gobs * 128 + 2 * i] = gu[o + i];
++						d[x - full_gobs * 128 + 2 * i + 1] = gv[o + i];
++					}
+ 				}
+ 			}
+ 		}
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index a507b13..2b952b4 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -174,6 +174,8 @@ struct v4l2r_surface_backing {
+ 	 * backing (at offset 0), for importers that cannot take a non-zero
+ 	 * plane offset (nouveau). -1 when absent. */
+ 	int uv_fd;
++	/* DMA_BUF_SYNC_START done once on dmabuf_fd[0] (see convert.c). */
++	bool cpu_access_started;
+ };
+ 
+ struct v4l2r_surface {
+-- 
+2.53.0
+

@@ -1,0 +1,672 @@
+From cf5482cc137e504f758d34815a4c447097882b45 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Tue, 15 Dec 2026 09:18:45 +0530
+Subject: [PATCH 1/4] decode H.264 on Tegra VDE (NB12 detiled to
+ NV12)
+
+Tegra VDE writes only NB12 (3-plane block-linear 4:2:0). Detile each
+decoded frame with NEON into a linear NV12 udmabuf backing that VA
+clients read and export; pass all CAPTURE planes in QBUF/DQBUF; only use
+the H.264 scaling matrix when the decoder exposes the control.
+
+ffmpeg -hwaccel vaapi is bit-exact against software on all test clips
+up to 4096x2048/3840x2160; detile costs 3.1 ms per 1080p frame.
+---
+ src/codec_h264.c   |  47 ++++++++++++--
+ src/convert.c      | 116 ++++++++++++++++++++++++++++++++-
+ src/decode.c       |  10 ++-
+ src/driver.c       |   4 ++
+ src/meson.build    |   1 +
+ src/nb12.c         | 157 +++++++++++++++++++++++++++++++++++++++++++++
+ src/surface.c      |  85 +++++++++++++++++++++++-
+ src/v4l2_request.h |  21 ++++++
+ 8 files changed, 429 insertions(+), 12 deletions(-)
+ create mode 100644 apps/vaapi/src/nb12.c
+
+diff --git a/src/codec_h264.c b/src/codec_h264.c
+index 9c5459e..6a875f3 100644
+--- a/src/codec_h264.c
++++ b/src/codec_h264.c
+@@ -50,6 +50,11 @@ struct h264_slice_info {
+ struct h264_context {
+ 	int64_t decode_mode;
+ 	int64_t start_code;
++	/* Not every decoder exposes the scaling matrix control (Tegra VDE has
++	 * no custom scaling lists); sending an unknown control fails the
++	 * whole request, so only send what the driver has. */
++	bool has_scaling_matrix;
++	bool scaling_nonflat;	/* last IQ matrix differs from flat 16 */
+ 
+ 	VAPictureParameterBufferH264 va_pic;
+ 	bool have_pic;
+@@ -347,8 +352,11 @@ static void h264_fill_sps_pps(struct v4l2r_context *ctx,
+ 			codec->num_ref_idx_l1_default_minus1;
+ 	}
+ 
+-	/* VA-API clients always provide a scaling matrix. */
+-	pps->flags |= V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT;
++	/* VA-API clients always provide a scaling matrix. Decoders without
++	 * the control (Tegra VDE) reject pictures that claim one, so they
++	 * only ever see flat matrices - non-flat ones fail in end_picture. */
++	if (codec->has_scaling_matrix)
++		pps->flags |= V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT;
+ }
+ 
+ static void h264_fill_dpb(struct v4l2r_context *ctx,
+@@ -474,6 +482,14 @@ static void h264_fill_scaling_matrix(struct h264_context *codec,
+ 	       sizeof(codec->scaling_matrix.scaling_list_8x8[0]));
+ 	memcpy(codec->scaling_matrix.scaling_list_8x8[1], iq->ScalingList8x8[1],
+ 	       sizeof(codec->scaling_matrix.scaling_list_8x8[1]));
++
++	codec->scaling_nonflat = false;
++	for (unsigned int i = 0; i < 6 * 16; i++)
++		if (iq->ScalingList4x4[i / 16][i % 16] != 16)
++			codec->scaling_nonflat = true;
++	for (unsigned int i = 0; i < 2 * 64; i++)
++		if (iq->ScalingList8x8[i / 64][i % 64] != 16)
++			codec->scaling_nonflat = true;
+ }
+ 
+ static void h264_fill_slice_params(struct v4l2r_context *ctx,
+@@ -573,11 +589,12 @@ static VAStatus h264_submit(struct v4l2r_context *ctx, bool last_slice)
+ 		.ptr = &codec->pps,
+ 		.size = sizeof(codec->pps),
+ 	};
+-	controls[count++] = (struct v4l2_ext_control) {
+-		.id = V4L2_CID_STATELESS_H264_SCALING_MATRIX,
+-		.ptr = &codec->scaling_matrix,
+-		.size = sizeof(codec->scaling_matrix),
+-	};
++	if (codec->has_scaling_matrix)
++		controls[count++] = (struct v4l2_ext_control) {
++			.id = V4L2_CID_STATELESS_H264_SCALING_MATRIX,
++			.ptr = &codec->scaling_matrix,
++			.size = sizeof(codec->scaling_matrix),
++		};
+ 	controls[count++] = (struct v4l2_ext_control) {
+ 		.id = V4L2_CID_STATELESS_H264_DECODE_PARAMS,
+ 		.ptr = &codec->decode_params,
+@@ -729,8 +746,15 @@ static VAStatus h264_init(struct v4l2r_context *ctx)
+ {
+ 	struct h264_context *codec = ctx->codec_priv;
+ 	struct v4l2_ext_control controls[2];
++	struct v4l2_query_ext_ctrl query = {
++		.id = V4L2_CID_STATELESS_H264_SCALING_MATRIX,
++	};
+ 	int ret;
+ 
++	codec->has_scaling_matrix = v4l2r_query_control(ctx, &query) == 0;
++	if (!codec->has_scaling_matrix)
++		v4l2r_log("decoder has no H.264 scaling matrix control, not sending it\n");
++
+ 	ret = v4l2r_query_control_default(ctx,
+ 			V4L2_CID_STATELESS_H264_DECODE_MODE, &codec->decode_mode);
+ 	if (ret < 0 ||
+@@ -847,6 +871,15 @@ static VAStatus h264_end_picture(struct v4l2r_context *ctx)
+ 	if (!codec->have_pic || !codec->num_slices)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
++	if (codec->scaling_nonflat && !codec->has_scaling_matrix) {
++		static bool warned;
++		if (!warned)
++			v4l2r_log("stream uses custom scaling lists, which the "
++				  "decoder cannot apply; refusing\n");
++		warned = true;
++		return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
++	}
++
+ 	return h264_submit(ctx, true);
+ }
+ 
+diff --git a/src/convert.c b/src/convert.c
+index c117126..695c0dd 100644
+--- a/src/convert.c
++++ b/src/convert.c
+@@ -24,10 +24,12 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <linux/dma-buf.h>
+ #include <poll.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
++#include <sys/mman.h>
+ #include <unistd.h>
+ 
+ #include <linux/videodev2.h>
+@@ -42,6 +44,103 @@
+ #define V4L2R_VPP_MIN_DIM 34
+ #define V4L2R_VPP_MAX_DIM 8192
+ 
++/*
++ * NB12 (Tegra VDE block-linear) to NV12 on the CPU: the destination is a
++ * linear NV12 surface backing whose pitch equals the NB12 luma pitch, so
++ * the interleaved UV rows (two half-pitch chroma rows) fit it exactly.
++ */
++static VAStatus convert_setup_nb12(struct v4l2r_context *ctx)
++{
++	const struct v4l2_pix_format_mplane *src = &ctx->capture_format.fmt.pix_mp;
++	struct v4l2_pix_format_mplane *dst;
++	struct v4l2r_convert *conv;
++
++	if (!V4L2_TYPE_IS_MULTIPLANAR(ctx->capture_format.type) ||
++	    src->num_planes != 3 ||
++	    src->plane_fmt[0].bytesperline % 64 ||
++	    src->plane_fmt[1].bytesperline != src->plane_fmt[0].bytesperline / 2 ||
++	    src->plane_fmt[2].bytesperline != src->plane_fmt[1].bytesperline) {
++		v4l2r_log("unexpected NB12 layout\n");
++		return VA_STATUS_ERROR_OPERATION_FAILED;
++	}
++
++	conv = calloc(1, sizeof(*conv));
++	if (!conv)
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++
++	conv->fd = -1;
++	conv->sw = true;
++	conv->output_format = ctx->capture_format;
++	conv->capture_format = (struct v4l2_format) {
++		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++	};
++	dst = &conv->capture_format.fmt.pix_mp;
++	dst->pixelformat = V4L2_PIX_FMT_NV12;
++	dst->width = src->width;
++	dst->height = src->height;
++	dst->num_planes = 1;
++	dst->plane_fmt[0].bytesperline = src->plane_fmt[0].bytesperline;
++	dst->plane_fmt[0].sizeimage =
++		src->plane_fmt[0].bytesperline * src->height * 3 / 2;
++	for (unsigned int i = 0; i < V4L2R_CONVERT_SLOTS; i++)
++		conv->jobs[i].capture_index = -1;
++
++	ctx->conv = conv;
++	v4l2r_log("detiling NB12 to NV12 on the CPU (%ux%u, pitch %u)\n",
++		  src->width, src->height, src->plane_fmt[0].bytesperline);
++
++	return VA_STATUS_SUCCESS;
++}
++
++static void convert_run_nb12(struct v4l2r_context *ctx,
++			     struct v4l2r_surface *surface)
++{
++	struct v4l2r_convert *conv = ctx->conv;
++	const struct v4l2_pix_format_mplane *src = &conv->output_format.fmt.pix_mp;
++	const struct v4l2_pix_format_mplane *dst = &conv->capture_format.fmt.pix_mp;
++	struct v4l2r_surface_backing *backing;
++	struct v4l2r_frame_view view;
++	struct dma_buf_sync sync;
++	uint64_t t0 = v4l2r_now_ns();
++
++	if (v4l2r_surface_capture_view(surface, true, &view) !=
++	    VA_STATUS_SUCCESS || view.nb_planes != 3) {
++		v4l2r_log("cannot map NB12 CAPTURE buffer\n");
++		conv->failed = true;
++		return;
++	}
++
++	backing = surface->backing;
++	if (!backing->map[0]) {
++		void *addr = mmap(NULL, backing->plane_size[0],
++				  PROT_READ | PROT_WRITE, MAP_SHARED,
++				  backing->dmabuf_fd[0], 0);
++		if (addr == MAP_FAILED) {
++			v4l2r_log("cannot map NV12 backing: %s\n",
++				  strerror(errno));
++			conv->failed = true;
++			return;
++		}
++		backing->map[0] = addr;
++	}
++
++	sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
++	ioctl(backing->dmabuf_fd[0], DMA_BUF_IOCTL_SYNC, &sync);
++
++	v4l2r_nb12_to_nv12(backing->map[0], backing->pitch, backing->height,
++			   view.map[0], view.map[1], view.map[2],
++			   src->plane_fmt[0].bytesperline,
++			   src->plane_fmt[1].bytesperline,
++			   dst->plane_fmt[0].bytesperline, src->height);
++
++	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++	ioctl(backing->dmabuf_fd[0], DMA_BUF_IOCTL_SYNC, &sync);
++
++	v4l2r_trace("NB12 detile (surface 0x%08x buf #%d): %.2f ms\n",
++		    surface->id, surface->capture_index,
++		    (v4l2r_now_ns() - t0) / 1e6);
++}
++
+ VAStatus v4l2r_convert_setup(struct v4l2r_context *ctx)
+ {
+ 	struct v4l2r_driver *drv = ctx->drv;
+@@ -52,6 +151,9 @@ VAStatus v4l2r_convert_setup(struct v4l2r_context *ctx)
+ 	uint32_t width = v4l2r_format_width(&ctx->capture_format);
+ 	uint32_t height = v4l2r_format_height(&ctx->capture_format);
+ 
++	if (src_pixelformat == V4L2_PIX_FMT_NB12)
++		return convert_setup_nb12(ctx);
++
+ 	if (!v4l2r_converter_supports(drv, src_pixelformat))
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
+@@ -167,7 +269,8 @@ void v4l2r_convert_destroy(struct v4l2r_context *ctx)
+ 
+ 	/* Closing the fd tears down the m2m context including any queued
+ 	 * jobs; importer-side dma-buf references are dropped with it. */
+-	close(conv->fd);
++	if (conv->fd >= 0)
++		close(conv->fd);
+ 	free(conv);
+ 	ctx->conv = NULL;
+ }
+@@ -258,6 +361,17 @@ void v4l2r_convert_kick(struct v4l2r_context *ctx, int capture_index)
+ 	if (!surface)
+ 		return;
+ 
++	if (conv->sw) {
++		if (v4l2r_surface_convert_backing(ctx->drv, surface) !=
++		    VA_STATUS_SUCCESS) {
++			v4l2r_log("no NV12 backing for surface, output will be wrong\n");
++			conv->failed = true;
++			return;
++		}
++		convert_run_nb12(ctx, surface);
++		return;
++	}
++
+ 	convert_reap(ctx, false);
+ 
+ 	/* All slots busy: wait one out. */
+diff --git a/src/decode.c b/src/decode.c
+index 777750b..cb8e9b8 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -105,7 +105,10 @@ static int queue_buffer(struct v4l2r_context *ctx, struct v4l2_buffer *buffer)
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(buffer->type)) {
+ 		planes[0].bytesused = buffer->bytesused;
+ 		buffer->bytesused = 0;
+-		buffer->length = 1;
++		/* CAPTURE formats may have several memory planes (NB12 has
++		 * three); the kernel wants all of them described. */
++		buffer->length = V4L2_TYPE_IS_OUTPUT(buffer->type) ? 1 :
++				 v4l2r_format_num_planes(&ctx->capture_format);
+ 		buffer->m.planes = planes;
+ 	}
+ 
+@@ -171,7 +174,8 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 	};
+ 
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(type)) {
+-		buffer.length = 1;
++		buffer.length = V4L2_TYPE_IS_OUTPUT(type) ? 1 :
++				v4l2r_format_num_planes(&ctx->capture_format);
+ 		buffer.m.planes = planes;
+ 	}
+ 
+@@ -185,6 +189,8 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 	} else {
+ 		ctx->queued_capture &= ~(UINT64_C(1) << buffer.index);
+ 		ctx->completed++;
++		if (buffer.flags & V4L2_BUF_FLAG_ERROR)
++			v4l2r_log("decode error on CAPTURE #%u\n", buffer.index);
+ 		v4l2r_trace("DQBUF CAPTURE #%u (surface 0x%08x) decode done, "
+ 			  "completed #%llu, %u still in flight\n", buffer.index,
+ 			  capture_surface_id(ctx, buffer.index),
+diff --git a/src/driver.c b/src/driver.c
+index 1f93497..2909ce2 100644
+--- a/src/driver.c
++++ b/src/driver.c
+@@ -138,6 +138,10 @@ unsigned int v4l2r_profile_rt_format(VAProfile profile)
+ static const struct v4l2r_format_info format_infos[] = {
+ 	{ V4L2_PIX_FMT_NV12, DRM_FORMAT_NV12, DRM_FORMAT_MOD_LINEAR,
+ 	  VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, 8, true },
++	/* Tegra VDE block-linear output; always presented through the CPU
++	 * detiler as NV12, never exported itself. */
++	{ V4L2_PIX_FMT_NB12, DRM_FORMAT_YUV420, DRM_FORMAT_MOD_INVALID,
++	  0, VA_RT_FORMAT_YUV420, 8, false },
+ #if defined(V4L2_PIX_FMT_NV12_32L32)
+ 	{ V4L2_PIX_FMT_NV12_32L32, DRM_FORMAT_NV12, DRM_FORMAT_MOD_ALLWINNER_TILED,
+ 	  0, VA_RT_FORMAT_YUV420, 8, false },
+diff --git a/src/meson.build b/src/meson.build
+index 6034a33..33718db 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -3,6 +3,7 @@ sources = [
+   'handles.c',
+   'context.c',
+   'convert.c',
++  'nb12.c',
+   'decode.c',
+   'surface.c',
+   'buffer.c',
+diff --git a/src/nb12.c b/src/nb12.c
+new file mode 100644
+index 0000000..a0c8dc2
+--- /dev/null
++++ b/src/nb12.c
+@@ -0,0 +1,157 @@
++/*
++ * Software detiling of the Tegra VDE CAPTURE format NB12 into linear NV12.
++ *
++ * NB12 is three-plane YUV 4:2:0 in NVIDIA block-linear layout: GOBs of
++ * 64 bytes x 8 lines (512 bytes), block height one GOB, laid out left to
++ * right along each 8-line GOB row, with the desktop ("s=1") sector order
++ * inside every GOB. Byte (x, y) of a plane with pitch P lives at
++ *
++ *   (y / 8) * 8 * P + (x / 64) * 512 + ((x >> 5) & 1) * 256 +
++ *   ((y >> 1) & 3) * 64 + ((x >> 4) & 1) * 32 + (y & 1) * 16 + (x & 15)
++ *
++ * (the same math as apps/video/gstnb12glconvert.c). Every 16-byte unit is
++ * contiguous, so a GOB is walked in source order - 32 units of 16 bytes -
++ * and each unit is stored to its row; chroma reads the Cb and Cr GOBs in
++ * step and interleaves them into NV12 UV with one NEON vst2.
++ *
++ * The decoder can only write this layout and nouveau cannot sample it from
++ * an imported dma-buf, so the VA driver presents the NV12 copy.
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#include <stdint.h>
++#include <string.h>
++
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#define NB12_NEON 1
++#endif
++
++#include "v4l2_request.h"
++
++/* Row (0..7) and 16-byte column (0..3) of 16-byte unit u (0..31) of a GOB. */
++static inline unsigned int unit_row(unsigned int u)
++{
++	return (u & 1) | (((u >> 2) & 3) << 1);
++}
++
++static inline unsigned int unit_col(unsigned int u)
++{
++	return ((u >> 1) & 1) | (((u >> 4) & 1) << 1);
++}
++
++static void detile_luma(uint8_t *dst, unsigned int dst_pitch,
++			const uint8_t *src, unsigned int src_pitch,
++			unsigned int width, unsigned int height)
++{
++	unsigned int gobs = (width + 63) / 64;
++
++	if (gobs > src_pitch / 64)
++		gobs = src_pitch / 64;
++
++	for (unsigned int gy = 0; gy < height; gy += 8) {
++		const uint8_t *row = src + (size_t)gy * src_pitch;
++		uint8_t *drow = dst + (size_t)gy * dst_pitch;
++		unsigned int rows = height - gy < 8 ? height - gy : 8;
++
++		for (unsigned int gx = 0; gx < gobs; gx++) {
++			const uint8_t *gob = row + gx * 512;
++			uint8_t *d = drow + gx * 64;
++
++			if (rows == 8 && (gx + 1) * 64 <= dst_pitch) {
++				for (unsigned int u = 0; u < 32; u++) {
++					uint8_t *o = d + unit_row(u) * dst_pitch +
++						     unit_col(u) * 16;
++#ifdef NB12_NEON
++					vst1q_u8(o, vld1q_u8(gob + u * 16));
++#else
++					memcpy(o, gob + u * 16, 16);
++#endif
++				}
++				continue;
++			}
++
++			/* Partial GOB at the bottom or right edge. */
++			for (unsigned int u = 0; u < 32; u++) {
++				unsigned int r = unit_row(u);
++				unsigned int x = gx * 64 + unit_col(u) * 16;
++
++				if (r >= rows || x >= dst_pitch)
++					continue;
++				memcpy(d + r * dst_pitch + unit_col(u) * 16,
++				       gob + u * 16,
++				       dst_pitch - x < 16 ? dst_pitch - x : 16);
++			}
++		}
++	}
++}
++
++/* Cb and Cr planes (chroma width/height, pitch src_pitch each) into an
++ * interleaved UV plane whose rows are 2 * chroma width bytes. */
++static void detile_chroma(uint8_t *dst, unsigned int dst_pitch,
++			  const uint8_t *cb, const uint8_t *cr,
++			  unsigned int src_pitch,
++			  unsigned int width, unsigned int height)
++{
++	unsigned int gobs = (width + 63) / 64;
++
++	if (gobs > src_pitch / 64)
++		gobs = src_pitch / 64;
++
++	for (unsigned int gy = 0; gy < height; gy += 8) {
++		size_t off = (size_t)gy * src_pitch;
++		uint8_t *drow = dst + (size_t)gy * dst_pitch;
++		unsigned int rows = height - gy < 8 ? height - gy : 8;
++
++		for (unsigned int gx = 0; gx < gobs; gx++) {
++			const uint8_t *gu = cb + off + gx * 512;
++			const uint8_t *gv = cr + off + gx * 512;
++			uint8_t *d = drow + gx * 128;
++			bool full = rows == 8 && (gx + 1) * 128 <= dst_pitch;
++
++			for (unsigned int u = 0; u < 32; u++) {
++				unsigned int r = unit_row(u);
++				unsigned int x = gx * 128 + unit_col(u) * 32;
++				uint8_t *o = d + r * dst_pitch + unit_col(u) * 32;
++
++				if (full) {
++#ifdef NB12_NEON
++					uint8x16x2_t uv = {
++						{ vld1q_u8(gu + u * 16),
++						  vld1q_u8(gv + u * 16) }
++					};
++					vst2q_u8(o, uv);
++#else
++					for (unsigned int i = 0; i < 16; i++) {
++						o[2 * i] = gu[u * 16 + i];
++						o[2 * i + 1] = gv[u * 16 + i];
++					}
++#endif
++					continue;
++				}
++
++				if (r >= rows || x >= dst_pitch)
++					continue;
++				for (unsigned int i = 0; i < 16 && x + 2 * i + 1 < dst_pitch; i++) {
++					o[2 * i] = gu[u * 16 + i];
++					o[2 * i + 1] = gv[u * 16 + i];
++				}
++			}
++		}
++	}
++}
++
++void v4l2r_nb12_to_nv12(uint8_t *dst, unsigned int dst_pitch,
++			unsigned int dst_height,
++			const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
++			unsigned int y_pitch, unsigned int c_pitch,
++			unsigned int width, unsigned int height)
++{
++	if (height > dst_height)
++		height = dst_height;
++
++	detile_luma(dst, dst_pitch, y, y_pitch, width, height);
++	detile_chroma(dst + (size_t)dst_pitch * dst_height, dst_pitch,
++		      cb, cr, c_pitch, (width + 1) / 2, (height + 1) / 2);
++}
+diff --git a/src/surface.c b/src/surface.c
+index f7fe03d..9e80a90 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -10,12 +10,14 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++#define _GNU_SOURCE
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <linux/udmabuf.h>
+ #include <unistd.h>
+ 
+ #include <linux/videodev2.h>
+@@ -442,9 +444,83 @@ next:
+ 	}
+ 
+ 	free(backing);
++
++	/* Decoders that write only a tiled layout (Tegra VDE NB12) cannot
++	 * hand out NV12 buffers; plain memory does. Pitch and height follow
++	 * the VDE CAPTURE layout (128-byte pitch, 16-line macroblock rows) so
++	 * the same backing serves as the NB12 detiler's destination. */
++	if (pixelformat == V4L2_PIX_FMT_NV12)
++		return v4l2r_backing_alloc_udmabuf(surface, width,
++						   (height + 15) & ~15u,
++						   (width + 127) & ~127u);
++
+ 	return VA_STATUS_ERROR_OPERATION_FAILED;
+ }
+ 
++/*
++ * Linear NV12 backing from /dev/udmabuf: sealed memfd pages wrapped in a
++ * dma-buf. CPU-cached (the NB12 detiler writes it, readback clients read
++ * it) and importable by the GPU; writers bracket their access with
++ * DMA_BUF_IOCTL_SYNC so the caches are flushed for the importer.
++ */
++VAStatus v4l2r_backing_alloc_udmabuf(struct v4l2r_surface *surface,
++				     uint32_t width, uint32_t height,
++				     uint32_t pitch)
++{
++	struct v4l2r_surface_backing *backing;
++	struct udmabuf_create create = { 0 };
++	long page = sysconf(_SC_PAGESIZE);
++	size_t size = (size_t)pitch * height * 3 / 2;
++	int devfd, memfd, fd;
++
++	size = (size + page - 1) & ~(size_t)(page - 1);
++
++	devfd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++	if (devfd < 0)
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++
++	memfd = memfd_create("v4l2r-nv12", MFD_ALLOW_SEALING | MFD_CLOEXEC);
++	if (memfd < 0 || ftruncate(memfd, size) < 0 ||
++	    fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
++		if (memfd >= 0)
++			close(memfd);
++		close(devfd);
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++	}
++
++	create.memfd = memfd;
++	create.flags = UDMABUF_FLAGS_CLOEXEC;
++	create.offset = 0;
++	create.size = size;
++	fd = ioctl(devfd, UDMABUF_CREATE, &create);
++	close(memfd);
++	close(devfd);
++	if (fd < 0) {
++		v4l2r_log("udmabuf allocation of %zu bytes failed: %s\n",
++			  size, strerror(errno));
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++	}
++
++	backing = calloc(1, sizeof(*backing));
++	if (!backing) {
++		close(fd);
++		return VA_STATUS_ERROR_ALLOCATION_FAILED;
++	}
++	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
++		backing->dmabuf_fd[i] = -1;
++
++	backing->pixelformat = V4L2_PIX_FMT_NV12;
++	backing->width = width;
++	backing->height = height;
++	backing->pitch = pitch;
++	backing->nb_planes = 1;
++	backing->plane_size[0] = size;
++	backing->dmabuf_fd[0] = fd;
++
++	surface->backing = backing;
++	return VA_STATUS_SUCCESS;
++}
++
+ /* Backing for a bare (unbound) surface, sized like the surface itself. */
+ static VAStatus backing_alloc_default(struct v4l2r_driver *drv,
+ 				      struct v4l2r_surface *surface)
+@@ -492,8 +568,13 @@ VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
+ 	if (surface->backing)
+ 		return VA_STATUS_SUCCESS;
+ 
+-	status = backing_alloc(drv, surface, pix_mp->width, pix_mp->height,
+-			       V4L2_PIX_FMT_NV12);
++	if (conv->sw)
++		status = v4l2r_backing_alloc_udmabuf(surface, pix_mp->width,
++						     pix_mp->height,
++						     pix_mp->plane_fmt[0].bytesperline);
++	else
++		status = backing_alloc(drv, surface, pix_mp->width,
++				       pix_mp->height, V4L2_PIX_FMT_NV12);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 80ca83e..3ea0f03 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -38,6 +38,11 @@
+ 
+ #include "config.h"
+ 
++/* Tegra VDE: 3-plane YUV 4:2:0 in NVIDIA block-linear layout (see nb12.c). */
++#ifndef V4L2_PIX_FMT_NB12
++#define V4L2_PIX_FMT_NB12 v4l2_fourcc('N', 'B', '1', '2')
++#endif
++
+ /* Monotonic timestamp in nanoseconds, for measuring how long waits block. */
+ static inline uint64_t v4l2r_now_ns(void)
+ {
+@@ -335,6 +340,9 @@ struct v4l2r_convert {
+ 		struct v4l2r_surface *surface;	/* destination surface */
+ 	} jobs[V4L2R_CONVERT_SLOTS];
+ 	bool failed;			/* chain broke (layout/queue error), disabled */
++	/* CPU converter (NB12 detiling): no device, conversions run
++	 * synchronously in v4l2r_convert_kick() and fd is -1. */
++	bool sw;
+ };
+ 
+ /*
+@@ -650,6 +658,19 @@ int v4l2r_export_capture_dmabufs(struct v4l2r_context *ctx,
+ VAStatus v4l2r_surface_convert_backing(struct v4l2r_driver *drv,
+ 				       struct v4l2r_surface *surface);
+ 
++/* Detile NB12 (Tegra VDE block-linear) into linear NV12 (nb12.c). */
++void v4l2r_nb12_to_nv12(uint8_t *dst, unsigned int dst_pitch,
++			unsigned int dst_height,
++			const uint8_t *y, const uint8_t *cb, const uint8_t *cr,
++			unsigned int y_pitch, unsigned int c_pitch,
++			unsigned int width, unsigned int height);
++
++/* Linear NV12 surface storage from /dev/udmabuf, for decoders whose own
++ * CAPTURE queue cannot produce NV12 (surface.c). */
++VAStatus v4l2r_backing_alloc_udmabuf(struct v4l2r_surface *surface,
++				     uint32_t width, uint32_t height,
++				     uint32_t pitch);
++
+ /* --- codec table --- */
+ 
+ extern const struct v4l2r_codec v4l2r_codec_mpeg2;
+-- 
+2.53.0
+
