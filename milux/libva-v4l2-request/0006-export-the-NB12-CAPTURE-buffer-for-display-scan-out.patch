@@ -1,0 +1,261 @@
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 06:00:00 +0530
+Subject: [PATCH 6/6] export the NB12 CAPTURE buffer for display scan-out on
+ request
+
+vaExportSurfaceHandle() with the driver specific flag bit 31
+(V4L2R_EXPORT_SURFACE_SCANOUT) hands out the Tegra VDE CAPTURE buffer
+as it is: YUV420 in 3 dma-bufs, DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(0).
+The VDE writes the block-linear GOB order the Tegra124 display
+controller reads (but not the one GK20A samples), so a compositor can
+put it on a display plane without any copy; only the display may read
+it. While the last export was such a scan-out export, newly decoded
+frames skip the NV12 detile; a plain export, an image read
+(DeriveImage/GetImage) or VPP runs a skipped detile first and switches
+back. Exports without the flag are unchanged.
+
+diff --git a/src/convert.c b/src/convert.c
+index 20b78d8..79aad1a 100644
+--- a/src/convert.c
++++ b/src/convert.c
+@@ -1170,6 +1170,8 @@ VAStatus v4l2r_vpp_end_picture(struct v4l2r_context *ctx)
+ 	/* The exported dma-buf carries no fence: wait for the source pixels
+ 	 * (a held-back decode, the decode itself, a pending conversion). */
+ 	status = v4l2r_surface_ready(src);
++	if (status == VA_STATUS_SUCCESS)
++		status = v4l2r_surface_ensure_converted(src);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+diff --git a/src/decode.c b/src/decode.c
+index 30600e8..1822d89 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -206,8 +206,18 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 				VASurfaceReady;
+ 			/* Start the format conversion right away so it
+ 			 * overlaps subsequent decodes. */
+-			if (ctx->conv && !(buffer.flags & V4L2_BUF_FLAG_ERROR))
+-				v4l2r_convert_kick(ctx, buffer.index);
++			if (ctx->conv && !(buffer.flags & V4L2_BUF_FLAG_ERROR)) {
++				struct v4l2r_surface *s =
++					ctx->captures[buffer.index].surface;
++
++				/* Scan-out mode: the display reads the CAPTURE
++				 * buffer itself; convert only on demand. */
++				s->convert_skipped = ctx->conv->sw &&
++					__atomic_load_n(&ctx->scanout_export,
++							__ATOMIC_RELAXED);
++				if (!s->convert_skipped)
++					v4l2r_convert_kick(ctx, buffer.index);
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/image.c b/src/image.c
+index 6d5b0ef..fef6be9 100644
+--- a/src/image.c
++++ b/src/image.c
+@@ -136,6 +136,8 @@ VAStatus v4l2r_DeriveImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 
+ 	/* Wait out any held-back decode and pending conversion first. */
+ 	status = v4l2r_surface_ready(surface);
++	if (status == VA_STATUS_SUCCESS)
++		status = v4l2r_surface_ensure_converted(surface);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+@@ -266,6 +268,8 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 
+ 	/* Wait out any held-back decode and pending conversion first. */
+ 	status = v4l2r_surface_ready(surface);
++	if (status == VA_STATUS_SUCCESS)
++		status = v4l2r_surface_ensure_converted(surface);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+@@ -362,6 +366,8 @@ VAStatus v4l2r_PutImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	/* A held-back decode into this surface (or a conversion still in
+ 	 * flight) would overwrite the upload; wait them out. */
+ 	status = v4l2r_surface_ready(surface);
++	if (status == VA_STATUS_SUCCESS)
++		status = v4l2r_surface_ensure_converted(surface);
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
+diff --git a/src/surface.c b/src/surface.c
+index f69a325..dd2654c 100644
+--- a/src/surface.c
++++ b/src/surface.c
+@@ -270,6 +270,24 @@ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface)
+ 	return VA_STATUS_SUCCESS;
+ }
+ 
++VAStatus v4l2r_surface_ensure_converted(struct v4l2r_surface *surface)
++{
++	struct v4l2r_context *ctx = surface->ctx;
++	bool kick;
++
++	if (!ctx || !ctx->conv || surface->capture_index < 0)
++		return VA_STATUS_SUCCESS;
++
++	pthread_mutex_lock(&ctx->mutex);
++	kick = surface->convert_skipped && !surface->convert_pending;
++	surface->convert_skipped = false;
++	if (kick)
++		v4l2r_convert_kick(ctx, surface->capture_index);
++	pthread_mutex_unlock(&ctx->mutex);
++
++	return kick ? v4l2r_convert_wait(surface) : VA_STATUS_SUCCESS;
++}
++
+ /* --- standalone surface backing --- */
+ 
+ void v4l2r_surface_free_backing(struct v4l2r_surface *surface)
+@@ -897,6 +915,75 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
+ 	return VA_STATUS_SUCCESS;
+ }
+ 
++/*
++ * Scan-out export (V4L2R_EXPORT_SURFACE_SCANOUT): the Tegra VDE CAPTURE
++ * buffer as it is, YUV420 in 3 dma-bufs with the block-linear modifier the
++ * Tegra display controller takes for it. Returns
++ * VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE when the surface has no such
++ * buffer (the caller then exports the converted view).
++ */
++static VAStatus export_scanout(struct v4l2r_surface *surface,
++			       VADRMPRIMESurfaceDescriptor *desc)
++{
++	struct v4l2r_context *ctx = surface->ctx;
++	const struct v4l2_pix_format_mplane *pix_mp;
++	struct v4l2r_frame_view view;
++	VAStatus status;
++
++	if (!ctx || !ctx->conv || !ctx->conv->sw || surface->capture_index < 0 ||
++	    !V4L2_TYPE_IS_MULTIPLANAR(ctx->capture_format.type))
++		return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
++	pix_mp = &ctx->capture_format.fmt.pix_mp;
++	if (pix_mp->pixelformat != V4L2_PIX_FMT_NB12 || pix_mp->num_planes != 3)
++		return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
++
++	/* From now on newly decoded frames skip the NV12 conversion. */
++	__atomic_store_n(&ctx->scanout_export, true, __ATOMIC_RELAXED);
++
++	/* Decode finished (and a conversion already started is done, so it
++	 * cannot be cut short by the next decode into this buffer). */
++	status = v4l2r_surface_ready(surface);
++	if (status != VA_STATUS_SUCCESS)
++		return status;
++
++	status = v4l2r_surface_capture_view(surface, false, &view);
++	if (status != VA_STATUS_SUCCESS)
++		return status;
++	if (view.nb_planes != 3)
++		return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
++
++	memset(desc, 0, sizeof(*desc));
++	desc->fourcc = VA_FOURCC_I420;
++	desc->width = view.width;
++	desc->height = view.height;
++	desc->num_objects = 3;
++	desc->num_layers = 1;
++	desc->layers[0].drm_format = DRM_FORMAT_YUV420;
++	desc->layers[0].num_planes = 3;
++
++	for (unsigned int i = 0; i < 3; i++) {
++		int fd = dup(view.dmabuf_fd[i]);
++
++		if (fd < 0) {
++			for (unsigned int j = 0; j < i; j++)
++				close(desc->objects[j].fd);
++			return VA_STATUS_ERROR_OPERATION_FAILED;
++		}
++		desc->objects[i].fd = fd;
++		desc->objects[i].size = view.plane_size[i];
++		/* VDE block height: one GOB (8 rows) */
++		desc->objects[i].drm_format_modifier =
++			DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(0);
++		desc->layers[0].object_index[i] = i;
++		desc->layers[0].offset[i] = 0;
++		desc->layers[0].pitch[i] = pix_mp->plane_fmt[i].bytesperline;
++	}
++
++	v4l2r_trace("scan-out export surface 0x%08x CAPTURE #%d\n",
++		    surface->id, surface->capture_index);
++	return VA_STATUS_SUCCESS;
++}
++
+ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 				   uint32_t mem_type, uint32_t flags,
+ 				   void *descriptor)
+@@ -918,7 +1005,21 @@ VAStatus v4l2r_ExportSurfaceHandle(VADriverContextP va_ctx, VASurfaceID surface_
+ 	 * conversion) to finish so a consumer that does not vaSyncSurface()
+ 	 * itself (e.g. --vo=dmabuf-wayland) cannot read a partially decoded
+ 	 * frame. No-op for unbound or already-idle surfaces. */
++	if (flags & V4L2R_EXPORT_SURFACE_SCANOUT) {
++		status = export_scanout(surface, descriptor);
++		if (status != VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE)
++			return status;
++		/* not possible here: hand out the usual converted view */
++	}
++
++	if (surface->ctx)
++		__atomic_store_n(&surface->ctx->scanout_export, false,
++				 __ATOMIC_RELAXED);
++
+ 	v4l2r_surface_ready(surface);
++	status = v4l2r_surface_ensure_converted(surface);
++	if (status != VA_STATUS_SUCCESS)
++		return status;
+ 
+ 	status = v4l2r_surface_view(drv, surface, false, &view);
+ 	if (status != VA_STATUS_SUCCESS)
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 9f1f08e..1550882 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -199,6 +199,10 @@ struct v4l2r_surface {
+ 	bool decode_error;
+ 	/* Codec scratch, e.g. the AV1 order hint of the decoded frame. */
+ 	uint32_t codec_tag;
++	/* The decode finished while the context exported for scan-out, so the
++	 * conversion into the backing was skipped; readers of the backing run
++	 * it first (v4l2r_surface_ensure_converted). Protected by ctx->mutex. */
++	bool convert_skipped;
+ };
+ 
+ /*
+@@ -332,6 +336,12 @@ struct v4l2r_context {
+ 	 * consumable); see convert.c. */
+ 	struct v4l2r_convert *conv;
+ 
++	/* The last vaExportSurfaceHandle() handed out the raw CAPTURE buffer
++	 * for display scan-out (V4L2R_EXPORT_SURFACE_SCANOUT): skip the
++	 * conversion of newly decoded frames until a converted view is asked
++	 * for again. Accessed with __atomic builtins. */
++	bool scanout_export;
++
+ 	/* Video processing state for VAEntrypointVideoProc contexts; such
+ 	 * contexts have no codec, decoder device or queues. See convert.c. */
+ 	struct v4l2r_vpp *vpp;
+@@ -654,6 +664,20 @@ VAStatus v4l2r_QueryVideoProcPipelineCaps(VADriverContextP va_ctx,
+ /* Make a surface's pixels available for reading: submit a held-back decode,
+  * wait for the decode itself and for any pending format conversion. */
+ VAStatus v4l2r_surface_ready(struct v4l2r_surface *surface);
++/* Run a conversion skipped in scan-out mode before the backing is read. */
++VAStatus v4l2r_surface_ensure_converted(struct v4l2r_surface *surface);
++
++/*
++ * vaExportSurfaceHandle() flag (driver specific, bit 31): the consumer wants
++ * to scan the frame out on a display plane. With a conversion chain (Tegra
++ * VDE NB12) the driver then exports the raw CAPTURE buffer instead of the
++ * converted NV12: YUV420, 3 objects, DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(0)
++ * (the VDE writes the GOB order the Tegra display controller reads, not the
++ * one GK20A samples, so only the display may read it) and stops converting
++ * new frames until a plain export or an image read asks for NV12 again. The
++ * caller must check the returned format/modifier against what it can use.
++ */
++#define V4L2R_EXPORT_SURFACE_SCANOUT 0x80000000u
+ 
+ /* View of a bound surface's decode CAPTURE buffer itself, even when a
+  * conversion chain makes v4l2r_surface_view() present the converted backing

@@ -1,0 +1,88 @@
+# MiLux: Alpine community/wlroots0.20 + direct scan-out of Tegra VDE frames
+# (plane rotation, scan-out-only YUV dmabufs). Changes struct wlr_output_state:
+# sway must be rebuilt against it (temp/sway depends on this exact version).
+# LTO off: the LTO build from the qemu armv7 chroot was broken (sway read
+# NaN output scales and aborted).
+# Contributor: Henrik Riomar <henrik.riomar@gmail.com>
+maintainer="Achill Gilgenast <achill@achill.org>"
+pkgname=wlroots0.20
+pkgver=0.20.3
+_pkgver=${pkgver/_/-}
+pkgrel=53
+pkgdesc="Modular Wayland compositor library"
+url="https://gitlab.freedesktop.org/wlroots/wlroots"
+license="MIT"
+arch="all"
+makedepends="
+	eudev-dev
+	glslang-dev
+	hwdata-dev
+	libcap-dev
+	libdisplay-info-dev
+	libinput-dev
+	libseat-dev
+	libliftoff-dev
+	libxcb-dev
+	libxkbcommon-dev
+	lcms2-dev
+	mesa-dev
+	meson
+	ninja
+	pixman-dev
+	vulkan-loader-dev
+	wayland-dev
+	wayland-protocols
+	xcb-util-image-dev
+	xcb-util-renderutil-dev
+	xcb-util-wm-dev
+	xkeyboard-config-dev
+	xwayland-dev
+	"
+# wlroots >= 0.18.0 does no longer ship a libwlroots.so symlink in the -dev
+# subpackage. Hence, abuild's dependency tracing fails to identify that the
+# -dev subpackage depends on the origin package and we need to add that
+# manually. Otherwise, the wlroots shared object is not installed with -dev.
+depends_dev="$pkgname=$pkgver-r$pkgrel"
+subpackages="$pkgname-dbg $pkgname-static $pkgname-dev"
+source="https://gitlab.freedesktop.org/wlroots/wlroots/-/archive/$_pkgver/wlroots-$_pkgver.tar.gz
+	milux-0001-scene-drm-scan-out-through-plane-rotation.patch
+	milux-0002-scan-out-dmabufs-the-renderer-cannot-texture.patch
+	milux-0003-scene-skip-transparent-single-pixels.patch
+	"
+builddir="$srcdir/wlroots-$_pkgver"
+options="!check" # no test suite
+
+# whether this is the default version (latest stable wlroots)
+_default="yes"
+
+if [ "$_default" = yes ]; then
+	provides="wlroots=$pkgver-r$pkgrel"
+	replaces="wlroots"
+
+	dev() {
+		default_dev
+		provides="wlroots-dev=$pkgver-r$pkgrel"
+		replaces="wlroots-dev"
+	}
+fi
+
+build() {
+	abuild-meson \
+		-Db_lto=false \
+		-Dexamples=false \
+		-Dcolor-management=enabled \
+		-Ddefault_library=both \
+		. build
+	meson compile -C build
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C build
+}
+
+sha512sums="
+cc233baf5969035a954acb718b9bdc10997ceab2517e86fa6abd48093b79cc77bf085c64fffe5eefaea23e52cc2ec6d62311a0b153b7df3ec00e7bd998997d3e  wlroots-0.20.3.tar.gz
+273aff3e1d63adaf152d3fe4ccfe9ba9ff87c951f0c99333a3161c7c274b544020607502ddeebd969e8d7802337179129d6753f9fdba3818f5fa431920f049c4  milux-0001-scene-drm-scan-out-through-plane-rotation.patch
+c8a8635e1829f8ec428a7ed20a81fcb2a96a66f7f0ca2a094e7386c7ae04c180a058f139c60f9537df1a7005004f14e02c47ce8a69c9aed977eb79548c4cec7b  milux-0002-scan-out-dmabufs-the-renderer-cannot-texture.patch
+5eeb39c0e5106bd307234acf1b7b0a14f362a941d25289c7480f62b6d90ef4e4053996756be5995810c907683c0d86f49c81014a1fa97d30919b0be321b14e57  milux-0003-scene-skip-transparent-single-pixels.patch
+"

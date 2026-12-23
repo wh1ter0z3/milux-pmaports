@@ -1,0 +1,349 @@
+From f98197256e5ee220adb06a51699b8d62144914ae Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 22:01:08 +0000
+Subject: [PATCH 2/3] scene, buffer, linux-dmabuf: scan out DMA-BUFs the
+ renderer cannot texture
+
+Some producers write buffers only the display controller can read: the
+Tegra124 video decoder writes block-linear frames in the GOB order the
+display controller samples, which the GPU (GK20A) cannot texture from.
+Such a buffer can be scanned out directly, but wlroots refuses it at
+commit time ("Failed to upload buffer") and never offers its format.
+
+- wlr_client_buffer_create(): a DMA-BUF whose format/modifier pair is not
+  in the renderer's texture formats is wrapped without a texture instead
+  of failing (and without trying the import on every commit). Such a
+  client buffer keeps its source buffer locked, like a texture does, so
+  the client does not reuse it while it is shown and direct scan-out uses
+  the long-lived source buffer (whose KMS framebuffer the DRM backend
+  caches) instead of re-importing a per-commit buffer every frame.
+- scene: such a buffer is drawn as a black rectangle when it has to be
+  composited (instead of being skipped and re-damaged every frame). Its
+  client is then sent composition feedback right away (no debounce), and
+  a new scan-out offer waits for the full debounce again. If the output
+  rejects such a buffer in the scan-out test commit, its surface is not
+  offered scan-out again.
+- linux-dmabuf feedback: a scan-out tranche additionally lists the YUV
+  pairs the primary plane supports but the renderer does not. The scene
+  only sends a scan-out tranche to a surface which is a direct scan-out
+  candidate and withdraws it when the surface is composited again, so a
+  client following the per-surface feedback switches back to a renderable
+  buffer within a frame or two. WLR_DMABUF_NO_SCANOUT_ONLY=1 turns the
+  advertisement off.
+---
+ types/buffer/client.c       | 73 ++++++++++++++++++++++++++++++++++---
+ types/scene/wlr_scene.c     | 70 +++++++++++++++++++++++++++++++++++
+ types/wlr_linux_dmabuf_v1.c | 60 ++++++++++++++++++++++++++++++
+ 3 files changed, 197 insertions(+), 6 deletions(-)
+
+diff --git a/types/buffer/client.c b/types/buffer/client.c
+index 5bc6703..22f7ad0 100644
+--- a/types/buffer/client.c
++++ b/types/buffer/client.c
+@@ -1,7 +1,10 @@
+ #include <assert.h>
+ #include <stdlib.h>
+ #include <wlr/interfaces/wlr_buffer.h>
++#include <wlr/render/drm_format_set.h>
+ #include <wlr/render/wlr_renderer.h>
++#include <wlr/types/wlr_buffer.h>
++#include <wlr/util/addon.h>
+ #include <wlr/util/log.h>
+ #include "types/wlr_buffer.h"
+ 
+@@ -102,12 +105,59 @@ static void client_buffer_handle_renderer_destroy(struct wl_listener *listener,
+ 	client_buffer->texture = NULL;
+ }
+ 
++/*
++ * A DMA-BUF in a format/modifier pair the renderer cannot texture from, but
++ * which a display plane may still scan out (e.g. a video decoder buffer in a
++ * tiling only the display controller reads). Such buffers are wrapped without
++ * a texture: they can be scanned out directly, and are drawn as black when
++ * they have to be composited.
++ */
++static bool buffer_is_scanout_only(struct wlr_buffer *buffer,
++		struct wlr_renderer *renderer) {
++	struct wlr_dmabuf_attributes dmabuf;
++	if (!wlr_buffer_get_dmabuf(buffer, &dmabuf)) {
++		return false;
++	}
++	const struct wlr_drm_format_set *formats =
++		wlr_renderer_get_texture_formats(renderer, WLR_BUFFER_CAP_DMABUF);
++	return formats != NULL &&
++		!wlr_drm_format_set_has(formats, dmabuf.format, dmabuf.modifier);
++}
++
++/*
++ * A texture keeps its source buffer locked; a scan-out-only client buffer
++ * has none, so it locks the source itself until it is destroyed. This keeps
++ * the client from reusing the buffer while it is shown, and lets direct
++ * scan-out use (and the DRM backend cache its framebuffer on) the long-lived
++ * source buffer instead of the per-commit client buffer.
++ */
++struct scanout_only_lock {
++	struct wlr_addon addon;
++	struct wlr_buffer *source;
++};
++
++static void scanout_only_lock_destroy(struct wlr_addon *addon) {
++	struct scanout_only_lock *lock = wl_container_of(addon, lock, addon);
++	wlr_addon_finish(&lock->addon);
++	wlr_buffer_unlock(lock->source);
++	free(lock);
++}
++
++static const struct wlr_addon_interface scanout_only_lock_interface = {
++	.name = "wlr_client_buffer_scanout_only_lock",
++	.destroy = scanout_only_lock_destroy,
++};
++
+ struct wlr_client_buffer *wlr_client_buffer_create(struct wlr_buffer *buffer,
+ 		struct wlr_renderer *renderer) {
+-	struct wlr_texture *texture = wlr_texture_from_buffer(renderer, buffer);
+-	if (texture == NULL) {
+-		wlr_log(WLR_ERROR, "Failed to create texture");
+-		return NULL;
++	struct wlr_texture *texture = NULL;
++	bool scanout_only = buffer_is_scanout_only(buffer, renderer);
++	if (!scanout_only) {
++		texture = wlr_texture_from_buffer(renderer, buffer);
++		if (texture == NULL) {
++			wlr_log(WLR_ERROR, "Failed to create texture");
++			return NULL;
++		}
+ 	}
+ 
+ 	struct wlr_client_buffer *client_buffer = calloc(1, sizeof(*client_buffer));
+@@ -116,14 +166,25 @@ struct wlr_client_buffer *wlr_client_buffer_create(struct wlr_buffer *buffer,
+ 		return NULL;
+ 	}
+ 	wlr_buffer_init(&client_buffer->base, &client_buffer_impl,
+-		texture->width, texture->height);
++		texture != NULL ? (int)texture->width : buffer->width,
++		texture != NULL ? (int)texture->height : buffer->height);
+ 	client_buffer->source = buffer;
+ 	client_buffer->texture = texture;
+ 
+ 	wl_signal_add(&buffer->events.destroy, &client_buffer->source_destroy);
+ 	client_buffer->source_destroy.notify = client_buffer_handle_source_destroy;
+ 
+-	wl_signal_add(&texture->renderer->events.destroy, &client_buffer->renderer_destroy);
++	if (texture != NULL) {
++		wl_signal_add(&texture->renderer->events.destroy, &client_buffer->renderer_destroy);
++	} else {
++		wl_list_init(&client_buffer->renderer_destroy.link);
++		struct scanout_only_lock *lock = calloc(1, sizeof(*lock));
++		if (lock != NULL) {
++			lock->source = wlr_buffer_lock(buffer);
++			wlr_addon_init(&lock->addon, &client_buffer->base.addons, NULL,
++				&scanout_only_lock_interface);
++		}
++	}
+ 	client_buffer->renderer_destroy.notify = client_buffer_handle_renderer_destroy;
+ 
+ 	// Ensure the buffer will be released before being destroyed
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index 06ebc92..621c393 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -12,6 +12,7 @@
+ #include <wlr/types/wlr_linux_dmabuf_v1.h>
+ #include <wlr/types/wlr_presentation_time.h>
+ #include <wlr/types/wlr_scene.h>
++#include <wlr/util/addon.h>
+ #include <wlr/util/log.h>
+ #include <wlr/util/region.h>
+ #include <wlr/util/transform.h>
+@@ -1522,6 +1523,19 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 		struct wlr_texture *texture = scene_buffer_get_texture(scene_buffer,
+ 			data->output->output->renderer);
+ 		if (texture == NULL) {
++			struct wlr_client_buffer *client_buffer =
++				wlr_client_buffer_get(scene_buffer->buffer);
++			if (client_buffer != NULL && client_buffer->texture == NULL) {
++				// A scan-out-only buffer (no texture, see
++				// wlr_client_buffer_create()): it cannot be composited,
++				// draw black instead of garbage
++				wlr_render_pass_add_rect(data->render_pass, &(struct wlr_render_rect_options){
++					.box = dst_box,
++					.color = { .r = 0.f, .g = 0.f, .b = 0.f, .a = 1.f },
++					.clip = &render_region,
++				});
++				break;
++			}
+ 			scene_output_damage(data->output, &render_region);
+ 			break;
+ 		}
+@@ -1989,6 +2003,44 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+ 	return false;
+ }
+ 
++/*
++ * Marks a surface whose scan-out-only buffer (see wlr_client_buffer_create())
++ * failed the scan-out test commit: it is not offered scan-out again, so it
++ * does not flip between a black composited frame and a renderable buffer.
++ */
++static void scanout_rejected_destroy(struct wlr_addon *addon) {
++	wlr_addon_finish(addon);
++	free(addon);
++}
++
++static const struct wlr_addon_interface scanout_rejected_interface = {
++	.name = "wlr_scene_scanout_only_rejected",
++	.destroy = scanout_rejected_destroy,
++};
++
++static bool surface_scanout_rejected(struct wlr_surface *surface) {
++	return wlr_addon_find(&surface->addons, NULL, &scanout_rejected_interface) != NULL;
++}
++
++static void scene_buffer_mark_scanout_rejected(struct wlr_scene_buffer *scene_buffer) {
++	struct wlr_client_buffer *client_buffer = scene_buffer->buffer != NULL ?
++		wlr_client_buffer_get(scene_buffer->buffer) : NULL;
++	if (client_buffer == NULL || client_buffer->texture != NULL) {
++		return;
++	}
++	struct wlr_scene_surface *surface = wlr_scene_surface_try_from_buffer(scene_buffer);
++	if (surface == NULL || surface_scanout_rejected(surface->surface)) {
++		return;
++	}
++	struct wlr_addon *addon = calloc(1, sizeof(*addon));
++	if (addon == NULL) {
++		return;
++	}
++	wlr_log(WLR_DEBUG, "Scan-out-only buffer rejected by the output, "
++		"not offering scan-out to this surface again");
++	wlr_addon_init(addon, &surface->surface->addons, NULL, &scanout_rejected_interface);
++}
++
+ static void scene_buffer_send_dmabuf_feedback(const struct wlr_scene *scene,
+ 		struct wlr_scene_buffer *scene_buffer,
+ 		const struct wlr_linux_dmabuf_feedback_v1_init_options *options) {
+@@ -2001,6 +2053,14 @@ static void scene_buffer_send_dmabuf_feedback(const struct wlr_scene *scene,
+ 		return;
+ 	}
+ 
++	struct wlr_linux_dmabuf_feedback_v1_init_options composition_options;
++	if (options->scanout_primary_output != NULL &&
++			surface_scanout_rejected(surface->surface)) {
++		composition_options = *options;
++		composition_options.scanout_primary_output = NULL;
++		options = &composition_options;
++	}
++
+ 	// compare to the previous options so that we don't send
+ 	// duplicate feedback events.
+ 	if (memcmp(options, &scene_buffer->prev_feedback_options, sizeof(*options)) == 0) {
+@@ -2191,6 +2251,7 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
+ 
+ 	if (!wlr_output_test_state(scene_output->output, &pending)) {
+ 		wlr_output_state_finish(&pending);
++		scene_buffer_mark_scanout_rejected(buffer);
+ 		return SCANOUT_CANDIDATE;
+ 	}
+ 
+@@ -2621,6 +2682,15 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 			// feedback, and on composition we wait until it hits zero again. If we knew that an
+ 			// entry could never be a scanout candidate, we could send feedback to it
+ 			// unconditionally without debounce, but for now it is all or nothing
++			// A scan-out-only buffer (no texture) is drawn as black here:
++			// ask its client for a renderable buffer right away, and make a
++			// new scan-out offer wait for the full debounce again
++			struct wlr_client_buffer *client_buffer = buffer->buffer != NULL ?
++				wlr_client_buffer_get(buffer->buffer) : NULL;
++			if (client_buffer != NULL && client_buffer->texture == NULL) {
++				scene_output->dmabuf_feedback_debounce = 0;
++			}
++
+ 			if (scene_output->dmabuf_feedback_debounce == 0 && buffer->primary_output == scene_output) {
+ 				struct wlr_linux_dmabuf_feedback_v1_init_options options = {
+ 					.main_renderer = output->renderer,
+diff --git a/types/wlr_linux_dmabuf_v1.c b/types/wlr_linux_dmabuf_v1.c
+index 74b4aa1..f1d11ec 100644
+--- a/types/wlr_linux_dmabuf_v1.c
++++ b/types/wlr_linux_dmabuf_v1.c
+@@ -15,6 +15,7 @@
+ #include <xf86drm.h>
+ #include "linux-dmabuf-v1-protocol.h"
+ #include "render/drm_format_set.h"
++#include "util/env.h"
+ #include "util/shm.h"
+ 
+ #if WLR_HAS_DRM_BACKEND
+@@ -1084,6 +1085,61 @@ static bool is_secondary_drm_backend(struct wlr_backend *backend) {
+ #endif
+ }
+ 
++static bool drm_format_is_yuv(uint32_t format) {
++	switch (format) {
++	case DRM_FORMAT_YUV420:
++	case DRM_FORMAT_YVU420:
++	case DRM_FORMAT_YUV422:
++	case DRM_FORMAT_YVU422:
++	case DRM_FORMAT_YUV444:
++	case DRM_FORMAT_YVU444:
++	case DRM_FORMAT_NV12:
++	case DRM_FORMAT_NV21:
++	case DRM_FORMAT_NV16:
++	case DRM_FORMAT_NV61:
++	case DRM_FORMAT_NV24:
++	case DRM_FORMAT_NV42:
++	case DRM_FORMAT_P010:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/*
++ * Add the YUV format/modifier pairs a plane can scan out but the renderer
++ * cannot texture from to a scan-out tranche. Buffers of such pairs are
++ * accepted as scan-out-only buffers (wlr_client_buffer_create()); a client
++ * only picks them from a scan-out tranche, which is withdrawn when the
++ * surface has to be composited again. Only YUV, so that renderers (EGL/Vulkan
++ * WSI) which pick from scan-out tranches never end up with them.
++ * WLR_DMABUF_NO_SCANOUT_ONLY=1 turns this off.
++ */
++static bool add_scanout_only_formats(struct wlr_drm_format_set *tranche_formats,
++		const struct wlr_drm_format_set *scanout_formats,
++		const struct wlr_drm_format_set *renderer_formats) {
++	if (env_parse_bool("WLR_DMABUF_NO_SCANOUT_ONLY")) {
++		return true;
++	}
++	for (size_t i = 0; i < scanout_formats->len; i++) {
++		const struct wlr_drm_format *fmt = &scanout_formats->formats[i];
++		if (!drm_format_is_yuv(fmt->format)) {
++			continue;
++		}
++		for (size_t j = 0; j < fmt->len; j++) {
++			uint64_t mod = fmt->modifiers[j];
++			if (mod == DRM_FORMAT_MOD_INVALID ||
++					wlr_drm_format_set_has(renderer_formats, fmt->format, mod)) {
++				continue;
++			}
++			if (!wlr_drm_format_set_add(tranche_formats, fmt->format, mod)) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
+ bool wlr_linux_dmabuf_feedback_v1_init_with_options(struct wlr_linux_dmabuf_feedback_v1 *feedback,
+ 		const struct wlr_linux_dmabuf_feedback_v1_init_options *options) {
+ 	assert(options->main_renderer != NULL);
+@@ -1157,6 +1213,10 @@ bool wlr_linux_dmabuf_feedback_v1_init_with_options(struct wlr_linux_dmabuf_feed
+ 			wlr_log(WLR_ERROR, "Failed to intersect renderer and scanout formats");
+ 			goto error;
+ 		}
++		if (!add_scanout_only_formats(&tranche->formats, scanout_formats, renderer_formats)) {
++			wlr_log(WLR_ERROR, "Failed to add scan-out-only formats");
++			goto error;
++		}
+ 	}
+ 
+ 	struct wlr_linux_dmabuf_feedback_v1_tranche *tranche =
+-- 
+2.34.1
+

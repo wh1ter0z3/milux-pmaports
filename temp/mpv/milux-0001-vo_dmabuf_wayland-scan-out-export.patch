@@ -1,0 +1,261 @@
+From c882212e6a50743585a1865a61fd612f34b46f40 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 22:03:05 +0000
+Subject: [PATCH] vo_dmabuf_wayland: export frames for direct scan-out when
+ offered
+
+Follow the per-surface dmabuf feedback of the video surface. While it has
+a scan-out tranche (the compositor would put the surface on a display
+plane, e.g. fullscreen), export VA surfaces with a driver specific scan-out
+flag (bit 31, understood by the Tegra VDE VA driver: it then hands out the
+decoder's block-linear buffer, which only the display controller can read,
+and stops detiling) and use the result if its format/modifier is in the
+scan-out tranche. When the tranche is withdrawn (OSD, other windows on
+top, not fullscreen), surfaces are exported again in the normal layout.
+
+MPV_DMABUF_NO_SCANOUT=1 turns this off.
+---
+ video/out/vo_dmabuf_wayland.c | 171 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 168 insertions(+), 3 deletions(-)
+
+diff --git a/video/out/vo_dmabuf_wayland.c b/video/out/vo_dmabuf_wayland.c
+index f8d0c89..edaa999 100644
+--- a/video/out/vo_dmabuf_wayland.c
++++ b/video/out/vo_dmabuf_wayland.c
+@@ -51,6 +51,19 @@
+ // flickering artifact in certain formats.
+ #define WL_BUFFERS_WANTED 15
+ 
++// vaExportSurfaceHandle() flag understood by the Tegra VDE VA driver
++// (libva-v4l2-request, driver specific bit 31): export the frame for display
++// scan-out, possibly in a layout only the display controller can read. Other
++// drivers ignore it; the returned format/modifier is checked against the
++// scan-out tranche of the surface feedback either way.
++#define MP_VA_EXPORT_SURFACE_SCANOUT 0x80000000u
++
++struct scanout_format {
++    uint32_t format;
++    uint32_t padding;
++    uint64_t modifier;
++};
++
+ enum hwdec_type {
+     HWDEC_NONE,
+     HWDEC_VAAPI,
+@@ -65,6 +78,7 @@ struct buffer {
+ 
+     uint32_t drm_format;
+     uintptr_t id;
++    bool scanout_mode; // made while the surface feedback offered scan-out
+ };
+ 
+ struct osd_buffer {
+@@ -77,6 +91,21 @@ struct osd_buffer {
+ 
+ struct priv {
+     struct mp_log *log;
++
++    // Per-surface dmabuf feedback of the video surface: the format/modifier
++    // pairs of its scan-out tranches. Non-empty while the compositor would
++    // scan the video surface out directly (e.g. fullscreen).
++    struct zwp_linux_dmabuf_feedback_v1 *surface_feedback;
++    void *sfb_table;
++    uint32_t sfb_table_size;
++    struct scanout_format *sfb_tranche;
++    int sfb_num_tranche;
++    bool sfb_tranche_scanout;
++    struct scanout_format *sfb_pending;
++    int sfb_num_pending;
++    struct scanout_format *scanout_formats;
++    int num_scanout_formats;
++    bool want_scanout;
+     struct mp_rect src;
+     struct mpv_global *global;
+ 
+@@ -132,6 +161,98 @@ static const struct wl_buffer_listener osd_buffer_listener = {
+     osd_buffer_handle_release,
+ };
+ 
++static bool scanout_format_offered(struct priv *p, uint32_t format, uint64_t modifier)
++{
++    for (int i = 0; i < p->num_scanout_formats; i++) {
++        if (p->scanout_formats[i].format == format &&
++            p->scanout_formats[i].modifier == modifier)
++            return true;
++    }
++    return false;
++}
++
++static void sfb_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb)
++{
++    struct priv *p = data;
++    talloc_free(p->scanout_formats);
++    p->scanout_formats = p->sfb_pending;
++    p->num_scanout_formats = p->sfb_num_pending;
++    p->sfb_pending = NULL;
++    p->sfb_num_pending = 0;
++    bool want = p->num_scanout_formats > 0;
++    if (want != p->want_scanout)
++        MP_VERBOSE(p, "Video surface %s direct scan-out (%d formats).\n",
++                   want ? "offered" : "no longer offered", p->num_scanout_formats);
++    p->want_scanout = want;
++}
++
++static void sfb_format_table(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
++                             int32_t fd, uint32_t size)
++{
++    struct priv *p = data;
++    if (p->sfb_table)
++        munmap(p->sfb_table, p->sfb_table_size);
++    p->sfb_table = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
++    if (p->sfb_table == MAP_FAILED)
++        p->sfb_table = NULL;
++    p->sfb_table_size = p->sfb_table ? size : 0;
++    close(fd);
++}
++
++static void sfb_main_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
++                            struct wl_array *device)
++{
++}
++
++static void sfb_tranche_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb)
++{
++    struct priv *p = data;
++    if (p->sfb_tranche_scanout) {
++        for (int i = 0; i < p->sfb_num_tranche; i++)
++            MP_TARRAY_APPEND(p, p->sfb_pending, p->sfb_num_pending, p->sfb_tranche[i]);
++    }
++    p->sfb_num_tranche = 0;
++    p->sfb_tranche_scanout = false;
++}
++
++static void sfb_tranche_target_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
++                                      struct wl_array *device)
++{
++}
++
++static void sfb_tranche_formats(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
++                                struct wl_array *indices)
++{
++    struct priv *p = data;
++    const struct scanout_format *table = p->sfb_table;
++    size_t n = p->sfb_table_size / sizeof(*table);
++    uint16_t *index;
++    if (!table)
++        return;
++    wl_array_for_each(index, indices) {
++        if (*index < n)
++            MP_TARRAY_APPEND(p, p->sfb_tranche, p->sfb_num_tranche, table[*index]);
++    }
++}
++
++static void sfb_tranche_flags(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb,
++                              uint32_t flags)
++{
++    struct priv *p = data;
++    if (flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT)
++        p->sfb_tranche_scanout = true;
++}
++
++static const struct zwp_linux_dmabuf_feedback_v1_listener surface_feedback_listener = {
++    .done = sfb_done,
++    .format_table = sfb_format_table,
++    .main_device = sfb_main_device,
++    .tranche_done = sfb_tranche_done,
++    .tranche_target_device = sfb_tranche_target_device,
++    .tranche_formats = sfb_tranche_formats,
++    .tranche_flags = sfb_tranche_flags,
++};
++
+ #if HAVE_VAAPI
+ static void close_file_descriptors(const VADRMPRIMESurfaceDescriptor *desc)
+ {
+@@ -188,8 +309,26 @@ static void vaapi_dmabuf_importer(struct buffer *buf, struct mp_image *src,
+     /* composed has single layer */
+     int layer_no = 0;
+     buf->id = vaapi_surface_id(src);
+-    VAStatus status = vaExportSurfaceHandle(display, buf->id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+-                                            VA_EXPORT_SURFACE_COMPOSED_LAYERS | VA_EXPORT_SURFACE_READ_ONLY, &desc);
++    buf->scanout_mode = p->want_scanout;
++    bool scanout = false;
++    VAStatus status = VA_STATUS_ERROR_UNKNOWN;
++    if (p->want_scanout) {
++        status = vaExportSurfaceHandle(display, buf->id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++                                       VA_EXPORT_SURFACE_COMPOSED_LAYERS | VA_EXPORT_SURFACE_READ_ONLY |
++                                       MP_VA_EXPORT_SURFACE_SCANOUT, &desc);
++        if (status == VA_STATUS_SUCCESS) {
++            scanout = scanout_format_offered(p, desc.layers[layer_no].drm_format,
++                                             desc.objects[0].drm_format_modifier);
++            if (!scanout) {
++                close_file_descriptors(&desc);
++                desc = (VADRMPRIMESurfaceDescriptor){0};
++            }
++        }
++    }
++    if (!scanout) {
++        status = vaExportSurfaceHandle(display, buf->id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++                                       VA_EXPORT_SURFACE_COMPOSED_LAYERS | VA_EXPORT_SURFACE_READ_ONLY, &desc);
++    }
+ 
+     if (!CHECK_VA_STATUS(vo, "vaExportSurfaceHandle()")) {
+         /* invalid surface warning => composed layers not supported */
+@@ -198,7 +337,8 @@ static void vaapi_dmabuf_importer(struct buffer *buf, struct mp_image *src,
+         goto done;
+     }
+     buf->drm_format = desc.layers[layer_no].drm_format;
+-    if (!ra_compatible_format(p->ctx->ra, buf->drm_format, desc.objects[0].drm_format_modifier)) {
++    if (!scanout &&
++        !ra_compatible_format(p->ctx->ra, buf->drm_format, desc.objects[0].drm_format_modifier)) {
+         MP_VERBOSE(vo, "%s(%016" PRIx64 ") is not supported.\n",
+                    mp_tag_str(buf->drm_format), desc.objects[0].drm_format_modifier);
+         buf->drm_format = 0;
+@@ -312,6 +452,16 @@ static struct buffer *buffer_check(struct vo *vo, struct vo_frame *frame)
+         if (buf->id == id) {
+             if (buf->frame)
+                 talloc_free(buf->frame);
++            buf->frame = NULL;
++            if (p->hwdec_type == HWDEC_VAAPI && buf->scanout_mode != p->want_scanout) {
++                // Scan-out was offered or withdrawn: export this surface
++                // again in the layout that fits now.
++                wl_list_remove(&buf->link);
++                if (buf->buffer)
++                    wl_buffer_destroy(buf->buffer);
++                talloc_free(buf);
++                return NULL;
++            }
+             buf->frame = frame;
+             return buf;
+         }
+@@ -804,6 +954,10 @@ static void uninit(struct vo *vo)
+ 
+     destroy_buffers(vo);
+     destroy_osd_shm_pool(vo);
++    if (p->surface_feedback)
++        zwp_linux_dmabuf_feedback_v1_destroy(p->surface_feedback);
++    if (p->sfb_table)
++        munmap(p->sfb_table, p->sfb_table_size);
+     if (p->solid_buffer_pool)
+         wl_shm_pool_destroy(p->solid_buffer_pool);
+     if (p->solid_buffer)
+@@ -850,6 +1004,17 @@ static int preinit(struct vo *vo)
+         goto err;
+     }
+ 
++    // Follow the dmabuf feedback of the video surface, to export frames for
++    // direct scan-out while the compositor offers it
++    // (MPV_DMABUF_NO_SCANOUT=1: never).
++    if (!getenv("MPV_DMABUF_NO_SCANOUT")) {
++        p->surface_feedback = zwp_linux_dmabuf_v1_get_surface_feedback(vo->wl->dmabuf,
++                                                                      vo->wl->video_surface);
++        if (p->surface_feedback)
++            zwp_linux_dmabuf_feedback_v1_add_listener(p->surface_feedback,
++                                                      &surface_feedback_listener, p);
++    }
++
+     if (vo->wl->single_pixel_manager) {
+         p->solid_buffer = wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(
+             vo->wl->single_pixel_manager, 0, 0, 0, UINT32_MAX); /* R, G, B, A */
+-- 
+2.34.1
+

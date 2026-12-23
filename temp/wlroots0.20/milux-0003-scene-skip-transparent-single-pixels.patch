@@ -1,0 +1,93 @@
+From ccbbaefcd78821c251ef7217dd3fa52619b27e08 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 22:45:03 +0000
+Subject: [PATCH 3/3] scene: leave fully transparent single pixels out of the
+ render list
+
+Shells stretch a transparent 1x1 buffer over an area only to receive
+input there, e.g. a pull-down gesture strip on the overlay layer. Such
+a node draws nothing but still counts as a render list entry, so it
+disables direct scan-out of a fullscreen surface underneath it.
+
+Skip single-pixel buffers with alpha 0 and 1x1 shm buffers whose pixel
+has alpha 0 (read every frame, since clients may update shm buffers in
+place) when building the render list. Input is not affected.
+---
+ types/scene/wlr_scene.c | 49 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index 621c393..fa36ed6 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <drm_fourcc.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <wlr/backend.h>
+@@ -1944,6 +1945,49 @@ static bool scene_buffer_is_black_opaque(struct wlr_scene_buffer *scene_buffer)
+ 		scene_buffer->opacity == 1.0;
+ }
+ 
++/*
++ * A fully transparent single pixel (a single-pixel buffer with alpha 0, or a
++ * 1x1 shm buffer whose pixel has alpha 0), typically stretched over an area
++ * only to receive input (e.g. a gesture strip on the overlay layer). It draws
++ * nothing, so it is left out of the render list, which keeps direct scan-out
++ * possible underneath it. The shm pixel is read every frame: clients may
++ * update it in place.
++ */
++static bool scene_buffer_is_transparent_pixel(struct wlr_scene_buffer *scene_buffer) {
++	if (scene_buffer->is_single_pixel_buffer) {
++		return scene_buffer->single_pixel_buffer_color[3] == 0;
++	}
++	struct wlr_buffer *buffer = scene_buffer->buffer;
++	if (buffer == NULL || buffer->width != 1 || buffer->height != 1) {
++		return false;
++	}
++	struct wlr_client_buffer *client_buffer = wlr_client_buffer_get(buffer);
++	if (client_buffer != NULL && client_buffer->source == NULL) {
++		return false;
++	}
++	void *data;
++	uint32_t format;
++	size_t stride;
++	if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
++			&data, &format, &stride)) {
++		return false;
++	}
++	const uint8_t *px = data;
++	bool transparent = false;
++	switch (format) {
++	case DRM_FORMAT_ARGB8888:
++	case DRM_FORMAT_ABGR8888:
++		transparent = px[3] == 0;
++		break;
++	case DRM_FORMAT_RGBA8888:
++	case DRM_FORMAT_BGRA8888:
++		transparent = px[0] == 0;
++		break;
++	}
++	wlr_buffer_end_data_ptr_access(buffer);
++	return transparent;
++}
++
+ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+ 		int lx, int ly, void *_data) {
+ 	struct render_list_constructor_data *data = _data;
+@@ -1952,6 +1996,11 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+ 		return false;
+ 	}
+ 
++	if (node->type == WLR_SCENE_NODE_BUFFER &&
++			scene_buffer_is_transparent_pixel(wlr_scene_buffer_from_node(node))) {
++		return false;
++	}
++
+ 	// While rendering, the background should always be black. If we see a
+ 	// black rect, we can ignore rendering everything under the rect, and
+ 	// unless fractional scale is used even the rect itself (to avoid running
+-- 
+2.34.1
+

@@ -8,7 +8,7 @@
 # tarball from the pinned commit (git archive | gzip -n).
 pkgname=libva-v4l2-request
 pkgver=1.2_p20261215
-pkgrel=3
+pkgrel=4
 _commit=cac6ece0e23ac1f944dd3af266680aff0c3184df
 _short=cac6ece
 pkgdesc="VA-API driver for V4L2 stateless (Request API) decoders, with Tegra VDE NB12 support"
@@ -26,6 +26,7 @@ source="libva-v4l2-request-$_short.tar.gz
 	0003-export-NV12-chroma-as-its-own-udmabuf-for.patch
 	0004-detile-line-by-line-one-SYNC_START-per-bu.patch
 	0005-detile-NB12-on-the-GPU.patch
+	0006-export-the-NB12-CAPTURE-buffer-for-display-scan-out.patch
 	"
 builddir="$srcdir/libva-v4l2-request-$_short"
 
@@ -59,4 +60,5 @@ afe80f6344af5a3ebb6a5155428020814827c1b73a460aaedd7807396240a541efc769a5e81c122d
 a269d8ee6a7eca7fa6ed619d0dad2f69310a07a1f1af225fa9cb2ea40e6aeebabb10f0de1890894fbfc7849ee1bc368d1db86f610955b9b8a3e555d1d2c5ec95  0003-export-NV12-chroma-as-its-own-udmabuf-for.patch
 afc7ff75649957b6b6c46bf0bde0d25204efaf2f29ac6612f87eac670996e1720db918d6ce1d504b2ef59ace5ee718a6c4e32fe91083ac7e1f8c33077a406744  0004-detile-line-by-line-one-SYNC_START-per-bu.patch
 f951eacff7562db973cf9de9052bcf1e9036e269ac3d59984eb12d4076739801aa6aa557d62ece48dc851b1bbad04d60243cd36f53109aaeed53da42d7f9a773  0005-detile-NB12-on-the-GPU.patch
+c6f87f9cf30942d76b85dc163b9967cec31af7a91edd77a2c2ee013fb8671981dce96491c4eed59b3b2a46afd81343f853c493836b7dc88ca8ce101acc09f6b7  0006-export-the-NB12-CAPTURE-buffer-for-display-scan-out.patch
 "
