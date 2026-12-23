@@ -8,12 +8,13 @@
 # Maintainer: Alex McGrath <amk@amk.ie>
 pkgname=mpv
 pkgver=0.42.0
-pkgrel=50
+pkgrel=51
 pkgdesc="Video player based on MPlayer/mplayer2"
 url="https://mpv.io/"
 license="GPL-2.0-or-later"
 arch="all"
 makedepends="
+	luajit-dev
 	alsa-lib-dev
 	ffmpeg-dev
 	jack-dev
@@ -111,6 +112,7 @@ build() {
 		-Dgl=enabled \
 		-Djack=enabled \
 		-Dlibmpv=true \
+		-Dlua=luajit \
 		-Dpulse=enabled \
 		-Dsixel=enabled \
 		-Dsndio=enabled \
