@@ -15,7 +15,7 @@ charging (also with the tablet off), suspend and deep sleep, USB networking and 
 
 Known issues: occasional random restart; Wi-Fi drops now and then; camera image quality is still being tuned
 (focus, sharpness, colours); the display can stay dark after toggling it with the Sxmo power-button menu (use the
-power key); some H.264 videos with weighted prediction decode with artefacts. Details: [HARDWARE.md](HARDWARE.md).
+power key); H.264 videos with custom scaling matrices are decoded in software. Details: [HARDWARE.md](HARDWARE.md).
 
 ## You need
 
