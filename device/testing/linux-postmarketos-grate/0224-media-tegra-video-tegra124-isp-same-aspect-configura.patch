@@ -1,0 +1,56 @@
+From 0563b7f4e2e76142f68b84cd064d45e3b9f338b3 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 10:58:30 +0530
+Subject: [PATCH 224/226] media: tegra-video: tegra124-isp: same-aspect
+ configuration for unrecorded sizes
+
+A size without a recorded working configuration took the size-independent
+one, which comes from the 4:3 photo mode. Its other settings shift the
+lens shading on the 16:9 video sizes: the rear camera at 1920x1080 turned
+pink towards the corners while 1280x720 (recorded) stayed neutral, and
+1280x720 with isp_formula=1 turned pink the same way. Prefer a recorded
+configuration of the same aspect ratio, its geometry scaled as before.
+---
+ drivers/staging/media/tegra-video/tegra124-isp.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index 21ab78a8e..1c36db110 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -2116,7 +2116,7 @@ int tegra124_isp_open(struct tegra_isp *isp, unsigned int width,
+ int tegra124_isp_warmup(struct tegra_isp *isp,
+ 			const struct tegra_isp_vi_shot *shot)
+ {
+-	const struct isp_rec *real = NULL, *fallback = NULL;
++	const struct isp_rec *real = NULL, *fallback = NULL, *aspect = NULL;
+ 	unsigned int i;
+ 	int err = 0;
+ 
+@@ -2135,10 +2135,23 @@ int tegra124_isp_warmup(struct tegra_isp *isp,
+ 		if (r->width == isp->width && r->height == isp->height &&
+ 		    !isp_formula)
+ 			real = r;
++		else if (r->width && !isp_formula && !aspect &&
++			 r->width * isp->height == r->height * isp->width)
++			aspect = r;
+ 		else if (!r->width && !fallback)
+ 			fallback = r;
+ 	}
+ 
++	/*
++	 * No configuration recorded at this size: one recorded at the same aspect ratio, its geometry
++	 * scaled (isp_patch), rather than the size-independent one. That one comes from the 4:3 photo
++	 * mode, and its other settings shift the lens shading: 16:9 frames turn pink at the corners.
++	 */
++	if (!real && aspect) {
++		dev_info(isp->dev, "no recorded configuration for %ux%u, scaling the %ux%u one\n",
++			 isp->width, isp->height, aspect->width, aspect->height);
++		real = aspect;
++	}
+ 	if (!real) {
+ 		dev_info(isp->dev,
+ 			 "no recorded configuration for %ux%u, geometry by formula\n",
+-- 
+2.53.0
+

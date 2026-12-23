@@ -1,0 +1,42 @@
+From 6b035902f9f0666cd7245fa78fe6d6cbfc620817 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 10:48:49 +0530
+Subject: [PATCH 221/226] media: tegra-video: tegra124-isp: release queued
+ frames on OP_DONE
+
+With STATS_DONE as the chain event the next frame job reprograms the
+output planes while the current frame's last rows are still being
+written. Those rows land in the next buffer and the current one keeps
+rows of an older frame, which shows as a horizontal tear in moving
+pictures. Chain on OP_DONE (output written); it still keeps 30 fps at
+1920x1080.
+---
+ drivers/staging/media/tegra-video/tegra124-isp.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index a86d0953a..8ecaefaf1 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -261,12 +261,14 @@ unsigned long tegra124_isp_pllc4_rate(void)
+ }
+ 
+ /*
+- * Which event of a queued frame releases the next frame job: 5 STATS_DONE
+- * (as the stock camera's tick), 4 OP_DONE (output written).
++ * Which event of a queued frame releases the next frame job: 4 OP_DONE (output written) or 5 STATS_DONE
++ * (the stock camera's tick). With STATS_DONE the next job reprograms the output planes while the current
++ * frame's last rows are still being written: those rows land in the next buffer and the current one keeps
++ * rows of an older frame (a horizontal tear in moving pictures). OP_DONE keeps 30 fps at 1080p.
+  */
+-static uint isp_chain_cond = 5;
++static uint isp_chain_cond = 4;
+ module_param(isp_chain_cond, uint, 0644);
+-MODULE_PARM_DESC(isp_chain_cond, "Tegra124 ISP: event that releases the next queued frame, 4 OP_DONE or 5 STATS_DONE (default)");
++MODULE_PARM_DESC(isp_chain_cond, "Tegra124 ISP: event that releases the next queued frame, 4 OP_DONE (default) or 5 STATS_DONE");
+ 
+ /*
+  * Diagnostics for the frame size work: isp_formula uses the size-independent
+-- 
+2.53.0
+

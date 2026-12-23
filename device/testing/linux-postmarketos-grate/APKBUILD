@@ -3,7 +3,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=linux-postmarketos-grate
 pkgver=7.3.1
-pkgrel=195
+pkgrel=203
 _commit="eab1ff1e1eefc77e0adb3384f45dc3aadd9f5714"
 pkgdesc="Linux kernel with experimental patches for Tegra"
 url="https://codeberg.org/libre-tegra/linux"
@@ -232,6 +232,12 @@ source="$pkgname-$_tag.tar.gz::https://codeberg.org/libre-tegra/linux/archive/$_
 	0218-drm-tegra-dc-gamma-LUT-and-colour-matrix-through-the.patch
 	0219-ASoC-rt5670-RT5671-FM-Switch-for-the-FM-input-on-AIF.patch
 	0220-media-tegra-msenc-core-DVFS-up-to-480-MHz-on-Tegra12.patch
+	0221-media-tegra-video-tegra124-isp-release-queued-frames.patch
+	0222-media-tegra-video-tegra124-one-ISP-per-VI-port.patch
+	0223-media-tegra-video-tegra124-isp-ISP-and-VI-at-420-MHz.patch
+	0224-media-tegra-video-tegra124-isp-same-aspect-configura.patch
+	0225-media-i2c-ov5693-sensor-scaler-between-1-1-and-2-1.patch
+	0226-media-tegra-msenc-export-work-area-ranges-as-dma-buf.patch
 "
 builddir="$srcdir/linux"
 options="
@@ -482,4 +488,10 @@ a0342f92672b758be5b2a4cbfc0c4196ae4a08df760856a129b263cbcca04eea8dce83b0b3f918d6
 defb310a519663f6494014ab2cbd793735b9027bca5d264f74bbca8811ffd60743aaeba8cc51d094e5b2a231df3d53fb3e578f98244bc26677bf9285b687bbda  0218-drm-tegra-dc-gamma-LUT-and-colour-matrix-through-the.patch
 2d809fcdd02b4b74950d115c504e2e7e1541a2645aa19ca83ed07919a0c39a479e5fa238de59172401ddf9ddb9c0ed125f2d2881b65faba47bc5e3922eb4d356  0219-ASoC-rt5670-RT5671-FM-Switch-for-the-FM-input-on-AIF.patch
 f5cc2a4229d1cb9e634e72a48f1f69f6f1155ebab5f6069d10d81ea4c7da94f372d4da4b8bcda252d31bf1741f6cad5c963f17a3f9eb74d5a574377ec3d12be6  0220-media-tegra-msenc-core-DVFS-up-to-480-MHz-on-Tegra12.patch
+9e2235b55ae0fad07f2e223280d482921dc70a54cf2d18284773204684548355b181dee99abe9d29ba596cdfe9130871d193da4514d55fb700cd499f2cea7184  0221-media-tegra-video-tegra124-isp-release-queued-frames.patch
+c42ffb5b2b7efc4f89f9b89d2773ba9ccb96319037a42c3ecb61e8cc2f921c7743f5fbe0d1479d6817b75361cdd8218aa1d1afbb682c7a8a51753e35512de350  0222-media-tegra-video-tegra124-one-ISP-per-VI-port.patch
+e8f550c1eed1ed35e6f27e54f799b746a773fac935bb2b60d073f5de04965db329ec33857b052d56d4f4f5b88aeff5e4cb6dcfe3d9f26c6e122c24900c8c08f7  0223-media-tegra-video-tegra124-isp-ISP-and-VI-at-420-MHz.patch
+e5a5954f646963b2a472cfe5fca612d8d84032db8853e05b73cac4a801bb575c7a7c7e341c1d0549c7cc8aad49d1d2d8b073f01115646f6f0ef11663e876e888  0224-media-tegra-video-tegra124-isp-same-aspect-configura.patch
+f7e2c5cc1d502c167214afcced72647a1f9b54b27f8d936c55f27fcf05eb7bf9aa6cf0b824fa73716ae7d7d92a4777fe4be143721dca7936bfd232193842fb2b  0225-media-i2c-ov5693-sensor-scaler-between-1-1-and-2-1.patch
+e99359fa5b41a134858ce2cf6db6b6e45ed17ffa4f91419db8416598aeca6ac071ce92e6520494c8c77972f2a55652587bf4ea5b34aeae20a80018d708ac04e3  0226-media-tegra-msenc-export-work-area-ranges-as-dma-buf.patch
 "

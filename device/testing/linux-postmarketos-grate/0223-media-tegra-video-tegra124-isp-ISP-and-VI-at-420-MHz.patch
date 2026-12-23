@@ -1,0 +1,32 @@
+From 452c7efb6302335acf028db4f12817b783712b8e Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 10:53:01 +0530
+Subject: [PATCH 223/226] media: tegra-video: tegra124-isp: ISP and VI at 420
+ MHz by default
+
+The stock camera runs the ISP and the VI from PLL_C4 at 420 MHz in every
+mode, the lowest ISP/VI level of the Tegra124 core DVFS table (825 mV,
+against 950 mV for 600 MHz). The rear camera keeps 30 fps at 1920x1080
+there, in preview and while recording. Modes whose warm-up line needs
+more still move to isp_pllc4_fast_hz, and isp_pllc4_hz=600000000 brings
+back the old rate.
+---
+ drivers/staging/media/tegra-video/tegra124-isp.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/staging/media/tegra-video/tegra124-isp.c b/drivers/staging/media/tegra-video/tegra124-isp.c
+index 522c12998..21ab78a8e 100644
+--- a/drivers/staging/media/tegra-video/tegra124-isp.c
++++ b/drivers/staging/media/tegra-video/tegra124-isp.c
+@@ -250,7 +250,7 @@ static uint isp_clk_src = 1;
+ module_param(isp_clk_src, uint, 0644);
+ MODULE_PARM_DESC(isp_clk_src, "Tegra124 ISP: clock source, 0 PLL_P (isp_clk_hz), 1 PLL_C4 at isp_pllc4_hz (default; falls back to 0)");
+ 
+-static uint isp_pllc4_hz = 600000000;
++static uint isp_pllc4_hz = 420000000;
+ module_param(isp_pllc4_hz, uint, 0644);
+ MODULE_PARM_DESC(isp_pllc4_hz, "Tegra124 ISP: PLL_C4 rate with isp_clk_src=1 (Hz, default 420 MHz as stock; 600000000 = the r156 rate)");
+ 
+-- 
+2.53.0
+

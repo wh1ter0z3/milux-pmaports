@@ -1,0 +1,233 @@
+From 48d1241b712b78243425cdf6f6304e6b2d48d4e8 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 23 Dec 2026 11:35:01 +0530
+Subject: [PATCH 226/226] media: tegra-msenc: export work area ranges as
+ dma-bufs
+
+TEGRA_MSENC_IOC_EXPORT wraps a page-aligned range of the work area in a
+dma-buf. A GPU (or any importer) can then write an input picture straight
+into the memory the engine reads at that work area offset: the camera
+recorder tiles each frame on the GPU instead of the CPU. Every buffer
+holds a reference on its pages, so they outlive the work area (close);
+importers map them through their own device.
+---
+ .../media/platform/nvidia/tegra-msenc/Kconfig |   1 +
+ .../media/platform/nvidia/tegra-msenc/msenc.c | 143 ++++++++++++++++++
+ .../nvidia/tegra-msenc/tegra-msenc-uapi.h     |  14 ++
+ 3 files changed, 158 insertions(+)
+
+diff --git a/drivers/media/platform/nvidia/tegra-msenc/Kconfig b/drivers/media/platform/nvidia/tegra-msenc/Kconfig
+index b6fa4b9c6..e0d366535 100644
+--- a/drivers/media/platform/nvidia/tegra-msenc/Kconfig
++++ b/drivers/media/platform/nvidia/tegra-msenc/Kconfig
+@@ -5,6 +5,7 @@ config VIDEO_TEGRA_MSENC
+ 	depends on HAS_IOMEM
+ 	depends on HAS_DMA
+ 	depends on PM
++	select DMA_SHARED_BUFFER
+ 	select FW_LOADER
+ 	help
+ 	  Support for the MSENC video encoder of NVIDIA Tegra124 SoCs. The
+diff --git a/drivers/media/platform/nvidia/tegra-msenc/msenc.c b/drivers/media/platform/nvidia/tegra-msenc/msenc.c
+index 6ba883069..caf053cbd 100644
+--- a/drivers/media/platform/nvidia/tegra-msenc/msenc.c
++++ b/drivers/media/platform/nvidia/tegra-msenc/msenc.c
+@@ -28,6 +28,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/dma-buf.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware.h>
+ #include <linux/highmem.h>
+@@ -1465,6 +1466,134 @@ static int msenc_misc_release(struct inode *inode, struct file *file)
+ 	return 0;
+ }
+ 
++/*
++ * Work area ranges as dma-bufs. Each buffer holds its own reference on its
++ * pages, so they stay valid after the work area is given back (close); the
++ * importer maps them through its own device, the engine keeps reaching them
++ * at their work area offset while the area exists.
++ */
++struct msenc_dmabuf {
++	struct page **pages;
++	unsigned long nr_pages;
++};
++
++static struct sg_table *msenc_dmabuf_map(struct dma_buf_attachment *attach,
++					 enum dma_data_direction dir)
++{
++	struct msenc_dmabuf *buf = attach->dmabuf->priv;
++	struct sg_table *sgt;
++	int err;
++
++	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
++	if (!sgt)
++		return ERR_PTR(-ENOMEM);
++
++	err = sg_alloc_table_from_pages(sgt, buf->pages, buf->nr_pages, 0,
++					buf->nr_pages << PAGE_SHIFT, GFP_KERNEL);
++	if (!err) {
++		err = dma_map_sgtable(attach->dev, sgt, dir, 0);
++		if (err)
++			sg_free_table(sgt);
++	}
++	if (err) {
++		kfree(sgt);
++		return ERR_PTR(err);
++	}
++
++	return sgt;
++}
++
++static void msenc_dmabuf_unmap(struct dma_buf_attachment *attach,
++			       struct sg_table *sgt,
++			       enum dma_data_direction dir)
++{
++	dma_unmap_sgtable(attach->dev, sgt, dir, 0);
++	sg_free_table(sgt);
++	kfree(sgt);
++}
++
++static void msenc_dmabuf_free(struct msenc_dmabuf *buf)
++{
++	unsigned long i;
++
++	for (i = 0; i < buf->nr_pages; i++)
++		put_page(buf->pages[i]);
++	kvfree(buf->pages);
++	kfree(buf);
++}
++
++static void msenc_dmabuf_release(struct dma_buf *dmabuf)
++{
++	msenc_dmabuf_free(dmabuf->priv);
++}
++
++static int msenc_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
++{
++	struct msenc_dmabuf *buf = dmabuf->priv;
++
++	return vm_map_pages(vma, buf->pages, buf->nr_pages);
++}
++
++static const struct dma_buf_ops msenc_dmabuf_ops = {
++	.map_dma_buf = msenc_dmabuf_map,
++	.unmap_dma_buf = msenc_dmabuf_unmap,
++	.release = msenc_dmabuf_release,
++	.mmap = msenc_dmabuf_mmap,
++};
++
++/* under msenc->lock */
++static int msenc_work_export(struct tegra_msenc *msenc,
++			     struct tegra_msenc_export *ex)
++{
++	DEFINE_DMA_BUF_EXPORT_INFO(info);
++	struct msenc_dmabuf *buf;
++	struct dma_buf *dmabuf;
++	unsigned long first, i;
++	int fd;
++
++	if (!msenc->work_is_sg)
++		return -ENODEV;
++	if (!ex->size || !PAGE_ALIGNED(ex->offset) || !PAGE_ALIGNED(ex->size) ||
++	    ex->offset > msenc->work_size ||
++	    ex->size > msenc->work_size - ex->offset ||
++	    ex->flags & ~(O_CLOEXEC | O_ACCMODE))
++		return -EINVAL;
++
++	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	buf->nr_pages = ex->size >> PAGE_SHIFT;
++	buf->pages = kvcalloc(buf->nr_pages, sizeof(*buf->pages), GFP_KERNEL);
++	if (!buf->pages) {
++		kfree(buf);
++		return -ENOMEM;
++	}
++	first = ex->offset >> PAGE_SHIFT;
++	for (i = 0; i < buf->nr_pages; i++) {
++		buf->pages[i] = msenc->work_pages[first + i];
++		get_page(buf->pages[i]);
++	}
++
++	info.ops = &msenc_dmabuf_ops;
++	info.size = ex->size;
++	info.flags = O_RDWR;
++	info.priv = buf;
++	dmabuf = dma_buf_export(&info);
++	if (IS_ERR(dmabuf)) {
++		msenc_dmabuf_free(buf);
++		return PTR_ERR(dmabuf);
++	}
++
++	fd = dma_buf_fd(dmabuf, ex->flags & O_CLOEXEC);
++	if (fd < 0) {
++		dma_buf_put(dmabuf);	/* releases the pages */
++		return fd;
++	}
++	ex->fd = fd;
++
++	return 0;
++}
++
+ static int msenc_misc_mmap(struct file *file, struct vm_area_struct *vma)
+ {
+ 	struct tegra_msenc *msenc = msenc_from_file(file);
+@@ -1544,6 +1673,19 @@ static long msenc_misc_ioctl(struct file *file, unsigned int cmd,
+ 		kfree(job);
+ 		return ret;
+ 	}
++	case TEGRA_MSENC_IOC_EXPORT: {
++		struct tegra_msenc_export ex;
++		long ret;
++
++		if (copy_from_user(&ex, uarg, sizeof(ex)))
++			return -EFAULT;
++		mutex_lock(&msenc->lock);
++		ret = msenc_work_export(msenc, &ex);
++		mutex_unlock(&msenc->lock);
++		if (!ret && copy_to_user(uarg, &ex, sizeof(ex)))
++			ret = -EFAULT;	/* the fd stays open; nothing to undo safely */
++		return ret;
++	}
+ 	case TEGRA_MSENC_IOC_SYNC: {
+ 		struct tegra_msenc_sync sy;
+ 
+@@ -1916,4 +2058,5 @@ module_platform_driver(tegra_msenc_driver);
+ 
+ MODULE_DESCRIPTION("NVIDIA Tegra124 MSENC video encoder");
+ MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_FIRMWARE(MSENC_FIRMWARE);
+diff --git a/drivers/media/platform/nvidia/tegra-msenc/tegra-msenc-uapi.h b/drivers/media/platform/nvidia/tegra-msenc/tegra-msenc-uapi.h
+index 509e6f12b..67e236199 100644
+--- a/drivers/media/platform/nvidia/tegra-msenc/tegra-msenc-uapi.h
++++ b/drivers/media/platform/nvidia/tegra-msenc/tegra-msenc-uapi.h
+@@ -46,8 +46,22 @@ struct tegra_msenc_sync {
+ 	__u32 reserved;
+ };
+ 
++/*
++ * A page-aligned range of the work area as a dma-buf (e.g. for the GPU to
++ * write an input picture straight into it). The buffer keeps its pages after
++ * the device is closed; the range is the same memory the jobs address by
++ * work area offset.
++ */
++struct tegra_msenc_export {
++	__u32 offset;		/* page aligned */
++	__u32 size;		/* page aligned, > 0 */
++	__u32 flags;		/* O_CLOEXEC and/or O_RDWR for the fd */
++	__s32 fd;		/* out */
++};
++
+ #define TEGRA_MSENC_IOC_INFO	_IOR('M', 0x00, struct tegra_msenc_info)
+ #define TEGRA_MSENC_IOC_RUN	_IOWR('M', 0x01, struct tegra_msenc_job)
+ #define TEGRA_MSENC_IOC_SYNC	_IOW('M', 0x02, struct tegra_msenc_sync)
++#define TEGRA_MSENC_IOC_EXPORT	_IOWR('M', 0x03, struct tegra_msenc_export)
+ 
+ #endif
+-- 
+2.53.0
+
