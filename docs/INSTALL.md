@@ -23,16 +23,18 @@ decoders unsandboxed). Details: [HARDWARE.md](HARDWARE.md).
 
 ## You need
 
-- The Mi Pad 1 with its stock bootloader (any MIUI version), charged above 50 %.
+- The Mi Pad 1 with its stock bootloader and **Android (MIUI) still installed**: the speaker, Bluetooth and
+  camera files are copied from it. Charged above 50 %.
+- A TWRP recovery image for the Mi Pad 1 (booted from RAM only, never flashed).
 - A computer with `fastboot` and `adb` (Android platform tools) and a USB cable.
 - The release files: `u-boot-mocha-upstream.img`, `milux-boot-<date>.simg`, `milux-root-<date>.simg`,
   `SHA256SUMS`, and [`flash.sh`](../image/flash.sh).
 
 ## 1. Back up the tablet
 
-Boot TWRP for the Mi Pad 1 **from RAM** (`fastboot boot twrp.img`, don't flash it) and make a full backup of every
-partition, at least **System**. Copy the backup to your computer. You need the System backup in step 5, and the
-whole backup if you ever want Android back.
+Get a TWRP image for the Mi Pad 1 (`flash.sh` needs it in step 3), boot it **from RAM** (`fastboot boot twrp.img`,
+don't flash it) and make a full backup of every partition. Copy the backup to your computer: you need it if you ever
+want Android back.
 
 ## 2. Check the download
 
@@ -45,11 +47,19 @@ sha256sum -c SHA256SUMS
 Hold **Volume Down + Power** with the tablet off until the fastboot screen shows, connect USB, then:
 
 ```sh
-./flash.sh /path/to/the/release/files
+./flash.sh -t /path/to/twrp.img /path/to/the/release/files
 ```
 
-It shows what it will write (U-Boot to `boot`, MiLux to `system` and `userdata`) and asks you to type `yes`.
-Nothing else on the tablet is touched; the stock bootloader stays as it is.
+1. It boots TWRP **from RAM** (nothing is written) and copies the tablet's own speaker, Bluetooth and camera files
+   from Android's system partition to `./mocha-stock-firmware` on your computer. Keep that folder. If the files
+   aren't there (Android already gone), it stops before writing anything.
+2. It shows what it will write (U-Boot to `boot`, MiLux to `system` and `userdata`) and asks you to type `yes`.
+   Nothing else on the tablet is touched; the stock bootloader stays as it is.
+3. After MiLux's first boot (leave the cable in) it copies those files onto the tablet over USB and installs them
+   (`milux-firmware-import`); enter the tablet's PIN (147147) when asked, twice. The tablet then reboots once more.
+
+If that last step didn't run (cable out, PIN changed), run it later on a running MiLux: `./flash.sh --import
+./mocha-stock-firmware`.
 
 ## 4. First start
 
@@ -61,21 +71,21 @@ The first boot takes about a minute (Mi logo, MiLux logo, a short vibration, the
   Wi-Fi, or turn SSH off (`sudo systemctl disable --now sshd`).
 - 64 GB model: grow the root filesystem once: `sudo resize2fs /dev/mmcblk0p29` (in the Console/Foot terminal).
 
-## 5. Firmware from your own backup
+## 5. Firmware (if flash.sh didn't install it)
 
-MiLux can't ship Xiaomi's firmware. Without it the speakers run without their tuning (quieter, flatter), Bluetooth
-uses the chip's built-in firmware, there are no motion sensors (no auto-rotate) and the cameras fail `STREAMON` until
-`isp-ov5693.bin` is installed. Copy the System part of your backup (TWRP: `system.ext4.win`, or a `system.img`) to the
-tablet, then run in a terminal:
+MiLux can't ship Xiaomi's firmware; `flash.sh` installs your tablet's own copy (step 3). Without it the speakers
+stay **silent** (the amplifiers only play through their DSP), Bluetooth uses the chip's built-in firmware and the
+cameras have no colour calibration. To install it by hand from a TWRP backup instead, copy the System part of the
+backup (`system.ext4.win`, or a `system.img`) to the tablet and run, then reboot:
 
 ```sh
 sudo milux-firmware-import ~/system.ext4.win
 ```
 
-This installs the speaker, Bluetooth and sensor firmware, runs `milux-isp-extract` to install the open baseline
-`isp-ov5693.bin` (monochrome until the chroma LUT is calibrated) plus your unit's `isp-imx179.cal` and
-`isp-ov5693.cal` colour calibration from `libnvodm_imager.so`, then reboot. [FIRMWARE.md](FIRMWARE.md) lists the
-files and what each is for.
+It installs the speaker and Bluetooth firmware and runs `milux-isp-extract`: the open baseline `isp-ov5693.bin`
+(**the cameras show black and white** in this beta until its colour table is calibrated) plus your unit's
+`isp-imx179.cal` / `isp-ov5693.cal` colour calibration from `libnvodm_imager.so`. [FIRMWARE.md](FIRMWARE.md) lists
+the files and what each is for.
 
 ## Using it
 
