@@ -1,0 +1,125 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau: reuse idle fence buffer objects
+
+Every flush creates a fence, and every fence allocated its own 4 KiB GART
+buffer object for implicit sync, released again when the fence went away.
+On GK20A each such object is a GEM_NEW plus GEM_CLOSE: a TTM allocation,
+a GPU VM map and unmap, and an MMU invalidate that the kernel busy-waits
+for. A video player flushing three or four times per frame paid that for
+every frame.
+
+Keep up to 16 idle fence buffers per screen and hand them to new fences.
+A buffer is idle when its fence signalled or was never emitted; only its
+own fence ever referenced it. Buffers of fences that are released while
+still busy are freed as before, so a new fence never waits for them.
+---
+diff --git a/src/gallium/drivers/nouveau/nouveau_fence.c b/src/gallium/drivers/nouveau/nouveau_fence.c
+index e3f4da9..d7c0984 100644
+--- a/src/gallium/drivers/nouveau/nouveau_fence.c
++++ b/src/gallium/drivers/nouveau/nouveau_fence.c
+@@ -40,10 +40,19 @@ nouveau_fence_new(struct nouveau_context *nv, struct nouveau_fence **fence)
+    if (!new_fence)
+       return false;
+ 
+-   int ret = nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART, 0x1000, 0x1000, NULL, &new_fence->bo);
+-   if (ret) {
+-      FREE(new_fence);
+-      return false;
++   struct nouveau_fence_list *fence_list = &nv->screen->fence;
++
++   simple_mtx_lock(&fence_list->bo_lock);
++   if (fence_list->num_free_bos)
++      new_fence->bo = fence_list->free_bos[--fence_list->num_free_bos];
++   simple_mtx_unlock(&fence_list->bo_lock);
++
++   if (!new_fence->bo) {
++      int ret = nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART, 0x1000, 0x1000, NULL, &new_fence->bo);
++      if (ret) {
++         FREE(new_fence);
++         return false;
++      }
+    }
+ 
+    new_fence->screen = nv->screen;
+@@ -126,10 +135,31 @@ nouveau_fence_del(struct nouveau_fence *fence)
+       nouveau_fence_trigger_work(fence);
+    }
+ 
++   /* The BO is idle once its fence signalled (or was never emitted):
++    * nothing but this fence ever referenced it, so it can serve the next.
++    * Busy ones are dropped, to not make a later fence wait for them. */
++   if (fence->state == NOUVEAU_FENCE_STATE_SIGNALLED ||
++       fence->state == NOUVEAU_FENCE_STATE_AVAILABLE) {
++      simple_mtx_lock(&fence_list->bo_lock);
++      if (fence_list->num_free_bos < ARRAY_SIZE(fence_list->free_bos)) {
++         fence_list->free_bos[fence_list->num_free_bos++] = fence->bo;
++         fence->bo = NULL;
++      }
++      simple_mtx_unlock(&fence_list->bo_lock);
++   }
+    nouveau_bo_ref(NULL, &fence->bo);
+    FREE(fence);
+ }
+ 
++void
++nouveau_fence_list_free_bos(struct nouveau_fence_list *fence_list)
++{
++   simple_mtx_lock(&fence_list->bo_lock);
++   while (fence_list->num_free_bos)
++      nouveau_bo_ref(NULL, &fence_list->free_bos[--fence_list->num_free_bos]);
++   simple_mtx_unlock(&fence_list->bo_lock);
++}
++
+ void
+ nouveau_fence_cleanup(struct nouveau_context *nv)
+ {
+diff --git a/src/gallium/drivers/nouveau/nouveau_fence.h b/src/gallium/drivers/nouveau/nouveau_fence.h
+index 65d825b..5c54268 100644
+--- a/src/gallium/drivers/nouveau/nouveau_fence.h
++++ b/src/gallium/drivers/nouveau/nouveau_fence.h
+@@ -40,18 +40,25 @@ struct nouveau_fence_list {
+    simple_mtx_t lock;
+    void (*emit)(struct pipe_context *, uint32_t *sequence, struct nouveau_bo *wait);
+    uint32_t (*update)(struct pipe_screen *);
++   /* idle per-fence BOs for reuse: every flush makes a fence, and a new
++    * GEM object for each costs an allocation plus a GPU map and unmap */
++   simple_mtx_t bo_lock;
++   unsigned num_free_bos;
++   struct nouveau_bo *free_bos[16];
+ };
+ 
+ static inline void
+ nouveau_fence_list_init(struct nouveau_fence_list *fence_list)
+ {
+    simple_mtx_init(&fence_list->lock, mtx_plain);
++   simple_mtx_init(&fence_list->bo_lock, mtx_plain);
+ }
+ 
+ static inline void
+ nouveau_fence_list_destroy(struct nouveau_fence_list *fence_list)
+ {
+    simple_mtx_destroy(&fence_list->lock);
++   simple_mtx_destroy(&fence_list->bo_lock);
+ }
+ 
+ /* unlocked versions, use with care */
+@@ -64,6 +71,7 @@ void _nouveau_fence_ref(struct nouveau_fence *, struct nouveau_fence **);
+ /** returns false on error */
+ MUST_CHECK bool nouveau_fence_new(struct nouveau_context *, struct nouveau_fence **);
+ void nouveau_fence_cleanup(struct nouveau_context *);
++void nouveau_fence_list_free_bos(struct nouveau_fence_list *);
+ bool nouveau_fence_work(struct nouveau_fence *, void (*)(void *), void *);
+ void nouveau_fence_update(struct nouveau_screen *, bool flushed);
+ /** returns false on error */
+diff --git a/src/gallium/drivers/nouveau/nouveau_screen.c b/src/gallium/drivers/nouveau/nouveau_screen.c
+index bb28943..a2caeb6 100644
+--- a/src/gallium/drivers/nouveau/nouveau_screen.c
++++ b/src/gallium/drivers/nouveau/nouveau_screen.c
+@@ -493,6 +493,7 @@ nouveau_screen_fini(struct nouveau_screen *screen)
+    if (screen->has_svm)
+       os_munmap(screen->svm_cutout, screen->svm_cutout_size);
+ 
++   nouveau_fence_list_free_bos(&screen->fence);
+    nouveau_mm_destroy(screen->mm_GART);
+    if (screen->mm_GART_wc)
+       nouveau_mm_destroy(screen->mm_GART_wc);

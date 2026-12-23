@@ -3,7 +3,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=mesa
 pkgver=26.3.1
-pkgrel=71
+pkgrel=74
 pkgdesc="Mesa DRI OpenGL library"
 url="https://www.mesa3d.org"
 arch="all"
@@ -104,6 +104,10 @@ source="https://mesa.freedesktop.org/archive/mesa-${pkgver/_/-}.tar.xz
 	0018-tegra-only-wrap-fence-and-debug-hooks-the-gpu-driver-implements.patch
 	0019-nouveau-import-dmabuf-planes-at-an-offset.patch
 	0020-tegra-don-t-let-the-gpu-resource-own-the-plane-chain.patch
+	0021-nouveau-reuse-idle-fence-buffer-objects.patch
+	0022-nouveau-winsys-keep-released-dma-buf-imports-for-reuse.patch
+	0023-nvc0-debug-env-to-skip-the-pushbuf-kick-after-each-draw.patch
+	0024-nouveau-winsys-reuse-idle-buffer-objects-of-the-same-kind.patch
 	"
 builddir="$srcdir/mesa-${pkgver/_/-}"
 options="!check" # TODO
@@ -476,4 +480,7 @@ f9be1836d4e99c108f6ada8dcf47bc3415c462e6ce720dc52849d4a8fdee6a6ca0ed5a57d3dbc6cb
 dcc92db1b873d49fedca10d4c668d7d24b115e5864d2dac39034d01ab8874569234d257d4567696180464d5ca46fdd045cfaf6f181c0214272290ee353e347d2  0018-tegra-only-wrap-fence-and-debug-hooks-the-gpu-driver-implements.patch
 954750876b06b62dc6109b11452e42a876a913b6ac5d329c38c97808a046849278b5d1d25e7a9bc33e839815fc81c2d5a9c2d29f8f1864a9948cd33bbd51d539  0019-nouveau-import-dmabuf-planes-at-an-offset.patch
 9c378026f070ffebe829f7e7ee38b277586d18a6f1d3984e8c2f5e3d5c497ac08941ba728b73637a4697c881da8f45229948f073ca0cdc2f3b8975e30bd23bda  0020-tegra-don-t-let-the-gpu-resource-own-the-plane-chain.patch
-"
+1fac96c831a51549a03bda5b8c18e2d51db981f601926e1ebf5e70484e11f1124e53d37d640c38204e7feebdc3de5c6fffa727476c0efb9ac51ae0e52c913182  0021-nouveau-reuse-idle-fence-buffer-objects.patch
+a390e6216ced19ee9a612cb1320ed43792b3ccc7d193543fc4b8eeb00dca49d317600e9efd4ff2ff0c705727e197ebd162f952eeccdbc713f679763381bc1a05  0022-nouveau-winsys-keep-released-dma-buf-imports-for-reuse.patch
+5e3908630966992dacb2a68b6f20133bb642d732dabb9c474badcdcd67f042eec80678527b77fba63c050f977488a72c3c297964f74e2db27b50b2aece5d40f9  0023-nvc0-debug-env-to-skip-the-pushbuf-kick-after-each-draw.patch
+4ebdc78ce4c6cc0e2b04395b831b72ef6a9e445c9bad66f6fb5e01ab1583ca92667c09954dcf6de83c66b9ca3346d9198d6bc011a937cdca1e6185976ad804b8  0024-nouveau-winsys-reuse-idle-buffer-objects-of-the-same-kind.patch"

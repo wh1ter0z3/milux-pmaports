@@ -1,0 +1,56 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nvc0: debug env to skip the pushbuf kick after each draw
+
+All contexts of a screen share one channel, so nvc0_draw_vbo() submits
+the push buffer after every draw: another context's commands must not
+land between this context's state and its draw. Every draw is then a
+GEM_PUSHBUF ioctl that revalidates and fences all bound buffers; GTK4
+apps issue about 30 per frame.
+
+NVC0_NO_DRAW_KICK=1 leaves the push buffer to fill up or be flushed, to
+measure what that costs. Unsafe when contexts draw from several threads
+at once; off by default.
+---
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+index fd87b80..de09d20 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+@@ -971,6 +971,12 @@ nvc0_screen_create(struct nouveau_device *dev)
+    BEGIN_NVC0(push, NVC0_3D(COND_MODE), 1);
+    PUSH_DATA (push, NVC0_3D_COND_MODE_ALWAYS);
+ 
++   /* Measurement aid, unsafe with several contexts drawing from several
++    * threads: they share one channel, and the kick after each draw keeps
++    * another context's commands from landing between this context's state
++    * and its draw. */
++   screen->no_draw_kick = debug_get_bool_option("NVC0_NO_DRAW_KICK", false);
++
+    if (debug_get_bool_option("NOUVEAU_SHADER_WATCHDOG", true)) {
+       /* kill shaders after about 1 second (at 100 MHz) */
+       BEGIN_NVC0(push, NVC0_3D(WATCHDOG_TIMER), 1);
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.h b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.h
+index ffdf3c1..fb16f67 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.h
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.h
+@@ -70,6 +70,7 @@ struct nvc0_screen {
+    struct nvc0_context *cur_ctx;
+    struct nvc0_graph_state save_state;
+    simple_mtx_t state_lock;
++   bool no_draw_kick; /* NVC0_NO_DRAW_KICK debug option */
+ 
+    int num_occlusion_queries_active;
+ 
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c b/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
+index 7b84816..016877b 100644
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
+@@ -1167,7 +1167,8 @@ nvc0_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+          drawid++;
+    }
+ 
+-   PUSH_KICK(push);
++   if (!nvc0->screen->no_draw_kick)
++      PUSH_KICK(push);
+    simple_mtx_unlock(&nvc0->screen->state_lock);
+ 
+    nvc0->base.kick_notify = nvc0_default_kick_notify;

@@ -1,0 +1,205 @@
+From: psigod <@psigod:tchncs.de>
+Subject: [PATCH] nouveau/winsys: reuse idle buffer objects of the same kind
+
+GTK4 and GStreamer's GL elements create textures every frame (glupload of
+VA-API dma-bufs: two 1080p textures per frame). Each was a GEM_NEW and a
+GEM_CLOSE: on Tegra the kernel clears every page through a highmem kmap,
+cleans and invalidates the CPU caches over it and maps it into the GPU
+VM, then unmaps it again. That was about half of the CPU time of
+GStreamer's GL thread during 1080p playback.
+
+Keep BOs this device allocated and never shared (not exported, flinked or
+imported) when they are released, and hand an idle one out again for an
+allocation with the same size, flags, alignment and tiling. Busy ones
+(CPU_PREP NOWAIT fails) are skipped. Entries go after 1 s unused, beyond
+64 entries or 64 MiB (oldest first), on pushbuf kicks that find stale
+ones, and when the device goes away; BOs over 16 MiB are not kept.
+
+Reused memory is not cleared again; it never leaves the process that
+allocated it. NOUVEAU_BO_REUSE=0 turns it off.
+---
+diff --git a/src/gallium/winsys/nouveau/drm/nouveau.c b/src/gallium/winsys/nouveau/drm/nouveau.c
+index 05b0eef..be19e14 100644
+--- a/src/gallium/winsys/nouveau/drm/nouveau.c
++++ b/src/gallium/winsys/nouveau/drm/nouveau.c
+@@ -330,6 +330,14 @@ struct nouveau_device_priv {
+    unsigned import_cache_count;
+    uint64_t import_cache_bytes;
+    bool import_cache_enabled;
++   /* Idle BOs this device allocated and freed again (never shared), kept
++    * (oldest first) for an allocation of the same kind: apps that make a
++    * new texture every frame would otherwise get pages cleared, cache
++    * maintained and GPU-mapped by the kernel for each one. */
++   struct list_head reuse_cache;
++   unsigned reuse_cache_count;
++   uint64_t reuse_cache_bytes;
++   bool reuse_cache_enabled;
+    int gart_limit_percent;
+    int vram_limit_percent;
+ };
+@@ -485,6 +493,9 @@ nouveau_device_new(struct nouveau_object *parent, struct nouveau_device **pdev)
+    list_inithead(&nvdev->import_cache);
+    tmp = os_get_option("NOUVEAU_IMPORT_CACHE");
+    nvdev->import_cache_enabled = !tmp || atoi(tmp) != 0;
++   list_inithead(&nvdev->reuse_cache);
++   tmp = os_get_option("NOUVEAU_BO_REUSE");
++   nvdev->reuse_cache_enabled = !tmp || atoi(tmp) != 0;
+ done:
+    if (ret)
+       nouveau_device_del(pdev);
+@@ -505,6 +516,7 @@ nouveau_device_set_classes_for_debug(struct nouveau_device *dev,
+ }
+ 
+ static void import_cache_evict(struct nouveau_device_priv *nvdev, bool all);
++static void reuse_cache_evict(struct nouveau_device_priv *nvdev, bool all);
+ 
+ void
+ nouveau_device_del(struct nouveau_device **pdev)
+@@ -516,6 +528,7 @@ nouveau_device_del(struct nouveau_device **pdev)
+    if (nvdev->import_cache.next) {
+       simple_mtx_lock(&nvdev->lock);
+       import_cache_evict(nvdev, true);
++      reuse_cache_evict(nvdev, true);
+       simple_mtx_unlock(&nvdev->lock);
+    }
+ 
+@@ -582,6 +595,9 @@ struct nouveau_bo_priv {
+    uint32_t name;
+    uint32_t access;
+    bool imported;          /* a dma-buf of someone else, see import_cache */
++   bool reusable;          /* allocated here and never shared, see reuse_cache */
++   uint32_t new_flags, new_align;
++   uint64_t new_size;
+    int64_t cached_at;
+ };
+ 
+@@ -663,6 +679,65 @@ import_cache_evict(struct nouveau_device_priv *nvdev, bool all)
+    }
+ }
+ 
++#define REUSE_CACHE_MAX_COUNT 64
++#define REUSE_CACHE_MAX_BYTES (64ull << 20)
++#define REUSE_CACHE_MAX_AGE_US 1000000
++
++static void
++reuse_cache_evict(struct nouveau_device_priv *nvdev, bool all)
++{
++   struct nouveau_drm *drm = nouveau_drm(&nvdev->base.object);
++   int64_t now = all ? 0 : os_time_get();
++
++   simple_mtx_assert_locked(&nvdev->lock);
++   list_for_each_entry_safe(struct nouveau_bo_priv, nvbo, &nvdev->reuse_cache, head) {
++      if (!all && nvdev->reuse_cache_count <= REUSE_CACHE_MAX_COUNT &&
++          nvdev->reuse_cache_bytes <= REUSE_CACHE_MAX_BYTES &&
++          now - nvbo->cached_at < REUSE_CACHE_MAX_AGE_US)
++         break;
++      list_del(&nvbo->head);
++      nvdev->reuse_cache_count--;
++      nvdev->reuse_cache_bytes -= nvbo->base.size;
++      drmCloseBufferHandle(drm->fd, nvbo->base.handle);
++      if (nvbo->base.map)
++         os_munmap(nvbo->base.map, nvbo->base.size);
++      free(nvbo);
++   }
++}
++
++/* an idle cached BO allocated with the same parameters, or NULL */
++static struct nouveau_bo_priv *
++reuse_cache_take(struct nouveau_device_priv *nvdev, uint32_t flags, uint32_t align,
++                 uint64_t size, const union nouveau_bo_config *config)
++{
++   struct nouveau_drm *drm = nouveau_drm(&nvdev->base.object);
++
++   simple_mtx_assert_locked(&nvdev->lock);
++   list_for_each_entry_rev(struct nouveau_bo_priv, nvbo, &nvdev->reuse_cache, head) {
++      struct drm_nouveau_gem_cpu_prep req = {
++         .handle = nvbo->base.handle,
++         .flags = NOUVEAU_GEM_CPU_PREP_NOWAIT | NOUVEAU_GEM_CPU_PREP_WRITE,
++      };
++
++      if (nvbo->new_size != size || nvbo->new_flags != flags ||
++          nvbo->new_align != align)
++         continue;
++      if (config ? (nvbo->base.config.nvc0.memtype != config->nvc0.memtype ||
++                    nvbo->base.config.nvc0.tile_mode != config->nvc0.tile_mode) :
++                   (nvbo->base.config.nvc0.memtype || nvbo->base.config.nvc0.tile_mode))
++         continue;
++      /* the GPU may still use it: then allocate rather than wait */
++      if (drmCommandWrite(drm->fd, DRM_NOUVEAU_GEM_CPU_PREP, &req, sizeof(req)))
++         continue;
++      list_del(&nvbo->head);
++      nvbo->head.next = nvbo->head.prev = NULL;
++      nvdev->reuse_cache_count--;
++      nvdev->reuse_cache_bytes -= nvbo->base.size;
++      return nvbo;
++   }
++   return NULL;
++}
++
+ static struct nouveau_bo_priv *
+ import_cache_take(struct nouveau_device_priv *nvdev, uint32_t handle)
+ {
+@@ -751,6 +826,22 @@ nouveau_bo_new(struct nouveau_device *dev, uint32_t flags, uint32_t align, uint6
+    struct drm_nouveau_gem_info *info = &req.info;
+    int ret;
+ 
++   if (nouveau_device(dev)->reuse_cache_enabled && dev->chipset >= 0xc0) {
++      struct nouveau_device_priv *nvdev = nouveau_device(dev);
++      struct nouveau_bo_priv *cached = NULL;
++
++      simple_mtx_lock(&nvdev->lock);
++      if (nvdev->reuse_cache_count)
++         cached = reuse_cache_take(nvdev, flags, align, size, config);
++      simple_mtx_unlock(&nvdev->lock);
++      if (cached) {
++         p_atomic_set(&cached->refcnt, 1);
++         cached->access = 0;
++         *pbo = &cached->base;
++         return 0;
++      }
++   }
++
+    struct nouveau_bo_priv *nvbo = calloc(1, sizeof(*nvbo));
+    if (!nvbo)
+       return -ENOMEM;
+@@ -799,6 +890,10 @@ nouveau_bo_new(struct nouveau_device *dev, uint32_t flags, uint32_t align, uint6
+    }
+ 
+    bo_info(bo, info);
++   nvbo->reusable = true;
++   nvbo->new_flags = flags;
++   nvbo->new_align = align;
++   nvbo->new_size = size;
+ 
+    *pbo = bo;
+    return 0;
+@@ -828,6 +923,16 @@ nouveau_bo_del(struct nouveau_bo *bo)
+          drmCloseBufferHandle(drm->fd, bo->handle);
+       }
+       simple_mtx_unlock(&nvdev->lock);
++   } else if (nvbo->reusable && nvdev->reuse_cache_enabled &&
++              bo->size <= REUSE_CACHE_MAX_BYTES / 4) {
++      simple_mtx_lock(&nvdev->lock);
++      nvbo->cached_at = os_time_get();
++      list_addtail(&nvbo->head, &nvdev->reuse_cache);
++      nvdev->reuse_cache_count++;
++      nvdev->reuse_cache_bytes += bo->size;
++      reuse_cache_evict(nvdev, false);
++      simple_mtx_unlock(&nvdev->lock);
++      return;
+    } else {
+       drmCloseBufferHandle(drm->fd, bo->handle);
+    }
+@@ -1794,9 +1899,11 @@ nouveau_pushbuf_kick(struct nouveau_pushbuf *push)
+    struct nouveau_device_priv *nvdev = nouveau_device(push->client->device);
+ 
+    /* let imports nobody re-imported go, also when nothing imports any more */
+-   if (p_atomic_read(&nvdev->import_cache_count)) {
++   if (p_atomic_read(&nvdev->import_cache_count) ||
++       p_atomic_read(&nvdev->reuse_cache_count)) {
+       simple_mtx_lock(&nvdev->lock);
+       import_cache_evict(nvdev, false);
++      reuse_cache_evict(nvdev, false);
+       simple_mtx_unlock(&nvdev->lock);
+    }
+    pushbuf_flush(push);
