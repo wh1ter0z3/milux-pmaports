@@ -4,7 +4,7 @@
 # Alpine's newer mesa/gst-plugins-bad/wvkbd, which lack our Tegra and NB12 changes.
 pkgname=milux-mocha
 pkgver=0.1
-pkgrel=4
+pkgrel=5
 pkgdesc="MiLux for the Xiaomi Mi Pad 1: device package, kernel, MiLux shell and apps"
 url="https://postmarketos.org"
 arch="armv7"
@@ -16,6 +16,7 @@ depends="
 	milux-home
 	milux-lock
 	milux-settings
+	milux-security
 	milux-videos
 	milux-camera
 	wvkbd-mobintl

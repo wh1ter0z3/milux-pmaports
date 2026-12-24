@@ -74,10 +74,12 @@ the Nura pmaports at commit `6f09f17b585752ea23c602102df662f5067c0d18`; postmark
        pmbootstrap build milux-shell milux-home milux-lock milux-settings milux-videos milux-camera wvkbd \
            mocha-radio milux-video milux-venc gst-plugins-bad milux-mocha --arch armv7
 
-4. Image: `image/build-image.sh` (read its header: it needs `APORTS` and a `PASSFILE` with the first login PIN,
-   which you change on first login). It installs `milux-mocha`, runs `image/customize-rootfs.sh` (MiLux shell setup
-   for the user, tinydm autologin until a PIN is set, and optionally the firmware you extracted, see
-   `docs/FIRMWARE.md`), then writes sparse images. `image/finish-image.sh` checks and expands them on your computer.
+4. Image: `image/build-image.sh` (read its header: it needs `APORTS`; without a `PASSFILE` the image has no known
+   PIN and the first-run setup asks the owner to choose one). It installs `milux-mocha`, runs
+   `image/customize-rootfs.sh` (MiLux shell setup for the user, tinydm autologin until a PIN is set, the security
+   defaults: SSH off and key-only, firewall, USB networking off, no passwordless sudo; the first-boot import of
+   the firmware `flash.sh` adds; optionally the firmware you extracted, see `docs/FIRMWARE.md`), then writes sparse
+   images. `image/finish-image.sh` checks and expands them on your computer.
 
 U-Boot: `image/build-uboot.sh` builds plain upstream U-Boot v2026.07 `mocha_defconfig` in the documented chainload
 configuration with `patches/u-boot` and a few Kconfig switches, packed as an Android boot image for the stock
@@ -94,8 +96,9 @@ to USB fastboot.
 | `system` (APP) | the boot partition |
 | `userdata` (UDA) | the root partition |
 
-The root filesystem is sized for the 16 GB model; on the 64 GB model grow it once after the first boot: `sudo resize2fs /dev/mmcblk0p29`. USB networking: the tablet is at
-postmarketOS's usual USB network address (DHCP for the host from unudhcpd).
+The root filesystem is sized for the 16 GB model; on the 64 GB model grow it once after the first boot: `sudo resize2fs /dev/mmcblk0p29`. USB networking is off in
+the image; Settings → Developer options → USB networking turns it on (postmarketOS's usual 172.16.42.1, DHCP for the
+host from unudhcpd).
 
 Before flashing, take a full backup of every eMMC partition of your own tablet (from TWRP). `image/check-partitions.sh`
 compares the tablet against that backup and can restore partitions that differ.

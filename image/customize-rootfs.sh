@@ -8,6 +8,11 @@
 #   - the MiLux shell for USERNAME (milux-shell-setup, from the milux-shell package);
 #   - the display manager: tinydm autologin until a PIN is set (milux-lock's milux-encrypt-home switches to
 #     greetd);
+#   - the security defaults of a release image (MILUX_PIN_UNSET=1 from build-image.sh when no PASSFILE was given):
+#     /etc/milux/pin-unset (the first-run setup asks for the PIN; until then no lock screen and no SSH), the SSH
+#     server off (also --no-sshd), USB networking off (milux-security; Settings > Developer options turns it on),
+#     no passwordless sudo (the owner is in wheel: sudo asks for the PIN, which is the login password);
+#   - the first-boot import of the tablet's own firmware that flash.sh puts on the boot partition;
 #   - optionally, firmware you extracted from your own tablet (INPUTS, see docs/FIRMWARE.md):
 #       INPUTS/tfa9890/*                     speaker amplifier DSP files  -> /usr/lib/firmware/tfa9890/
 #       INPUTS/xiaomi/mocha-sensorhub.bin    sensor hub application       -> /usr/lib/firmware/xiaomi/
@@ -45,6 +50,65 @@ if [ -e "$R/usr/lib/systemd/system/tinydm.service" ]; then
 	ln -sfn /usr/lib/systemd/system/tinydm.service "$R/etc/systemd/system/display-manager.service"
 fi
 rm -f "$R/etc/systemd/system/multi-user.target.wants/greetd.service" "$R/etc/systemd/system/graphical.target.wants/greetd.service"
+
+## --- security defaults ---
+mkdir -p "$R/etc/milux"
+if [ "${MILUX_PIN_UNSET:-1}" = 1 ]; then
+	echo "$U" > "$R/etc/milux/pin-unset"; chmod 644 "$R/etc/milux/pin-unset"
+else
+	rm -f "$R/etc/milux/pin-unset"
+fi
+rm -f "$R/etc/milux/usbnet"                     # USB networking: off until Developer options turns it on
+# the SSH server: off (pmbootstrap --no-sshd writes a preset; this also drops any enablement link)
+rm -f "$R"/etc/systemd/system/*.wants/sshd.service "$R"/etc/systemd/system/*.wants/sshd.socket
+# sudo: never passwordless. /etc/sudoers.d/90-debug was a temporary rule on the development tablet; make sure no
+# such rule reaches an image, whatever put it there
+rm -f "$R/etc/sudoers.d/90-debug"
+if grep -rqs '^[^#]*NOPASSWD' "$R/etc/sudoers" "$R/etc/sudoers.d"; then
+	echo "customize-rootfs: passwordless sudo rule in the rootfs:" >&2
+	grep -rns '^[^#]*NOPASSWD' "$R/etc/sudoers" "$R/etc/sudoers.d" >&2
+	exit 1
+fi
+grep -q '^%wheel[[:space:]].*ALL' "$R/etc/sudoers" || echo "customize-rootfs: warning: no %wheel rule in /etc/sudoers" >&2
+awk -F: -v u="$U" '$1 == "wheel" { n = split($4, m, ","); for (i = 1; i <= n; i++) if (m[i] == u) f = 1 } END { exit !f }' \
+	"$R/etc/group" || { echo "customize-rootfs: $U is not in the wheel group" >&2; exit 1; }
+
+## --- first boot: the tablet's own firmware that flash.sh put on the boot partition ---
+inst 755 /dev/stdin "$R/usr/local/libexec/milux-firmware-firstboot" <<'FW'
+#!/bin/sh
+# MiLux first boot: install the speaker, Bluetooth and camera files that flash.sh copied from this tablet's
+# Android onto the boot partition (milux-firmware-import), delete the copy and restart once.
+set -u
+A=/boot/milux-stock-firmware.tar.gz
+T=$(mktemp -d /var/tmp/milux-fw-stage.XXXXXX) || exit 1
+if tar -xzf "$A" -C "$T" && milux-firmware-import "$T"; then
+	rm -rf "$T"; rm -f "$A"; sync
+	echo "milux-firmware-firstboot: the tablet's firmware is installed; restarting"
+	systemctl --no-block reboot
+else
+	rm -rf "$T"; mv -f "$A" "$A.failed"
+	echo "milux-firmware-firstboot: the import failed; kept as $A.failed (sudo milux-firmware-import)" >&2
+	exit 1
+fi
+FW
+inst 644 /dev/stdin "$R/etc/systemd/system/milux-firmware-firstboot.service" <<'UNIT'
+[Unit]
+Description=MiLux first boot: install the tablet's own firmware (copied by flash.sh), then restart
+ConditionPathExists=/boot/milux-stock-firmware.tar.gz
+RequiresMountsFor=/boot /var/tmp
+After=local-fs.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/milux-firmware-firstboot
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+ln -sfn ../milux-firmware-firstboot.service "$R/etc/systemd/system/multi-user.target.wants/milux-firmware-firstboot.service"
 
 ## --- the MiLux shell for the user ---
 sh "$R/usr/bin/milux-shell-setup" --rootfs "$R" --user "$U"

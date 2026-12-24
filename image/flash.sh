@@ -6,11 +6,14 @@
 #
 # The speaker amplifiers' DSP files, the Bluetooth patch and the camera tuning are Xiaomi's and live on the
 # Android system partition that flashing overwrites; MiLux can't ship them. With -t the script saves them first:
-# it boots TWRP from RAM (nothing is written), copies them to a folder on this computer, flashes MiLux, and after
-# MiLux's first boot copies them onto the tablet (milux-firmware-import) over USB and reboots.
+# it boots TWRP from RAM (nothing is written), copies them to a folder on this computer, adds a copy to the MiLux
+# boot partition image before flashing it, and MiLux's first boot installs them (milux-firmware-import), deletes
+# the copy and restarts once. No network and no password are involved (MiLux starts with SSH and USB networking off).
 #
 # Usage: ./flash.sh [-t twrp.img] [-f firmware-dir] [image dir]
-#        ./flash.sh --import firmware-dir        only the last step, on a running MiLux (USB networking)
+#        ./flash.sh --import firmware-dir        on a running MiLux, over SSH (Remote access on, this computer's
+#                                                key added; USB needs Developer options > USB networking, or set
+#                                                MILUX_TABLET=user@<Wi-Fi address>)
 #   image dir: u-boot-mocha-upstream.img and milux-boot-*.simg / milux-root-*.simg (or boot.simg / root.simg)
 #   -t twrp.img      a TWRP recovery image for the Mi Pad 1, booted from RAM to save the stock firmware
 #   -f dir           where the firmware is saved (default ./mocha-stock-firmware); if it already holds the
@@ -22,14 +25,14 @@ FW_DIR=./mocha-stock-firmware
 TWRP=""
 NO_FW=0
 IMPORT_ONLY=0
-TABLET=${MILUX_TABLET:-user@172.16.42.1}	# MiLux over USB networking
+TABLET=${MILUX_TABLET:-user@172.16.42.1}	# --import: MiLux over USB networking (developer mode) or Wi-Fi
 while [ $# -gt 0 ]; do
 	case $1 in
 	-t) TWRP=$2; shift 2 ;;
 	-f) FW_DIR=$2; shift 2 ;;
 	--no-firmware) NO_FW=1; shift ;;
 	--import) IMPORT_ONLY=1; FW_DIR=$2; shift 2 ;;
-	-h|--help) sed -n '4,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help) sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) break ;;
 	esac
 done
@@ -76,20 +79,46 @@ save_firmware() {
 	done
 }
 
-# --- after the first boot: copy the firmware to MiLux and install it ---
+# --- the firmware onto the boot partition image: MiLux's first boot installs it (milux-firmware-firstboot) ---
+debugfs_bin() {
+	for d in "$(command -v debugfs 2>/dev/null)" /usr/sbin/debugfs /sbin/debugfs; do [ -x "$d" ] && { echo "$d"; return; }; done
+	return 1
+}
+stage_firmware() {
+	have_fw || return 0
+	DBG=$(debugfs_bin) || { echo "debugfs (e2fsprogs) is needed to put the firmware on the boot partition" >&2; exit 1; }
+	for t in simg2img img2simg; do
+		command -v $t >/dev/null || { echo "$t is needed (android-sdk-libsparse-utils / android-tools)" >&2; exit 1; }
+	done
+	STAGE=$(mktemp -d "${FW_DIR%/}.stage.XXXXXX")
+	trap 'rm -rf "$STAGE"' EXIT INT TERM
+	echo "Adding the tablet's firmware to the boot partition image..."
+	tar -C "$FW_DIR" -czf "$STAGE/milux-stock-firmware.tar.gz" etc vendor 2>/dev/null ||
+		tar -C "$FW_DIR" -czf "$STAGE/milux-stock-firmware.tar.gz" etc
+	simg2img "$BOOT" "$STAGE/boot.img"
+	"$DBG" -w -R "write $STAGE/milux-stock-firmware.tar.gz milux-stock-firmware.tar.gz" "$STAGE/boot.img" >/dev/null 2>&1
+	sz=$("$DBG" -R "stat milux-stock-firmware.tar.gz" "$STAGE/boot.img" 2>/dev/null | sed -n 's/.*Size: \([0-9]*\).*/\1/p' | head -n 1)
+	[ "$sz" = "$(wc -c < "$STAGE/milux-stock-firmware.tar.gz" | tr -d ' ')" ] ||
+		{ echo "could not add the firmware to the boot image (full?); flash with --no-firmware and see docs/INSTALL.md" >&2; exit 1; }
+	img2simg "$STAGE/boot.img" "$STAGE/boot-firmware.simg"
+	rm -f "$STAGE/boot.img"
+	BOOT=$STAGE/boot-firmware.simg
+}
+
+# --- --import: copy the firmware to a running MiLux over SSH and install it ---
 import_firmware() {
 	have_fw || { echo "no stock firmware in $FW_DIR" >&2; exit 1; }
 	host=${TABLET#*@}
-	echo "Waiting for MiLux on USB ($host, up to 5 minutes; keep the cable in)..."
+	echo "Waiting for SSH on $host (up to 5 minutes)."
+	echo "On the tablet: Settings > Remote access > SSH server on, and this computer's key added there; over USB also"
+	echo "Settings > Developer options > USB networking (or MILUX_TABLET=user@<the tablet's Wi-Fi address> $0 --import ...)."
 	i=0
 	until nc -z -w 2 "$host" 22 2>/dev/null || (exec 3<>"/dev/tcp/$host/22") 2>/dev/null; do
-		i=$((i + 1)); [ $i -le 150 ] || { echo "MiLux did not come up on USB. Later: $0 --import $FW_DIR" >&2; exit 1; }
+		i=$((i + 1)); [ $i -le 150 ] || { echo "no SSH on $host" >&2; exit 1; }
 		sleep 2
 	done
-	sleep 5
-	echo "Copying the firmware to the tablet. Enter the tablet's PIN when asked (147147 on a fresh install)."
+	echo "Copying the firmware to the tablet. Enter the tablet's PIN when sudo asks for it."
 	ctl=$(mktemp -u /tmp/milux-flash.XXXXXX)
-	# one connection, reused: the PIN is asked once for the login and once for sudo
 	ssh -fN -M -S "$ctl" -o ControlPersist=300 -o StrictHostKeyChecking=accept-new \
 		-o UserKnownHostsFile="$FW_DIR/.known_hosts" "$TABLET"
 	tar -C "$FW_DIR" -cf - etc vendor 2>/dev/null |
@@ -127,12 +156,13 @@ if [ $NO_FW = 0 ] && ! have_fw; then
 	fi
 	save_firmware
 fi
+[ $NO_FW = 1 ] || stage_firmware
 
 echo "About to write:"
 echo "  boot (LNX)      <- $UB"
 echo "  system (APP)    <- $BOOT"
 echo "  userdata (UDA)  <- $ROOT"
-[ $NO_FW = 0 ] && echo "  stock firmware saved in $FW_DIR (installed after the first boot)"
+[ $NO_FW = 0 ] && echo "  stock firmware saved in $FW_DIR, a copy on the boot partition (installed at the first boot)"
 echo "Android and all data on the tablet will be erased. Did you take a full backup (TWRP)?"
 printf 'Type "yes" to flash: '
 read -r ans
@@ -141,7 +171,6 @@ $FB flash boot "$UB"
 $FB flash system "$BOOT"
 $FB flash userdata "$ROOT"
 $FB reboot
-echo "Flashed. First boot takes a minute; the MiLux setup opens after the login (PIN 147147 on a fresh install)."
+echo "Flashed. The first boot takes a minute; with the firmware it restarts once by itself. The setup then"
+echo "opens on the tablet: choose your PIN there (there is no default PIN)."
 echo "64 GB model: grow the root filesystem once: sudo resize2fs /dev/mmcblk0p29"
-[ $NO_FW = 1 ] && exit 0
-import_firmware

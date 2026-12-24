@@ -11,7 +11,10 @@
 # Settings (environment):
 #   APORTS     this repository merged into a pmaports checkout (required), see README.md
 #   USERNAME   the user to create (default: user)
-#   PASSFILE   a file holding the first login password/PIN (required; change it on first login)
+#   PASSFILE   optional: a file holding a first login PIN you choose, for an image of your own (development).
+#              Without it (any image you give to others) the account gets a random password nobody knows,
+#              /etc/milux/pin-unset is written and the first-run setup asks the owner to choose the PIN before
+#              anything else (tinydm logs in on the tablet without one; SSH can't be turned on before it is set).
 #   PMB_MAIN   your main pmbootstrap work dir with the built packages (default ~/.local/var/pmbootstrap)
 #   W          the image work dir (default ~/pmb-image-work); C its config (default ~/pmb-image.cfg)
 #   ADD        extra packages, comma separated (default: milux-mocha, PulseAudio as the audio server (what the
@@ -20,14 +23,14 @@
 #   TIMEZONE   (default UTC)   HOSTNAME (default mipad)   STAMP (default: today, YYYYMMDD)
 #   INPUTS     optional directory with firmware you extracted from your own tablet (docs/FIRMWARE.md);
 #              customize-rootfs.sh installs what it finds there. Never publish an image built with it.
-#   SSH_KEYS   optional glob of ssh public keys for the user (pmbootstrap ssh_key_glob)
+#   SSH_KEYS   optional glob of ssh public keys for the user (pmbootstrap ssh_key_glob). The SSH server is off
+#              in every image (--no-sshd); the owner turns it on in Settings > Remote access (key-only logins).
 #   TRIM       packages removed after the install (default: apps a Wi-Fi tablet doesn't need that the Sxmo UI
 #              brings along: a second browser and terminal, the fingerprint service)
 # Output: $O (default ~/pmb-image-out) with milux-{boot,root}-STAMP.{img,simg} and their sha256 lists; then run
 # finish-image.sh on your computer, and flash.sh.
 set -eu
 : "${APORTS:?set APORTS to the pmaports checkout with milux-pmaports merged in}"
-: "${PASSFILE:?set PASSFILE to a file with the first login password}"
 USERNAME=${USERNAME:-user}
 PMB_MAIN=${PMB_MAIN:-$HOME/.local/var/pmbootstrap}
 W=${W:-$HOME/pmb-image-work}
@@ -41,7 +44,15 @@ STAMP=${STAMP:-$(date +%Y%m%d)}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PMB="./pmbootstrap.py -c $C -w $W -y"
 [ -x ./pmbootstrap.py ] || { echo "run this in the pmbootstrap checkout" >&2; exit 1; }
-PW=$(cat "$PASSFILE")
+if [ -n "${PASSFILE:-}" ]; then
+	PW=$(cat "$PASSFILE")
+	PIN_UNSET=0
+else
+	# 32 random characters, never shown or stored: the first-run setup sets the PIN (milux-pinctl INIT)
+	PW=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)
+	PIN_UNSET=1
+fi
+[ ${#PW} -ge 4 ] || { echo "PASSFILE: the PIN needs at least 4 digits" >&2; exit 1; }
 if [ -n "${SSH_KEYS:-}" ]; then KEYS=True; else KEYS=False; fi
 
 cat > "$C" <<CFG
@@ -80,13 +91,14 @@ sudo chown -R 12345:12345 "$W/packages"
 $PMB index
 
 # rootfs first, MiLux customisation, then the image (pmbootstrap leaves /home out of it: copied below)
-$PMB install --no-image --no-recommends --password "$PW" --add "$ADD"
+$PMB install --no-image --no-recommends --no-sshd --password "$PW" --add "$ADD"
 # drop what the Sxmo UI brings along that the tablet doesn't need (only the packages that are installed)
 del=""
 for p in $TRIM; do $PMB chroot -r -- apk info -e "$p" >/dev/null 2>&1 && del="$del $p"; done
 [ -z "$del" ] || $PMB chroot -r -- apk del $del
-sudo sh "$HERE/customize-rootfs.sh" "$W/chroot_rootfs_xiaomi-mocha" "$USERNAME" "${INPUTS:-}"
-$PMB install --split --no-sparse --no-recommends --password "$PW" --add "$ADD"
+sudo MILUX_PIN_UNSET=$PIN_UNSET sh "$HERE/customize-rootfs.sh" "$W/chroot_rootfs_xiaomi-mocha" "$USERNAME" "${INPUTS:-}"
+$PMB install --split --no-sparse --no-recommends --no-sshd --password "$PW" --add "$ADD"
+unset PW
 P=$W/chroot_native/home/pmos/rootfs
 M=$(mktemp -d)
 sudo mkdir -p "$M/r"

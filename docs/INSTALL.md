@@ -55,20 +55,30 @@ Hold **Volume Down + Power** with the tablet off until the fastboot screen shows
    aren't there (Android already gone), it stops before writing anything.
 2. It shows what it will write (U-Boot to `boot`, MiLux to `system` and `userdata`) and asks you to type `yes`.
    Nothing else on the tablet is touched; the stock bootloader stays as it is.
-3. After MiLux's first boot (leave the cable in) it copies those files onto the tablet over USB and installs them
-   (`milux-firmware-import`); enter the tablet's PIN (147147) when asked, twice. The tablet then reboots once more.
+3. It puts a copy of those files on the MiLux boot partition before writing it. MiLux's first boot installs them
+   (`milux-firmware-import`), deletes the copy and restarts once by itself. No cable, network or password needed.
 
-If that last step didn't run (cable out, PIN changed), run it later on a running MiLux: `./flash.sh --import
-./mocha-stock-firmware`.
+It needs `debugfs` (e2fsprogs) and `simg2img`/`img2simg` (android-sdk-libsparse-utils or android-tools) on your
+computer. If the files weren't installed, see section 5 (or `./flash.sh --import ./mocha-stock-firmware` over SSH,
+once Remote access is on and your computer's key is added, see below).
 
 ## 4. First start
 
-The first boot takes about a minute (Mi logo, MiLux logo, a short vibration, then text, then the desktop). The
-**setup** opens by itself: Wi-Fi, your PIN, light or dark look and a wallpaper; every step can be skipped.
+The first boot takes about a minute (Mi logo, MiLux logo, a short vibration, then text, then the desktop; with the
+firmware from step 3 it restarts once first). The **setup** opens by itself: Wi-Fi, your PIN, light or dark look
+and a wallpaper.
 
-- The starting PIN is **147147**. Change it in the setup (step "PIN") or later in Settings → PIN & encryption.
-  This beta also runs an SSH server that accepts that PIN as the password: change the PIN before using public
-  Wi-Fi, or turn SSH off (`sudo systemctl disable --now sshd`).
+- **There is no default PIN.** The setup asks you to choose one (4 to 8 digits) before it goes on; until then the
+  tablet logs you in by itself, without a lock screen. The PIN unlocks the lock screen and is your password for
+  `sudo`. If you close the setup early, it opens again at the next start; Settings → Security & lock screen →
+  Choose your PIN does the same.
+- **SSH is off.** Turn it on in Settings → Remote access (only after the PIN is set). It accepts keys only, no
+  passwords: add your computer's public key there (copy the line of `~/.ssh/id_ed25519.pub` to the tablet's
+  clipboard and tap *Add a key from the clipboard*), or tap *Allow password login for 10 minutes* and run
+  `ssh-copy-id user@<address>` from your computer (the PIN is the password). The firewall opens port 22 only while
+  the SSH server runs.
+- **USB networking is off.** Developers turn it on in Settings → Developer options (tap About → Version seven
+  times first) → USB networking; the tablet is then at 172.16.42.1 over the cable.
 - 64 GB model: grow the root filesystem once: `sudo resize2fs /dev/mmcblk0p29` (in the Console/Foot terminal).
 
 ## 5. Firmware (if flash.sh didn't install it)
