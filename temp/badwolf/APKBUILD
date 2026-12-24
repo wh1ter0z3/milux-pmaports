@@ -1,0 +1,34 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+# MiLux overlay of Alpine community/badwolf (1.4.0-r2): reads a User-Agent
+# override from BADWOLF_USER_AGENT (milux-badwolf sets a desktop Firefox one).
+pkgname=badwolf
+pkgver=1.4.0
+pkgrel=102
+pkgdesc="A minimalist and privacy-oriented WebKit browser"
+url="https://hacktivis.me/projects/badwolf"
+arch="all"
+license="BSD-3-Clause"
+makedepends="webkit2gtk-4.1-dev samurai"
+checkdepends="mandoc"
+subpackages="$pkgname-dbg $pkgname-doc"
+source="https://hacktivis.me/releases/badwolf/badwolf-$pkgver.tar.gz
+	user-agent-env.patch
+	"
+
+build() {
+	PREFIX=/usr WITH_WEBKITGTK=4.1 ./configure
+	samu
+}
+
+check() {
+	samu test
+}
+
+package() {
+	DESTDIR="$pkgdir" samu install
+}
+
+sha512sums="
+5528572fab02b36727b90dce5ec758862c684777bef291c70b99bae0941debd20f717a7d50942152e3f7017c900a5c8fec8e825c86a18f499e7f35bb37c02d0c  badwolf-1.4.0.tar.gz
+86cf0c38be379492845d78eea9dca2de0a890de7bbf5798dbe77c0128d1a41496f9625651196b079721d9fbaedafdde680cdf099a08eb7d527be50b228e48a75  user-agent-env.patch
+"

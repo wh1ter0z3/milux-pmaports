@@ -1,0 +1,23 @@
+Read a User-Agent override from BADWOLF_USER_AGENT
+
+Badwolf has no User-Agent setting. When BADWOLF_USER_AGENT is set and not
+empty, hand it to webkit_settings_set_user_agent for every new view;
+otherwise WebKit keeps its default User-Agent.
+
+Upstream-Status: MiLux-specific
+
+--- a/badwolf.c
++++ b/badwolf.c
+@@ -748,6 +748,12 @@
+ 	if(opt_S) webkit_settings_set_enable_javascript_markup(settings, true);
+ 	if(opt_i) webkit_settings_set_auto_load_images(settings, false);
+ 
++	/* BADWOLF_USER_AGENT: replace the WebKit User-Agent when set and not empty */
++	/* flawfinder: ignore. The string is only handed to WebKit */
++	const char *user_agent = getenv("BADWOLF_USER_AGENT");
++	if(user_agent != NULL && user_agent[0] != '\0')
++		webkit_settings_set_user_agent(settings, user_agent);
++
+ 	gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(browser->javascript),
+ 	                             webkit_settings_get_enable_javascript_markup(settings));
+ 	gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(browser->auto_load_images),
