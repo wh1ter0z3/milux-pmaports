@@ -1,12 +1,34 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
-# milux-badwolf: Badwolf with JavaScript on in every tab (-S; Badwolf starts tabs with it off) and the VP9/AV1
-# decoders hidden from WebKit, so YouTube and other adaptive players pick H.264, which the VDE decodes in
-# hardware (vah264dec, see milux-vaapi.sh). VP9/AV1 would decode in software, too slow on a Tegra K1.
-# MILUX_BADWOLF_VP9=1 keeps them (e.g. a site that only offers VP9).
+# milux-badwolf: Badwolf tuned for the Mi Pad 1 (Tegra K1, 2 GB RAM).
+#
+# - JavaScript on in every tab (-S; Badwolf starts tabs with it off).
+# - VP9/AV1 decoders hidden from WebKit, so YouTube and other adaptive players pick H.264, which the VDE decodes in
+#   hardware (vah264dec, see milux-vaapi.sh). VP9/AV1 would decode in software, too slow on a Tegra K1.
+#   MILUX_BADWOLF_VP9=1 keeps them (e.g. a site that only offers VP9).
+# - A desktop User-Agent (the MiLux badwolf build reads BADWOLF_USER_AGENT). WebKitGTK's own one on this tablet is
+#   "Linux; like Android 4.4 ... Mobile Safari", which gets mobile sites (m.youtube.com, ...). A Firefox one
+#   ("X11; Linux x86_64; rv:153.0 ... Firefox/153.0", the ESR of late 2026; aarch64 alike) was tried and dropped:
+#   Google Search answers it, and a Chrome one, with its "unusual traffic" captcha, as the engine does not match.
+#   A desktop Safari one matches WebKit and got the desktop pages on Google, YouTube, BBC, Guardian and Reddit.
+#   Set BADWOLF_USER_AGENT to override it, or to an empty string for WebKit's default.
+# - A small ad/tracker content filter on top of /etc/hosts (also the hosts' subdomains, and YouTube's ad and
+#   tracking endpoints, which hosts cannot block), linked into the profile unless the user has their own file.
+# - Drawing: WebKit's default (DMABuf renderer, Skia on the GPU) is kept. WEBKIT_DISABLE_DMABUF_RENDERER,
+#   WEBKIT_DISABLE_COMPOSITING_MODE, WEBKIT_DMABUF_RENDERER_FORCE_SHM and WEBKIT_SKIA_ENABLE_CPU_RENDERING
+#   each cost as much CPU or more and gave fewer frames while scrolling (measured 2026-12-24).
 if [ -z "$MILUX_BADWOLF_VP9" ]; then
 	GST_PLUGIN_FEATURE_RANK="${GST_PLUGIN_FEATURE_RANK:+$GST_PLUGIN_FEATURE_RANK,}avdec_vp9:0,vp9dec:0,vp9alphadecodebin:0,av1dec:0,dav1ddec:0,avdec_av1:0"
 	export GST_PLUGIN_FEATURE_RANK
 fi
+
+BADWOLF_USER_AGENT="${BADWOLF_USER_AGENT-Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15}"
+export BADWOLF_USER_AGENT
+
+filters="${XDG_CONFIG_HOME:-$HOME/.config}/badwolf/content-filters.json"
+if [ ! -e "$filters" ] && [ ! -L "$filters" ]; then
+	mkdir -p "${filters%/*}" && ln -s /usr/share/milux-vaapi/badwolf/content-filters.json "$filters"
+fi
+
 exec badwolf -S "$@"

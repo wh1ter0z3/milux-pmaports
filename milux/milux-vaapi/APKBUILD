@@ -1,18 +1,21 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 # Hardware video decoding defaults for MiLux: mpv uses VA-API, GStreamer
 # playbin picks the VA decoder, Firefox may use VA-API (see milux-vaapi.sh),
-# Badwolf starts with JavaScript on and prefers H.264 (milux-badwolf).
+# Badwolf starts with JavaScript on, prefers H.264, sends a desktop User-Agent
+# and blocks the worst ad/tracker hosts (milux-badwolf).
 pkgname=milux-vaapi
 pkgver=0.1
-pkgrel=1
+pkgrel=2
 pkgdesc="MiLux: hardware video decoding (Tegra VDE via VA-API) defaults for mpv, GStreamer and Firefox"
 url="https://postmarketos.org"
 arch="noarch"
 license="GPL-3.0-or-later"
 # gst-plugins-bad carries the va plugin (vah264dec)
-depends="libva-v4l2-request gst-plugins-bad"
+# badwolf>=1.4.0-r102 is the MiLux build that reads BADWOLF_USER_AGENT
+depends="libva-v4l2-request gst-plugins-bad badwolf>=1.4.0-r102"
 options="!check"
-source="mpv.conf milux-vaapi.sh milux-vaapi-prefs.js milux-badwolf badwolf.desktop"
+source="mpv.conf milux-vaapi.sh milux-vaapi-prefs.js milux-badwolf badwolf.desktop
+	badwolf-content-filters.json"
 builddir="$srcdir"
 
 package() {
@@ -23,12 +26,15 @@ package() {
 	# Badwolf: JavaScript on, H.264 preferred (milux-badwolf); milux-vaapi.sh puts this desktop file first
 	install -Dm755 milux-badwolf -t "$pkgdir"/usr/bin/
 	install -Dm644 badwolf.desktop -t "$pkgdir"/usr/share/milux-vaapi/applications/
+	install -Dm644 badwolf-content-filters.json \
+		"$pkgdir"/usr/share/milux-vaapi/badwolf/content-filters.json
 }
 
 sha512sums="
 de29f06d7ec379368d08dc1ef746df44572c3853df95f702730361a8601fae36bee2bc1208892d6df7578e32280f6af5924b18777fe08a55c9944220563ed9d7  mpv.conf
 d0934a6393982b25cee5b05c177a259debe0078c78b13d7d9a8d773df7840f1fc8b00c3e09115a7ca3dd0905c99778dcb80ae698ca56c474892d365c1c08134b  milux-vaapi.sh
 3b7e886ce4f7553df5b58087dd61566ddbed946f9a2e3d061332dddfaca335f1acf3806632d3147a67cca267b38f23f6b5eb5c4a55c89f31fced740d70b94988  milux-vaapi-prefs.js
-c12b81f67af8a7af5da32a72893a8d10d9a2dd153940f32660cc40ee861d82c9a0910d401f3aece4dc3a496dfd1b70a363cd672e4f26b79edfb44f0f07745afa  milux-badwolf
+9bd1d7279ce13860411b5e80337d82d1ef61f3d4cdd8aa13ed05daaca22c2b6c5b4a31616b6ddeb0f70e3c948d967ca5a2b80d61f3348a5dac0778f18c323f21  milux-badwolf
 1f39a4734eaecac4cde60a29baea3c3556430293a8e92fd5b08821395efc083e5adbf585ef8cb9faccdbe9a0920d027742b5629eb6f29468e1aa18ae58116f7e  badwolf.desktop
+cef96ba6bbd399b57253433bfe54a4c7cfe09b8c41f5dd826629e022ad1dd8f804eb9cba32067e0e46da1148cc8fa72e9a41776e1b451c6ed9d843c538d3414e  badwolf-content-filters.json
 "
