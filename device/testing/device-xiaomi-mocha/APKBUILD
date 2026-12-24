@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=102
+pkgrel=103
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -25,6 +25,7 @@ depends="
 	postmarketos-base
 	postmarketos-plymouth-themes
 	python3
+	tuned
 	"
 makedepends="devicepkg-dev"
 install="$pkgname.post-install $pkgname.post-upgrade"
