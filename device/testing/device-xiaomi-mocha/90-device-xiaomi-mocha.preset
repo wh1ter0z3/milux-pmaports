@@ -3,3 +3,4 @@ enable mocha-powercap.service
 enable mocha-charger.service
 enable mocha-btaddr.service
 enable mocha-wifi-watchdog.service
+disable tuned-ppd.service

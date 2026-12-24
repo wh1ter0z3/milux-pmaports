@@ -16,6 +16,9 @@ systemctl enable mocha-wifi-watchdog.service >/dev/null 2>&1
 # power profiles (Settings, quick settings; mocha-powercap reads the active one): tuned, starting on balanced
 systemctl enable tuned.service >/dev/null 2>&1
 [ -s /etc/tuned/active_profile ] || echo balanced > /etc/tuned/active_profile
+# tuned-systemd ships tuned-ppd.service (enabled by preset) but the daemon is in the tuned-ppd package, which MiLux
+# does not install (Settings uses tuned-adm): without it the unit only fails at every boot
+[ -x /usr/sbin/tuned-ppd ] || systemctl disable tuned-ppd.service >/dev/null 2>&1
 # the initramfs carries /etc/plymouth and the themes
 command -v mkinitfs >/dev/null && mkinitfs >/dev/null 2>&1
 # tuned-ppd: "Performance" on battery = performance-battery (balanced ondemand ramp); ppd.conf belongs to tuned-ppd
