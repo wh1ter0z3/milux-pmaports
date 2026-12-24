@@ -12,12 +12,19 @@
 #    brcmfmac is reloaded; the next reload waits at least RELOAD_MIN s, doubling up to RELOAD_MAX s, back to the minimum
 #    after an hour connected. The halt message alone (connected) is only logged: it shows once at almost every boot
 #    with Wi-Fi working fine afterwards.
-# Airplane mode / Wi-Fi switched off (radio disabled): nothing is done. Everything it does goes to the journal.
+# Airplane mode / Wi-Fi switched off (radio disabled): nothing is done. A deliberate disconnect is respected too:
+# Settings > Wi-Fi > Disconnect and `nmcli device disconnect wlan0` clear the device's autoconnect in NetworkManager
+# (GENERAL.AUTOCONNECT "no" until a connection is started by hand), and /run/mocha-wifi-watchdog.hold (or
+# /etc/mocha/wifi-watchdog.hold) holds the watchdog off as long as it exists: then no reconnect and no driver reload
+# (a reload would make a fresh device with autoconnect on, undoing the disconnect). Everything it does goes to the
+# journal.
 # Tunables: /etc/mocha/wifi-watchdog.conf (INTERVAL GRACE RETRY_MAX DEAD RELOAD_MIN RELOAD_MAX).
 INTERVAL=20 GRACE=60 RETRY_MAX=300 DEAD=180 RELOAD_MIN=120 RELOAD_MAX=1800
 [ -r /etc/mocha/wifi-watchdog.conf ] && . /etc/mocha/wifi-watchdog.conf
 IF=wlan0
 HALT="failed backplane access over SDIO, halting operation"
+HOLD="/run/mocha-wifi-watchdog.hold /etc/mocha/wifi-watchdog.hold"
+held=
 log() { echo "$*"; }
 
 bad_since=0       # when wlan0 stopped being connected (0: connected)
@@ -59,6 +66,17 @@ while :; do
 	radio=$(nmcli -t -f WIFI general 2>/dev/null)
 	state=$(nmcli -t -f DEVICE,STATE device 2>/dev/null | awk -F: -v i=$IF '$1 == i { print $2 }')
 	[ "$radio" = enabled ] || { bad_since=0; dead_since=0; [ $halted = 1 ] && log "firmware halt logged (Wi-Fi off)"; continue; }
+	# a deliberate disconnect: NetworkManager's autoconnect for wlan0 off, or a hold file
+	why=
+	for h in $HOLD; do [ -e "$h" ] && why="$h exists"; done
+	if [ -z "$why" ] && [ "$state" != connected ] && [ -e /sys/class/net/$IF ] &&
+	   [ "$(nmcli -g GENERAL.AUTOCONNECT device show $IF 2>/dev/null)" = no ]; then why="$IF disconnected by hand (autoconnect off)"; fi
+	if [ -n "$why" ]; then
+		[ "$held" = "$why" ] || log "left alone: $why"
+		held=$why; bad_since=0; dead_since=0; pause=$GRACE
+		continue
+	fi
+	[ -n "$held" ] && { log "watching again"; held=; }
 	if [ "$state" = connected ]; then
 		[ $bad_since -gt 0 ] && log "Wi-Fi connected again after $(( now - bad_since )) s"
 		[ $halted = 1 ] && log "firmware halt logged, but Wi-Fi is connected: left alone"
