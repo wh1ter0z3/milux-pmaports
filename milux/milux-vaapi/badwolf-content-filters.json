@@ -419,7 +419,7 @@
  },
  {
   "trigger": {
-   "url-filter": "^https?://(www\\.|m\\.)?youtube\\.com/pagead/"
+   "url-filter": "^https?://([^/]+\\.)?youtube\\.com/pagead/"
   },
   "action": {
    "type": "block"
@@ -427,7 +427,7 @@
  },
  {
   "trigger": {
-   "url-filter": "^https?://(www\\.|m\\.)?youtube\\.com/api/stats/ads"
+   "url-filter": "^https?://([^/]+\\.)?youtube\\.com/api/stats/ads"
   },
   "action": {
    "type": "block"
@@ -435,7 +435,7 @@
  },
  {
   "trigger": {
-   "url-filter": "^https?://(www\\.|m\\.)?youtube\\.com/ptracking"
+   "url-filter": "^https?://([^/]+\\.)?youtube\\.com/ptracking"
   },
   "action": {
    "type": "block"
@@ -443,7 +443,7 @@
  },
  {
   "trigger": {
-   "url-filter": "^https?://(www\\.|m\\.)?youtube\\.com/pcs/activeview"
+   "url-filter": "^https?://([^/]+\\.)?youtube\\.com/pcs/activeview"
   },
   "action": {
    "type": "block"
@@ -451,7 +451,7 @@
  },
  {
   "trigger": {
-   "url-filter": "^https?://(www\\.)?google\\.com/pagead/"
+   "url-filter": "^https?://([^/]+\\.)?google\\.com/pagead/"
   },
   "action": {
    "type": "block"
@@ -459,7 +459,7 @@
  },
  {
   "trigger": {
-   "url-filter": "^https?://(www\\.)?google\\.com/ads/"
+   "url-filter": "^https?://([^/]+\\.)?google\\.com/ads/"
   },
   "action": {
    "type": "block"
