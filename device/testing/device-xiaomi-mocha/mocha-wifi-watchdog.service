@@ -1,0 +1,12 @@
+[Unit]
+Description=Mi Pad Wi-Fi watchdog: reconnects a dropped link, reloads a hung brcmfmac
+After=NetworkManager.service
+Wants=NetworkManager.service
+[Service]
+Type=simple
+ExecStart=/usr/sbin/mocha-wifi-watchdog
+Restart=always
+RestartSec=10
+Nice=5
+[Install]
+WantedBy=multi-user.target

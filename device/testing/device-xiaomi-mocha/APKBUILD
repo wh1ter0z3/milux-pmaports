@@ -48,6 +48,8 @@ source="
 	tuned-powersave.conf
 	mocha-powercap.sh
 	mocha-powercap.service
+	mocha-wifi-watchdog.sh
+	mocha-wifi-watchdog.service
 	mocha-charger.py
 	mocha-charger.service
 	mocha-novbuswake.sh
@@ -152,6 +154,9 @@ package() {
 	# Bluetooth patchram /lib/firmware/brcm/BCM4354.xiaomi,mocha.hcd: proprietary, not shipped here; extract it
 	# from your own tablet's stock system (docs/FIRMWARE.md). Without it the BCM4354 runs its ROM firmware.
 	install -Dm644 "$srcdir"/mocha-powercap.service -t "$pkgdir"/usr/lib/systemd/system/
+	# Wi-Fi watchdog: reconnects a dropped link, reloads a hung brcmfmac (enabled in post-install / post-upgrade)
+	install -Dm755 "$srcdir"/mocha-wifi-watchdog.sh "$pkgdir"/usr/sbin/mocha-wifi-watchdog
+	install -Dm644 "$srcdir"/mocha-wifi-watchdog.service -t "$pkgdir"/usr/lib/systemd/system/
 	install -Dm755 "$srcdir"/mocha-charger.py "$pkgdir"/usr/sbin/mocha-charger
 	install -Dm644 "$srcdir"/mocha-charger.service -t "$pkgdir"/usr/lib/systemd/system/
 	# a charger must not wake the switched-off tablet (that boot stalls on a black screen)
@@ -203,7 +208,7 @@ sha512sums="
 1c8bebf23c2b16d11b805ac4d3af4221e301e696b106b965ae5ccf5c2bf170e8ada0a8c630f8896eae34b6976430b7d8a26c9f3d4b179ee2b7ed9350d51ed1c2  deviceinfo
 9e41121eb6e49a9617c05dd1b208a51ab927fa62f985f6e5c7df2176a28d92d6113bb994ae7eaa78e45be36cb8591ee7be67b647565f0f88235f551bda0e3267  mocha-power.sh
 be3e97326e8cba197b6840d85a03f9d3b7631cf00a1e9335fbb29897aa3119f3e3b462e0dfdb1b1a52d22eccfded038563c2309ffcd0b131c01f72d1f05f240d  mocha-power.service
-212a16055b6df6a88751ed867e35e5104b8b2661673659e090f9228a98d2b6240e73dfdbc2747098b9f818e3be4044abc10a3dc19490f2036248ba05d4990855  90-device-xiaomi-mocha.preset
+9dca11899ec254bf3e1cb2fad9411a4d114c53c20d2b42ecbe6632e4ba8b17a031c9870abf78cf42ef647187f3c6720c86cd3a1f83a15bd38ffe04bd0250d9a3  90-device-xiaomi-mocha.preset
 592ec2fee4abab18039691a59970d131efd5e120b4730b052b30f6a62df82b3be56645e666e1b0a5ed68c808379fcfd84a968443721c2d60f1479a6f05863433  phoc.ini
 fcb450cf21e9cba557f3bc58c0c1216a70942784eeb035d971f826145d053b888ac7292c8809700fc3d386fdf985ac59b51bbb22f21704a31a024e121b04831c  90_device-xiaomi-mocha.gschema.override
 baaf865e5a6fd7b533220928c4eb9ce7e2a98002702af9c76a03daed36e7f76c279c4950dca70a0d9357c1a2c8283147fffd76593ff270e2f4e162279492efb9  90-mocha-sleep.conf
@@ -218,6 +223,8 @@ f84e00a948864851160abe5242fec7b6add629c93faba2f98993f2a52f1599514c04c3d289d94bf7
 55bc7fae3d688398e08ba536d1b0dd5c402174f4a330ffd3fc3118bc16193f182fbd4c5ad4a5f198a0a5c4387d3ff4d4678b146daac385113af20de0ede83997  tuned-powersave.conf
 2290924742a15965a3e650be05cd188ff14646a8c3d1ae54e27d40bd47db23016b056ea5d4331372e636a74fc9e186fb534c88f2b3c74c94609d78529a3dc630  mocha-powercap.sh
 03de9d6a6106b66ab8ebdc4f65900185c3b0266f8b9e72b3568488f6529efffe459f6af88d0bc7c794d90dd37abe3a19e2c0cb6dafd162e855d1df558f5abacd  mocha-powercap.service
+64ec38a2c287ff23a8400ce47522e400e6432f0f3230bce3976807f14dc264a4f15fa500cc58504168515fb17a0d7a15f6ab9f35c2e5c706e9fdc2e066354514  mocha-wifi-watchdog.sh
+724f22bf83a39ae98c9e1cac62a1ad78edc5e38b0c2287303993e8d3f8f20c9e4f387d9007d920053cfc20e8803a96cd6f25e1a9ef221100fe217e1e7162b9f4  mocha-wifi-watchdog.service
 3fa5ed981ff2e281b32ec389f9762f18173097e1b7466c5a08063d2f439fa90b6d7d5054a6aa3aabca7b1e261cec41ac09fb43e3a549c46fddce0cb0cd4d5f40  mocha-charger.py
 4ab638ff0967a42140bb55b3adb3b76116d8746f32d0588855ce40f7130589251dad9a627b20f8e63b5f8a2c80cf0092b50c35c4b2941ce6a5ca9a6c7aa41350  mocha-charger.service
 f4cff74f75294bca4073d70f52494c06240e96426c981f4aea017c53adea50c434de4dffad8c0dd3701ff76feea946bfd141cb14812d8f1d538c01b005bb19bd  mocha-novbuswake.sh

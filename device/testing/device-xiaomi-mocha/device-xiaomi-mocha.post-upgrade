@@ -11,6 +11,8 @@ fi
 # the charge gate became mocha-charger
 systemctl disable mocha-charge-gate.service >/dev/null 2>&1
 systemctl enable mocha-charger.service >/dev/null 2>&1
+# Wi-Fi watchdog: reconnects a dropped link, reloads a hung brcmfmac (the tablet stays reachable over SSH)
+systemctl enable mocha-wifi-watchdog.service >/dev/null 2>&1
 # power profiles (Settings, quick settings; mocha-powercap reads the active one): tuned, starting on balanced
 systemctl enable tuned.service >/dev/null 2>&1
 [ -s /etc/tuned/active_profile ] || echo balanced > /etc/tuned/active_profile
