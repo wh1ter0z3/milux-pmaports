@@ -156,7 +156,10 @@ while :; do
         [ "$online" = 1 ] && [ "$o0" = 0 ] && on_since=$SECONDS
     fi
     if due 20 || (( prev == 0 || pc )); then         # every 2 s and on charger changes: profile
-        read -r p < $PROF 2>/dev/null; read -r in_ma 2>/dev/null < $IN_MA_FILE || in_ma=3000
+        # no tuned (or not started yet): no profile file, so balanced, quietly (a redirection's own error is not
+        # covered by a 2>/dev/null after it: it went to the journal every 2 s)
+        { read -r p < $PROF; } 2>/dev/null || p=balanced
+        { read -r in_ma < $IN_MA_FILE; } 2>/dev/null || in_ma=3000
         case "$p" in
             # GPU up to 852 MHz like the vendor kernel: the kernel's thermal zones (on-die GPU sensor 81 C and TMP451
             # 80 C -> 708 MHz, 83 C -> GPU down to 396 MHz, 90 C hard cap, soctherm hardware throttle at 90 C) hold
