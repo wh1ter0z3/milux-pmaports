@@ -1,0 +1,32 @@
+# Origins (APKBUILD names) whose packages make up the MiLux repository. Every package built from one of them is
+# published (newest version only, -dbg left out). Upstream packages that MiLux patches (mesa, sway, ...) are listed
+# too: milux-pins holds them at the MiLux builds (see docs/REPOSITORY.md).
+#
+# MiLux's own
+device-xiaomi-mocha
+linux-postmarketos-grate
+milux-mocha
+milux-repo
+milux-pins
+milux-shell
+milux-home
+milux-lock
+milux-settings
+milux-store
+milux-videos
+milux-camera
+milux-video
+milux-venc
+milux-vaapi
+mocha-radio
+smedio
+# upstream packages with MiLux patches
+mesa
+wlroots0.20
+sway
+mpv
+badwolf
+gst-plugins-bad
+libva-v4l2-request
+wvkbd
+wob

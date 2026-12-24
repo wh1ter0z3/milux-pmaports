@@ -1,0 +1,25 @@
+# Maintainer: psigod <@psigod:tchncs.de>
+# The MiLux apk repository: its public signing key in /etc/apk/keys and the repository line, shipped as
+# /lib/apk/repositories.d/milux.list (apk-tools 3 reads it after /etc/apk/repositories; /etc/apk/repositories
+# itself stays untouched). milux-pins keeps the MiLux builds of patched upstream packages (mesa, sway, ...) from
+# being replaced by Alpine's newer ones. See docs/REPOSITORY.md.
+pkgname=milux-repo
+pkgver=1
+pkgrel=0
+pkgdesc="MiLux package repository: signing key and repository list"
+url="https://github.com/wh1ter0z3/milux-pmaports"
+arch="noarch"
+license="GPL-3.0-or-later"
+depends="milux-pins"
+options="!check"
+source="milux-6b2cca03.rsa.pub milux.list"
+
+package() {
+	install -Dm644 "$srcdir"/milux-6b2cca03.rsa.pub "$pkgdir"/etc/apk/keys/milux-6b2cca03.rsa.pub
+	install -Dm644 "$srcdir"/milux.list "$pkgdir"/lib/apk/repositories.d/milux.list
+}
+
+sha512sums="
+d23ad14abed643388bdbd983cce92bbd284c7c6f9f4304073dcdd64700f52664b5e632818efb6a24e38b8fe97d044baa3d5e109406e3fc0166b7d6a965e98bd1  milux-6b2cca03.rsa.pub
+78ce70de9c65c2a043fe53876f5bbcc565242fa38f53bbe88e0e2b8648de0551ccb540128c8a0a603bda5a14428e83ec81e8e59faadb0ca13117e3746e7365bc  milux.list
+"

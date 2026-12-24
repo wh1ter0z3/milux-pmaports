@@ -1,0 +1,6 @@
+# MiLux package repository (apk-repositories(5)), installed by milux-repo. Packages and index are signed with
+# /etc/apk/keys/milux-6b2cca03.rsa.pub. To use another mirror (or a test server), put a line like
+#   set milux_mirror=http://192.168.1.10:8080
+# into /etc/apk/repositories.d/00-milux-mirror.list (read before this file).
+set -default milux_mirror=https://wh1ter0z3.github.io/milux-repo
+${milux_mirror}/edge
