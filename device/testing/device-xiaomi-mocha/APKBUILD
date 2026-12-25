@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=109
+pkgrel=110
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -43,6 +43,7 @@ source="
 	90-mocha-crash.conf
 	90-mocha-c7.conf
 	90-mocha-lp0.conf
+	90-mocha-gpu-railgate.conf
 	tuned-balanced.conf
 	tuned-performance.conf
 	tuned-performance-battery.conf
@@ -183,6 +184,7 @@ package() {
 	install -Dm644 "$srcdir"/90-mocha-crash.conf -t "$pkgdir"/usr/lib/sysctl.d/
 	install -Dm644 "$srcdir"/90-mocha-c7.conf -t "$pkgdir"/usr/lib/tmpfiles.d/
 	install -Dm644 "$srcdir"/90-mocha-lp0.conf -t "$pkgdir"/usr/lib/tmpfiles.d/
+	install -Dm644 "$srcdir"/90-mocha-gpu-railgate.conf -t "$pkgdir"/usr/lib/modprobe.d/
 	# RAM: no USB-mode notifier without usb-moded
 	install -Dm644 "$srcdir"/90-mocha-usb-moded-notify.conf \
 		"$pkgdir"/usr/lib/systemd/user/usb-moded-notify.service.d/90-mocha.conf
@@ -220,6 +222,7 @@ a21fc69bc090bc408548996530ac9f643fb3695613bd941a28d5f2019fb58afb303b62dc4816ccb5
 b704c23cd09c26089e8d5d86698a8950e766fd453bfc2f0591c89724375ec6cca4212201760b6fa8be7254f6efec5bb50040faf54bbd9a7ff47577785d836ad6  90-mocha-crash.conf
 715d761164b1db02dab578d604db6e93a4ce807a72a2573494723f54055be8c605ccb2d74d93c7370a0892d96993b4638ac5da0f07ffc9665804bb4fd9297fa2  90-mocha-c7.conf
 3fd87c22fdf02553e983706fdbb6e42718da6fbe97e5225e942513ffeb5877857e79ef6c0bbcaf8374cbb498db159989dad663963e4c642b56fd755b33506161  90-mocha-lp0.conf
+134bf8e735cf7ebd6721b6fb9d3d5669a0717ad7f22ffe2278f842c39fc28844763fb464bc0b0ce4fad70e064b0e8b9f6ea914bdb9242c14f26d4b5f2fd80a4e  90-mocha-gpu-railgate.conf
 d475d84eb5f6d894f17196df9068728d44b3a7382e342dab1947687b93246679500965e3903d4f6a3216db82e8e51a46d35dd6b38c7d1dd96df6135f9d3f2ecb  tuned-balanced.conf
 4e23a0cc9ac1e3be79c0882285ba6408bab9260f6ac512fc889eab7caaa44886e8d69292fa6483614b78c554c23318a3d8b1a76e0e5f97671450885f3f78237b  tuned-performance.conf
 f84e00a948864851160abe5242fec7b6add629c93faba2f98993f2a52f1599514c04c3d289d94bf793f9b9d903c19beae1e09d8b2f91a411cac5cabccfe4b2dd  tuned-performance-battery.conf
