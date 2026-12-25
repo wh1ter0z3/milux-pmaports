@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# NetworkManager dispatcher: arm WoWLAN when wlan0 comes up (the MAC is per network), so that NetworkManager keeps
+# the link up when the system goes to sleep. Does nothing unless WOWLAN=1 in /etc/mocha/wowlan.conf.
+[ "$1" = wlan0 ] || exit 0
+case "$2" in
+up|dhcp4-change) /usr/sbin/mocha-wowlan arm ;;
+esac
+exit 0

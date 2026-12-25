@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=112
+pkgrel=113
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -19,6 +19,7 @@ depends="
 	alsa-utils
 	opus-tools
 	i2c-tools
+	iw
 	linux-firmware-brcm
 	linux-firmware-nvidia
 	linux-postmarketos-grate
@@ -66,6 +67,10 @@ source="
 	mocha-fm-rds
 	mocha-fm.sleep
 	mocha-charge.sleep
+	mocha-wowlan.sh
+	mocha-wowlan.sleep
+	mocha-wowlan.dispatcher
+	wowlan.conf
 	mocha-top
 	milux-firmware-import
 	milux-isp-extract
@@ -127,6 +132,11 @@ package() {
 	install -Dm755 "$srcdir"/mocha-fm-rds "$pkgdir"/usr/libexec/mocha-fm-rds
 	install -Dm755 "$srcdir"/mocha-fm.sleep "$pkgdir"/usr/lib/systemd/system-sleep/mocha-fm
 	install -Dm755 "$srcdir"/mocha-charge.sleep "$pkgdir"/usr/lib/systemd/system-sleep/mocha-charge
+	# wake on Wi-Fi in sleep (off by default; WOWLAN=1 in /etc/mocha/wowlan.conf)
+	install -Dm755 "$srcdir"/mocha-wowlan.sh "$pkgdir"/usr/sbin/mocha-wowlan
+	install -Dm755 "$srcdir"/mocha-wowlan.sleep "$pkgdir"/usr/lib/systemd/system-sleep/mocha-wowlan
+	install -Dm755 "$srcdir"/mocha-wowlan.dispatcher "$pkgdir"/usr/lib/NetworkManager/dispatcher.d/90-mocha-wowlan
+	install -Dm644 "$srcdir"/wowlan.conf "$pkgdir"/etc/mocha/wowlan.conf
 	install -Dm755 "$srcdir"/mocha-top "$pkgdir"/usr/bin/mocha-top
 	install -Dm755 "$srcdir"/milux-firmware-import "$pkgdir"/usr/bin/milux-firmware-import
 	install -Dm755 "$srcdir"/milux-isp-extract "$pkgdir"/usr/bin/milux-isp-extract
@@ -248,6 +258,10 @@ de085d172438c23fa9a751df6add9b39a7b298aa36d787cceb6fc0bba7b3096931f28115f90352ac
 466fa271687e2bbdab739d30481045133016a187cf346cdb36a932deac347341fdb93c9a7cfb748086ae8b36232ad12f562f5fabed8d35211341f88ff0ca8f9d  mocha-fm-rds
 b4e7819521f58cb2fdcdc48e072988350bc1ad3e1d0935f1b6cfad4876e51bc306808cbe065a52a1199e5d2ff5d43bb9ebdf60ad36c837c016b699607229ace8  mocha-fm.sleep
 64ebe0666cf21b0e947b1255aede5166387db8c4deecb2eae58d76f097b7d20ca1ad592d51c25fec399349b5598a6cdf28995176ddc78b398d62b9c428b53415  mocha-charge.sleep
+54a09d416deafc86d93948c680b4b14762a0ec557d8ebb9a4a2e2a97373b169f875fac362b9550a17894ba4895c9f9960d97e7cefa3db259bb559760483ff7a7  mocha-wowlan.sh
+9e51b3878153f73ab8c0076488118312e080a8041079e22004bae38115e169a2baa360023588d3efafa49c8f4dd9a3eadec1ed0878bfb7989d87de33d50771bd  mocha-wowlan.sleep
+723ef03fca80eca3f962e3f626f1fdd39018e57451c2602daa45e9af6a943a54e7717d5789cc71a6e5b00d1317426b10c3317200b8f7ce553c34eb47f887724c  mocha-wowlan.dispatcher
+b92592e6507bb0507da68a0bb7f9d8a2aa0e217418a8ccb843a4d95307ff53842107855bd868ef3f717e8b3437ec488ffe5bf458abd0c92bc8a4a7805d7e46c1  wowlan.conf
 b3a96260f486267cd9fa7f8727b08d7c1dec967148416831aeaf700a56eb0f1d602bb3276c35361aab07d655026dad27a9697946d74bf1eacbfdd4556a163dd8  mocha-top
 88fd4231c2298ca556646de9f86c80a1c9aa60707048f1eebf0739fc78197103e7324d1c265ed168ac04c4c02b4c49144877a175266c2c10dc7006e70b7e2670  milux-firmware-import
 fc2871122f648ec3e6f58a3e3a89e4a479d19d9bee80c390fac9744d1eb2827dd90601bb64a7efb0de7c723ca2e2f7fa09314f2cbee091ffe2d0f1d4baf5e41d  milux-isp-extract

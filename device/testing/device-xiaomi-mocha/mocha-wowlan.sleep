@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# systemd-sleep hook: refresh the WoWLAN triggers (unicast pattern on the current MAC) right before sleeping.
+# Does nothing unless WOWLAN=1 in /etc/mocha/wowlan.conf.
+[ "$1" = pre ] || exit 0
+/usr/sbin/mocha-wowlan arm
+exit 0
