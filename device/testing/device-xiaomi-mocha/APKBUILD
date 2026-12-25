@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=110
+pkgrel=111
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -65,6 +65,7 @@ source="
 	milux-motd
 	mocha-fm-rds
 	mocha-fm.sleep
+	mocha-charge.sleep
 	mocha-top
 	milux-firmware-import
 	milux-isp-extract
@@ -125,6 +126,7 @@ package() {
 	install -Dm644 "$srcdir"/milux-motd "$pkgdir"/etc/motd
 	install -Dm755 "$srcdir"/mocha-fm-rds "$pkgdir"/usr/libexec/mocha-fm-rds
 	install -Dm755 "$srcdir"/mocha-fm.sleep "$pkgdir"/usr/lib/systemd/system-sleep/mocha-fm
+	install -Dm755 "$srcdir"/mocha-charge.sleep "$pkgdir"/usr/lib/systemd/system-sleep/mocha-charge
 	install -Dm755 "$srcdir"/mocha-top "$pkgdir"/usr/bin/mocha-top
 	install -Dm755 "$srcdir"/milux-firmware-import "$pkgdir"/usr/bin/milux-firmware-import
 	install -Dm755 "$srcdir"/milux-isp-extract "$pkgdir"/usr/bin/milux-isp-extract
@@ -208,9 +210,10 @@ package() {
 	install -Dm644 "$srcdir"/tuned-performance-battery.conf \
 		"$pkgdir"/etc/tuned/profiles/performance-battery/tuned.conf
 }
+
 sha512sums="
 1c8bebf23c2b16d11b805ac4d3af4221e301e696b106b965ae5ccf5c2bf170e8ada0a8c630f8896eae34b6976430b7d8a26c9f3d4b179ee2b7ed9350d51ed1c2  deviceinfo
-9e41121eb6e49a9617c05dd1b208a51ab927fa62f985f6e5c7df2176a28d92d6113bb994ae7eaa78e45be36cb8591ee7be67b647565f0f88235f551bda0e3267  mocha-power.sh
+7cefcb3bfcfcba21cca6cb14aa016ca794502475405e7c7c5a4a2c6e900087396211d2f85740e8a98f1045bc456a61342e9f5b2cd844c0085e32c611b10c524d  mocha-power.sh
 be3e97326e8cba197b6840d85a03f9d3b7631cf00a1e9335fbb29897aa3119f3e3b462e0dfdb1b1a52d22eccfded038563c2309ffcd0b131c01f72d1f05f240d  mocha-power.service
 1e3c451bb94d63ea4b6492a56c39e8d2f9d4da458746e80e9899117ee1c6ca47f2403363a5630e348b1e6662a8798b3e59538453fb07ec70bc8e77ef22c6bdb8  90-device-xiaomi-mocha.preset
 592ec2fee4abab18039691a59970d131efd5e120b4730b052b30f6a62df82b3be56645e666e1b0a5ed68c808379fcfd84a968443721c2d60f1479a6f05863433  phoc.ini
@@ -234,7 +237,7 @@ f84e00a948864851160abe5242fec7b6add629c93faba2f98993f2a52f1599514c04c3d289d94bf7
 3fa5ed981ff2e281b32ec389f9762f18173097e1b7466c5a08063d2f439fa90b6d7d5054a6aa3aabca7b1e261cec41ac09fb43e3a549c46fddce0cb0cd4d5f40  mocha-charger.py
 4ab638ff0967a42140bb55b3adb3b76116d8746f32d0588855ce40f7130589251dad9a627b20f8e63b5f8a2c80cf0092b50c35c4b2941ce6a5ca9a6c7aa41350  mocha-charger.service
 f4cff74f75294bca4073d70f52494c06240e96426c981f4aea017c53adea50c434de4dffad8c0dd3701ff76feea946bfd141cb14812d8f1d538c01b005bb19bd  mocha-novbuswake.sh
-cf5bf451a8f98bcb738d22c80fcb732516c8d2fd0adc834a52a659570ccfbe015b5a7e01895533bbb3bef005c6ce8dd96b6716c6b8076cc35f3923b58ac831e0  power.conf
+a5fd0144053b916df739aa62e1041a10aef2d8850610d2e3550273814e8d8bfca7ab9a1f30e8f83895e5d8bf9c7bbec18b380c96bb39ce204ca60a1aaa9f4da9  power.conf
 db41b0b4bced2dd23da22126271c53cbef2e865e3d44203d72c2c47df50eae5d1e1b7939142a92f11930acba636850fea3bb678f8c7af16692b417f83bea874e  mocha-btaddr.sh
 e5d89680de87b15a4ac5cde9f5609f3661a529a477183d3c22cebfe0c43ab608c15e8c32441b9a132f4bcafbc2ef51d248e2332f159199fdbd14af14926cd5a5  mocha-btaddr.service
 08a9c9cddb934eb94ad04436716f4bea874f401ac68aaa5b9fc35bfa69495337e9a0afa350bfaaf3eed4be6b9043f156927c9557107698c2dd547d8d3a85ea75  mocha-fm
@@ -244,6 +247,7 @@ de085d172438c23fa9a751df6add9b39a7b298aa36d787cceb6fc0bba7b3096931f28115f90352ac
 7945533fef83d1242c8bb1398d4b4337b0dc43df3d2cb968e76160cbbe89fdd2850de475a1f90e864af6209afe3a2f641bf4987102a724fa7e8a6f4904809678  milux-motd
 466fa271687e2bbdab739d30481045133016a187cf346cdb36a932deac347341fdb93c9a7cfb748086ae8b36232ad12f562f5fabed8d35211341f88ff0ca8f9d  mocha-fm-rds
 b4e7819521f58cb2fdcdc48e072988350bc1ad3e1d0935f1b6cfad4876e51bc306808cbe065a52a1199e5d2ff5d43bb9ebdf60ad36c837c016b699607229ace8  mocha-fm.sleep
+64ebe0666cf21b0e947b1255aede5166387db8c4deecb2eae58d76f097b7d20ca1ad592d51c25fec399349b5598a6cdf28995176ddc78b398d62b9c428b53415  mocha-charge.sleep
 b3a96260f486267cd9fa7f8727b08d7c1dec967148416831aeaf700a56eb0f1d602bb3276c35361aab07d655026dad27a9697946d74bf1eacbfdd4556a163dd8  mocha-top
 88fd4231c2298ca556646de9f86c80a1c9aa60707048f1eebf0739fc78197103e7324d1c265ed168ac04c4c02b4c49144877a175266c2c10dc7006e70b7e2670  milux-firmware-import
 fc2871122f648ec3e6f58a3e3a89e4a479d19d9bee80c390fac9744d1eb2827dd90601bb64a7efb0de7c723ca2e2f7fa09314f2cbee091ffe2d0f1d4baf5e41d  milux-isp-extract

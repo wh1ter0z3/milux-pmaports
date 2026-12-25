@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# systemd-sleep hook: mocha-power watches the battery temperature every 10 s, but not while the tablet sleeps.
+# Charge at the reduced current until it runs again (it restores the full current within 10 s of resume).
+[ "$1" = pre ] || exit 0
+/usr/sbin/mocha-power suspend

@@ -9,6 +9,12 @@ PS=/sys/class/power_supply; BAT=$PS/bq27520g4-0; CHG=$PS/bq24190-charger; GPU=/s
 TMP451=$(grep -l tmp451-cpu-thermal /sys/class/thermal/thermal_zone*/type 2>/dev/null | head -1 | sed s/type$/temp/)
 LOG=/var/log/mocha-power.log; LOW_UV=${LOW_UV:-3500000}
 HOLD_HI=${HOLD_HI:-100}; HOLD_LO=${HOLD_LO:-95}   # charge hold: stop at HOLD_HI %, resume at HOLD_LO %
+# Charging by battery temperature (JEDEC/JEITA-style). The cell's thermistor goes to the bq27520 gauge only; the
+# bq24192's TS pin sees a fixed divider and always reports "normal" (health Good at any temperature), so the charger
+# itself never stops for a cold or hot cell. In degrees C: no charging below T_STOP_LO or above T_STOP_HI, again
+# T_HYST inside the range; CHG_MA_LIMITED between T_STOP_LO..T_COOL and T_WARM..T_STOP_HI (2 C hysteresis).
+T_STOP_LO=${T_STOP_LO:-0}; T_STOP_HI=${T_STOP_HI:-45}; T_HYST=${T_HYST:-3}
+T_COOL=${T_COOL:-10}; T_WARM=${T_WARM:-40}; CHG_MA_LIMITED=${CHG_MA_LIMITED:-1024}
 # charger input (bq24192 REG00): current limit (100..3000 mA; the board's ILIM resistor caps it near 1.8 A) and VINDPM,
 # the input voltage it will not pull below (3880..5080 mV, 80 mV steps; stock 4280)
 INPUT_MA=${INPUT_MA:-3000}; VINDPM_MV=${VINDPM_MV:-4280}
@@ -63,7 +69,36 @@ cell() {
     v=$(cat $CHG/constant_charge_voltage_max 2>/dev/null); c=$(cat $CHG/constant_charge_current_max 2>/dev/null)
     # without the DT values the maxima are the chip's own (4.4 V, 4.544 A): leave the defaults alone then
     [ "${v:-0}" -gt 0 ] && [ "$v" -le 4352000 ] && echo $v > $CHG/constant_charge_voltage 2>/dev/null
-    [ "${c:-0}" -gt 0 ] && [ "$c" -le 2496000 ] && echo $c > $CHG/constant_charge_current 2>/dev/null
+    if [ "${c:-0}" -gt 0 ] && [ "$c" -le 2496000 ]; then
+        [ "$T_LIMIT" = 1 ] && [ "$c" -gt $((CHG_MA_LIMITED * 1000)) ] && c=$((CHG_MA_LIMITED * 1000))
+        [ "$(cat $CHG/constant_charge_current 2>/dev/null)" != "$c" ] && echo $c > $CHG/constant_charge_current 2>/dev/null
+    fi
+}
+# battery temperature state: T_OFF=1 no charging, T_LIMIT=1 reduced current. An unreadable gauge never lifts a stop
+# and limits the current (a deeply drained cell may not power its gauge).
+T_OFF=0; T_LIMIT=1; T_BAT=""
+temp_check() {
+    local t
+    t=$(cat $BAT/temp 2>/dev/null)                          # tenths of a degree C
+    case "$t" in ''|*[!0-9-]*) T_BAT="?"; T_LIMIT=1; return ;; esac
+    T_BAT=$t
+    if [ "$T_OFF" = 1 ]; then
+        [ "$t" -ge $(((T_STOP_LO + T_HYST) * 10)) ] && [ "$t" -le $(((T_STOP_HI - T_HYST) * 10)) ] && T_OFF=0
+    else
+        { [ "$t" -lt $((T_STOP_LO * 10)) ] || [ "$t" -gt $((T_STOP_HI * 10)) ]; } && T_OFF=1
+    fi
+    if [ "$t" -lt $((T_COOL * 10)) ] || [ "$t" -gt $((T_WARM * 10)) ]; then T_LIMIT=1
+    elif [ "$t" -ge $(((T_COOL + 2) * 10)) ] && [ "$t" -le $(((T_WARM - 2) * 10)) ]; then T_LIMIT=0
+    fi
+}
+HOLD_OFF=0
+ce_apply() {   # /CE: charge only when neither the hold nor the temperature forbids it
+    local want=on cur
+    { [ "$HOLD_OFF" = 1 ] || [ "$T_OFF" = 1 ]; } && want=off
+    cur=$(cat $CE/value 2>/dev/null)
+    if [ "$want" = on ] && [ "$cur" != 0 ]; then charge on; return 0
+    elif [ "$want" = off ] && [ "$cur" != 1 ]; then charge off; return 0; fi
+    return 1
 }
 limits() {
     tmp451_fast
@@ -73,8 +108,9 @@ limits() {
     echo $((IN_MA * 1000)) > $CHG/input_current_limit 2>/dev/null      # the kernel holds it across input re-detection
     i2cset -f -y 1 0x6b 0x00 $R00 2>/dev/null
     echo $IN_MA > /run/mocha-input-ma
+    temp_check
     cell
-    charge on
+    ce_apply
     ina_arm
     for b in /sys/class/backlight/*; do echo 100 > $b/brightness; done 2>/dev/null
     # GPU: devfreq scales from 72 MHz (idle, -0.1 W vs 252 screen off) up to the ceiling mocha-powercap sets (profile, battery droop); clock changes
@@ -83,7 +119,9 @@ limits() {
     for i in $(seq 60); do [ -w $GPU/min_freq ] && { echo ${GPU_MIN_MHZ:-72}000000 > $GPU/min_freq; break; }; sleep 1; done
 }
 case "$1" in
-start) limits; echo "$(date '+%F %T') boot: limits applied ($(cat $BAT/voltage_now 2>/dev/null) uV, $(cat $BAT/capacity 2>/dev/null)%)" >> $LOG ;;
+start) limits; echo "$(date '+%F %T') boot: limits applied ($(cat $BAT/voltage_now 2>/dev/null) uV, $(cat $BAT/capacity 2>/dev/null)%, battery $T_BAT dC, charge $([ "$T_OFF" = 1 ] && echo off || echo on))" >> $LOG ;;
+suspend)   # system-sleep hook: nobody watches the cell temperature while asleep, so charge gently
+    [ "$(cat $CHG/online 2>/dev/null)" = 1 ] && { T_LIMIT=1; cell; } ;;
 run)
     low=0; last=""; target; echo $IN_MA > /run/mocha-input-ma
     while sleep 10; do
@@ -100,10 +138,15 @@ run)
         fi
         [ "$IN_MA $VD_MV" != "$last" ] && { echo "$(date '+%F %T') input: $IN_MA mA, VINDPM $VD_MV mV (REG00 $R00)" >> $LOG; last="$IN_MA $VD_MV"; }
         st=$(cat $CHG/status 2>/dev/null); c=$(cat $BAT/capacity 2>/dev/null || echo 50)
-        # SoC temperatures (m C): soctherm CPU sensor and the TMP451 die diode (the one the 95 C shutdown uses)
-        tc=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)/$(cat $TMP451 2>/dev/null)
-        if [ "$c" -ge "$HOLD_HI" ] && [ "$(cat $CE/value 2>/dev/null)" = 0 ]; then charge off; echo "$(date '+%F %T') hold: $c% -> charging off" >> $LOG
-        elif [ "$c" -le "$HOLD_LO" ] && [ "$(cat $CE/value 2>/dev/null)" = 1 ]; then charge on; echo "$(date '+%F %T') hold: $c% -> charging on" >> $LOG; fi
+        # temperatures (m C): battery (gauge) and the TMP451 die diode (the one the 95 C shutdown uses)
+        tc=$(cat $BAT/temp 2>/dev/null)00/$(cat $TMP451 2>/dev/null)
+        # charge hold by capacity, charging window by battery temperature; both act on /CE
+        o_hold=$HOLD_OFF; o_toff=$T_OFF; o_tlim=$T_LIMIT
+        if [ "$c" -ge "$HOLD_HI" ]; then HOLD_OFF=1; elif [ "$c" -le "$HOLD_LO" ]; then HOLD_OFF=0; fi
+        temp_check
+        cell                                               # charge current: full, or limited near the limits
+        ce_apply && echo "$(date '+%F %T') charging $([ "$HOLD_OFF$T_OFF" = 00 ] && echo on || echo off): $c% (hold $HOLD_OFF), battery $T_BAT dC (temp stop $T_OFF)" >> $LOG
+        [ "$o_toff$o_tlim" != "$T_OFF$T_LIMIT" ] && echo "$(date '+%F %T') battery $T_BAT dC: temp stop $T_OFF, limited current $T_LIMIT" >> $LOG
         echo "$(date '+%F %T') V=$v I=$i $c% chg=$st cpu=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq) gpu=$(cat $GPU/cur_freq 2>/dev/null) T=$tc" >> $LOG
         [ $(stat -c %s $LOG) -gt 2000000 ] && mv $LOG $LOG.1
         if [ "$v" -lt "$LOW_UV" ] && [ "$st" != "Charging" ] && [ "$(cat $CHG/online 2>/dev/null)" != 1 -o "$(cat $BAT/current_now 2>/dev/null || echo 0)" -lt -300000 ]; then low=$((low + 1)); else low=0; fi
