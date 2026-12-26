@@ -1,0 +1,98 @@
+From 8d568a3082a46b60d67b970223d7165937d14ad9 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 26 Dec 2026 12:40:00 +0530
+Subject: [PATCH 277/277] usb: chipidea: reconnect the gadget only once after
+ an LP0 power loss
+
+After an LP0 cycle with the cable plugged in, USB networking did not come back on the Mi Pad. The host
+saw the disconnect at suspend entry (udc_suspend() drops the pull-up) and then nothing. Wi-Fi resumed,
+usb0 kept carrier 0, and ci_hdrc.0 never runtime-suspended afterwards (no "debug: suspend ok" from the
+PHY), so the gadget believed it was connected while the D+ pull-up stayed off. Re-plugging the cable
+brought it back.
+
+LP0 powers off the core domain, so the USB controller and UTMIP PHY registers are at their reset values
+on exit; the boot ROM only brings up the USB PLLs (TRM 19.7.6.2, LP0 Exit; 0192 handles PLLU and the
+UTMIP PLL). ci_resume() detects this from ENDPTLISTADDR = 0 (power_lost), udc_resume() takes the
+gadget down with usb_gadget_vbus_disconnect(), and ci_power_lost_work() connects it again after thaw.
+That reconnect is unconditional: it calls usb_gadget_vbus_connect() whenever OTGSC.BSV reads 1, even
+if the gadget is already connected.
+
+On this board VBUS comes from extcon (bq24192 VBUS_STAT, Palmas ID), so OTGSC.BSV/BSVIS are the cable
+state kept by the extcon notifier, and the PHY reports a forced B session to the controller
+(B_SESS_VLD_SW_EN/VALUE, TRM 19.13.2.2). The bq24192 driver does a register reset in its system
+suspend and resume, which raises INT. Its handler calls extcon_set_state_sync(), and extcon_sync()
+notifies even when the state is unchanged, so ci_cable_notifier() marks a VBUS change. If it arrives
+while the controller is in LPM, ci_controller_resume() replays it (ci_extcon_wakeup_int()); if it
+arrives later, it goes straight to ci_irq(). Either way ci_otg_work() also runs after thaw, and
+ci_handle_vbus_change() connects the gadget. Both works are freezable and run on different
+workqueues, in either order:
+
+- power_lost_work first: the OTG work sees vbus_active = 1 and does nothing. USB comes back.
+- OTG work first: power_lost_work connects a second time. ci_hdrc_gadget_connect(1) runs
+  hw_device_reset() on the started controller (USBCMD.RS cleared, controller reset) and queues the
+  UDC core vbus work, but usb_gadget_connect_locked() sees gadget->connected = 1 and never calls
+  ->pullup() again. The pull-up stays off until VBUS goes away, and the second
+  pm_runtime_get_sync() leaks a runtime PM reference (ci_hdrc.0 stays active). The host may never
+  see the short first attach (below the hub's 100 ms connect debounce).
+
+Make the reconnect idempotent:
+- ci_power_lost_work() uses ci_handle_vbus_change(), which only connects while vbus_active is 0 (and
+  also covers CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS on a non-OTG controller, which the old code skipped).
+- ci_udc_vbus_session() ignores a repeated VBUS state, checked and set under ci->lock, so two
+  connects can't both reach hw_device_reset(), whichever path they come from.
+
+After each LP0 resume the line "power lost in system sleep: role gadget, vbus active" shows the
+result. LP1 keeps the core domain: power_lost is false there and udc_resume() reconnects with
+usb_gadget_connect() directly, which this change doesn't touch.
+---
+ drivers/usb/chipidea/core.c | 12 ++++++++++--
+ drivers/usb/chipidea/udc.c  |  9 +++++++++
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/chipidea/core.c b/drivers/usb/chipidea/core.c
+index 3461dd763..dc67e904f 100644
+--- a/drivers/usb/chipidea/core.c
++++ b/drivers/usb/chipidea/core.c
+@@ -847,9 +847,17 @@ static void ci_power_lost_work(struct work_struct *work)
+ 		if (ci->role != role) {
+ 			ci_handle_id_switch(ci);
+ 		} else if (role == CI_ROLE_GADGET) {
+-			if (ci->is_otg && hw_read_otgsc(ci, OTGSC_BSV))
+-				usb_gadget_vbus_connect(&ci->gadget);
++			/*
++			 * Connect only if nothing did it yet: a VBUS (extcon/role switch) event seen while
++			 * the controller was in LPM is replayed by ci_controller_resume(), and its
++			 * ci_otg_work may already have connected the gadget. ci_handle_vbus_change() also
++			 * covers CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS on a non-OTG controller.
++			 */
++			ci_handle_vbus_change(ci);
+ 		}
++		dev_info(ci->dev, "power lost in system sleep: role %s, vbus %s\n",
++			 ci->role != CI_ROLE_END ? ci_role(ci)->name : "none",
++			 ci->vbus_active ? "active" : "inactive");
+ 	}
+ 	pm_runtime_put_sync(ci->dev);
+ 	enable_irq(ci->irq);
+diff --git a/drivers/usb/chipidea/udc.c b/drivers/usb/chipidea/udc.c
+index d52f89489..6a4494cfd 100644
+--- a/drivers/usb/chipidea/udc.c
++++ b/drivers/usb/chipidea/udc.c
+@@ -1901,6 +1901,15 @@ static int ci_udc_vbus_session(struct usb_gadget *_gadget, int is_active)
+ 	int ret = 0;
+ 
+ 	spin_lock_irqsave(&ci->lock, flags);
++	/*
++	 * A repeated VBUS state changes nothing. A second connect in particular would run
++	 * hw_device_reset() on a started controller (USBCMD.RS cleared), while the UDC core,
++	 * which already has the gadget connected, never calls ->pullup() again.
++	 */
++	if (!!ci->vbus_active == !!is_active) {
++		spin_unlock_irqrestore(&ci->lock, flags);
++		return 0;
++	}
+ 	ci->vbus_active = is_active;
+ 	spin_unlock_irqrestore(&ci->lock, flags);
+ 
+-- 
+2.34.1
+

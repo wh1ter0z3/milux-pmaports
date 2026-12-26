@@ -1,0 +1,80 @@
+From 61c9bcc1f292db77f2c6a03378d42df20f6ec4ae Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 26 Dec 2026 08:36:08 +0000
+Subject: [PATCH] drm/tegra: dc: reserve the scanout bandwidth before
+ the DC starts
+
+The memory bandwidth of the planes is requested in atomic_begin. With
+drm_atomic_helper_commit_tail_rpm() that runs after the CRTC and the
+encoders were enabled, so on every screen-on the DC (and on the Mi Pad 1
+the ganged DSI links, panel init and video start) ran for the whole
+encoder enable without the scanout vote: no EMC floor, and since the
+Tegra124 MC programs the display PTSA and latency allowance from the
+ICC votes, the screen-off arbitration (DIS PTSA 0, DISPLAY0A LA 0xc2).
+
+Request it in atomic_enable right after the DC resumed and before it is
+programmed. The enabling commit then skips the request in atomic_begin;
+post_commit lowers it to the final value as before, the vote stays in
+place across active-to-active modesets, and switching the output off
+drops it ("drm/tegra: dc: drop the scanout bandwidth vote when the
+output is switched off").
+
+Also leave planes without window coverage (cursor, invisible planes;
+their overlap mask is empty) out of the "all three windows overlap"
+test, so attaching a cursor no longer turns the sum of three overlapping
+windows into the maximum of two.
+
+Reference: SmokeMainline patches/display-ptsa/0002-drm-tegra-scanout-votes.patch (arttttt)
+---
+ drivers/gpu/drm/grate/dc.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/grate/dc.c b/drivers/gpu/drm/grate/dc.c
+index c6644d921..d07ca1ad2 100644
+--- a/drivers/gpu/drm/grate/dc.c
++++ b/drivers/gpu/drm/grate/dc.c
+@@ -2689,6 +2689,16 @@ static void tegra_crtc_atomic_enable(struct drm_crtc *crtc,
+ 		return;
+ 	}
+ 
++	/*
++	 * Reserve the scanout bandwidth before the DC starts fetching. The
++	 * RPM commit tail enables the CRTC and the encoders (DSI: panel init
++	 * and video start) before atomic_begin, so the request made there
++	 * came only after scanout had begun, with the EMC floor and the
++	 * display PTSA/latency allowance (programmed from the ICC votes) of
++	 * the screen-off state. atomic_begin skips this commit's CRTC.
++	 */
++	tegra_crtc_update_memory_bandwidth(crtc, state, true);
++
+ 	/* initialize display controller */
+ 	if (dc->syncpt) {
+ 		u32 syncpt = dc->syncpt->id, enable;
+@@ -2811,7 +2821,10 @@ static void tegra_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	struct tegra_dc *dc = to_tegra_dc(crtc);
+ 	unsigned long flags;
+ 
+-	tegra_crtc_update_memory_bandwidth(crtc, state, true);
++	/* an enabling modeset reserved it in tegra_crtc_atomic_enable() */
++	if (!(crtc->state->active &&
++	      drm_atomic_crtc_needs_modeset(crtc->state)))
++		tegra_crtc_update_memory_bandwidth(crtc, state, true);
+ 
+ 	/*
+ 	 * Before the event is armed, as a reload may wait for one vblank. A
+@@ -2967,7 +2980,11 @@ static int tegra_crtc_calculate_memory_bandwidth(struct drm_crtc *crtc,
+ 		mask = tegra_plane_overlap_mask(new_state, plane_state);
+ 		overlap_mask[tegra->index] = mask;
+ 
+-		if (hweight_long(mask) != 3)
++		/*
++		 * Planes without window coverage (cursor, invisible) have an
++		 * empty mask; they must not hide three overlapping windows.
++		 */
++		if (mask && hweight_long(mask) != 3)
+ 			all_planes_overlap_simultaneously = false;
+ 	}
+ 
+-- 
+2.34.1
+

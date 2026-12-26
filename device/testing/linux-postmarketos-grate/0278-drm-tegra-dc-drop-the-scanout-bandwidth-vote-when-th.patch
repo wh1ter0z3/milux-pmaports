@@ -1,0 +1,49 @@
+From dc4fe0ae226cecfd6d7c7216649062192c67b49d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 26 Dec 2026 07:55:44 +0000
+Subject: [PATCH 278/281] drm/tegra: dc: drop the scanout bandwidth vote when
+ the output is switched off
+
+When sway switches the panel off it does a full modeset that disables the
+CRTC (enable=0) and detaches the planes in the same commit. The DPMS path
+of tegra_crtc_update_memory_bandwidth() walked the CRTC's plane mask to
+remove the planes' ICC votes, but that mask is already empty, so the
+scanout vote of the Mi Pad 1 (1536x2048 XRGB, 755 MB/s average, 859 MB/s
+peak = 3.4 GB/s with the 4x ISO margin) stayed in place for the whole
+screen-off time and held the EMC at >= 300 MHz (interconnect_summary on
+r218 with the panel off: 54200000.dc 754975 859296).
+
+Walk every plane of the DC instead.
+---
+ drivers/gpu/drm/grate/dc.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/grate/dc.c b/drivers/gpu/drm/grate/dc.c
+index 7f1a80def..c6644d921 100644
+--- a/drivers/gpu/drm/grate/dc.c
++++ b/drivers/gpu/drm/grate/dc.c
+@@ -2527,10 +2527,20 @@ tegra_crtc_update_memory_bandwidth(struct drm_crtc *crtc,
+ 		 * When CRTC is disabled on DPMS, the state of attached planes
+ 		 * is kept unchanged. Hence we need to enforce removal of the
+ 		 * bandwidths from the ICC paths.
++		 *
++		 * Walk all planes of this DC, not the CRTC's plane mask: when
++		 * the compositor switches the output off with a full modeset
++		 * (sway: enable=0) the planes are detached in the same commit,
++		 * the mask is empty and the scanout vote (~0.86 GB/s peak,
++		 * x4 ISO margin = a 300 MHz EMC floor) used to stay in place
++		 * for the whole screen-off time.
+ 		 */
+-		drm_atomic_crtc_for_each_plane(plane, crtc) {
++		drm_for_each_plane(plane, crtc->dev) {
+ 			tegra = to_tegra_plane(plane);
+ 
++			if (tegra->dc != dc)
++				continue;
++
+ 			icc_set_bw(tegra->icc_mem, 0, 0);
+ 			icc_set_bw(tegra->icc_mem_vfilter, 0, 0);
+ 		}
+-- 
+2.34.1
+

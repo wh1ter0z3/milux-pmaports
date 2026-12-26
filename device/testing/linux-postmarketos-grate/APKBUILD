@@ -3,7 +3,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=linux-postmarketos-grate
 pkgver=7.3.1
-pkgrel=217
+pkgrel=220
 _commit="eab1ff1e1eefc77e0adb3384f45dc3aadd9f5714"
 pkgdesc="Linux kernel with experimental patches for Tegra"
 url="https://codeberg.org/libre-tegra/linux"
@@ -272,6 +272,16 @@ source="$pkgname-$_tag.tar.gz::https://codeberg.org/libre-tegra/linux/archive/$_
 	0272-ARM-tegra-mocha-poll-the-DRAM-refresh-rate-from-60-C.patch
 	0273-wifi-brcmfmac-sdio-wake-the-bus-from-function-1-on-r.patch
 	0274-soc-tegra-pmc-arm-the-Wi-Fi-host-wake-LP0-event-with.patch
+	0275-drm-nouveau-nvkm-no-register-access-to-a-GPU-that-wa.patch
+	0276-drm-nouveau-tegra-make-the-GPU-fail-path-safe-full-r.patch
+	0277-usb-chipidea-reconnect-the-gadget-only-once-after-an.patch
+	0278-drm-tegra-dc-drop-the-scanout-bandwidth-vote-when-th.patch
+	0279-memory-tegra124-program-the-display-PTSA-and-latency.patch
+	0280-gpu-host1x-mipi-balance-the-clock-in-power-down-clea.patch
+	0281-ARM-dts-tegra124-describe-the-MIPI-calibration-reset.patch
+	0282-gpu-host1x-mipi-reset-the-calibration-logic-before-i.patch
+	0283-memory-tegra124-take-the-ICC-client-descriptor-from-.patch
+	0284-drm-tegra-dc-reserve-the-scanout-bandwidth-before-th.patch
 "
 builddir="$srcdir/linux"
 options="
@@ -562,4 +572,14 @@ f5e70920548fcb0dd4e9758d95f1c5b854cd41658857375ef6f777322bf5864fc3d814145f75d41f
 3955dc52567efb3b649ac9ca531395548d7818e4719a881d9117f834e6c1b648e27cb8dc8a2d0377cb270d911d0763172ecc7620b2a3c7625fe3e81d5f6f6baf  0272-ARM-tegra-mocha-poll-the-DRAM-refresh-rate-from-60-C.patch
 9f26c628254036b940915674aac320675d1a7744c916d6b2188d07071612a29dbdebdef3684b57d26d5df515743882344700dbe8b30ef9c239606575ef846761  0273-wifi-brcmfmac-sdio-wake-the-bus-from-function-1-on-r.patch
 f46db7f94c698bee8d1bf9a4304873005167bd3aacb77e95e24b271fb911c4d72aa9c49ba4ae620af9b9b5954a02cbad825f7b595a47c74a57eb7db8a26aed8a  0274-soc-tegra-pmc-arm-the-Wi-Fi-host-wake-LP0-event-with.patch
+7d6b3a47eefd5e7ec58690cae6b64322f62367b37f34317aaf9c179a8bb53ea847f4ccd8ab635e9635601858bbd3c9914b3332fa45bcfc7a71220c0344c427b8  0275-drm-nouveau-nvkm-no-register-access-to-a-GPU-that-wa.patch
+0e22016313e737182769ddf0862d8f4ebad8a62b62c9e20a35d6e1bd569e7c5b9f6c3b974fcde26ef83c739f260f10bbb8cc3647be5db2bf99ac115d5d313642  0276-drm-nouveau-tegra-make-the-GPU-fail-path-safe-full-r.patch
+80e0d67be175d8fc4afc9f2e176dd2f530f8605d9691f49cdc0b25c6b1a5de0f13547d70ae67be4483d7df0c87aa3f8d4232383637d20cc05535492c3a0084b7  0277-usb-chipidea-reconnect-the-gadget-only-once-after-an.patch
+8717a78785192552de81bb2655bd282a18ca956f2ca8f314ac3754b604a0fbc16593bf23d6736bf29969fea5c731e6f4fb613ade1b6feaca63cc29e8c7fb1b37  0278-drm-tegra-dc-drop-the-scanout-bandwidth-vote-when-th.patch
+83cbfb0da4bbf8718dad840241334e20e4764f6ff9734efaaefc1105a89c12842291492f3be74bb876dc27a801456baf119834f653ebfdc51fe691f283560a27  0279-memory-tegra124-program-the-display-PTSA-and-latency.patch
+9eeb8649849aa8465ceab205f7c7bb907bc9d232df00685b04617fe8e656f8c58c5e7638f75165157eff83c8b2792c736f88667a095233b337ea5eceba349a4a  0280-gpu-host1x-mipi-balance-the-clock-in-power-down-clea.patch
+f5117122fd24289e18592eeb22fed0b10b4b57b0c5c3b47d33ab5038f543979aa7151ab01cc037fd535b76b4683923854e386d6ae1d80d7cc52d9f6d33464f65  0281-ARM-dts-tegra124-describe-the-MIPI-calibration-reset.patch
+c543ddc41c9b6b31b4ff2730e618b392b1cf024ead252a3e4dd8f1d01deb199f1d7edf31328afbdbc32f9c06751e1a609816c8a86ba86e5d1ef21c4836b3742e  0282-gpu-host1x-mipi-reset-the-calibration-logic-before-i.patch
+706e5271d877974ec416b03d2d57649e02c5d434723920bbdaf162acffe93cd9ea8bcada0c18a01f68320a4a2f26af3db71a66dd67d2060dae0898baf78ad448  0283-memory-tegra124-take-the-ICC-client-descriptor-from-.patch
+37558d7c868dac46a9706f5973ddef52d661f0aeeaed31330bad7f86a73538cfab40131b60d6908e229496f493d78fb702f4fab3204d9c69859655cf5b6f856b  0284-drm-tegra-dc-reserve-the-scanout-bandwidth-before-th.patch
 "

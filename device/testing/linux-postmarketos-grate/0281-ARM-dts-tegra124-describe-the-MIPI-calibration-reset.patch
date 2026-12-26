@@ -1,0 +1,31 @@
+From aa91a6e606a2d030798d57c1726fc97fdf3973b9 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 26 Dec 2026 08:33:34 +0000
+Subject: [PATCH] ARM: dts: tegra124: describe the MIPI calibration
+ reset
+
+The MIPI pad calibration logic has its own module reset in the CAR,
+RST_DEVICES_H bit 24 (SWR_MIPI_CAL_RST, Tegra K1 TRM 5.7.5), and the DSI
+pad calibration sequence starts by releasing it (TRM 22.5.19). Describe
+it so the driver can start from a known state instead of whatever the
+bootloader left behind.
+---
+ arch/arm/boot/dts/nvidia/tegra124.dtsi | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124.dtsi b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+index a3a991078..50ca07224 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124.dtsi
++++ b/arch/arm/boot/dts/nvidia/tegra124.dtsi
+@@ -1086,6 +1086,8 @@ mipi: mipi@700e3000 {
+ 		reg = <0x0 0x700e3000 0x0 0x100>;
+ 		clocks = <&tegra_car TEGRA124_CLK_MIPI_CAL>;
+ 		clock-names = "mipi-cal";
++		resets = <&tegra_car 56>;
++		reset-names = "mipi-cal";
+ 		#nvidia,mipi-calibrate-cells = <1>;
+ 	};
+ 
+-- 
+2.34.1
+

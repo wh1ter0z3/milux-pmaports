@@ -1,0 +1,125 @@
+From f8c66f9b6eb6c09edc75a9883df6f04c5223c18d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 26 Dec 2026 06:57:58 +0000
+Subject: [PATCH 275/277] drm/nouveau: nvkm: no register access to a GPU that
+ was given up
+
+Add nvkm_device.gone. Once it is set, the nvkm register accessors
+(nvkm_rd08/16/32 return 0, nvkm_wr08/16/32 are dropped, so nvkm_mask
+too) never reach the hardware, and every nvkm_nsec/usec/msec poll ends
+at once with -ENODEV instead of spinning on a timer that reads 0 (the
+PTIMER read itself is an nvkm_rd32; without this check a poll would
+spin until the stall detector fires), and without the timeout WARN.
+
+Nothing sets it here; the Tegra fail path (next patch) sets it when a
+GK20A that lost power cannot be re-initialised, so that the cache
+flushes, MMU/TLB invalidations, channel preemption and runlist updates
+of a later teardown are no-ops instead of reading an aperture that is
+unpowered, unclocked or in reset - on Tegra such an access never
+completes and hangs the bus until the watchdog resets the SoC.
+
+Reference: SmokeMainline patches/gk20a-sleep-power/0005-drm-nouveau-
+unplugged-device.patch (arttttt) describes the same problem.
+---
+ .../drm/nouveau/include/nvkm/core/device.h    | 45 ++++++++++++++++---
+ .../drm/nouveau/include/nvkm/subdev/timer.h   |  2 +-
+ .../gpu/drm/nouveau/nvkm/subdev/timer/base.c  |  7 ++-
+ 3 files changed, 46 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/device.h b/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
+index 954a89d43..4bfc6d897 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
+@@ -28,6 +28,12 @@ struct nvkm_device {
+ 	int refcount;
+ 
+ 	void __iomem *pri;
++	/*
++	 * Set when the GPU must not be accessed any more (Tegra: it could not be brought back
++	 * after a power-up and was given up): register reads return 0, writes are dropped and
++	 * register polls end at once with -ENODEV, so no teardown path can reach the hardware.
++	 */
++	bool gone;
+ 
+ 	u32 debug;
+ 
+@@ -122,12 +128,39 @@ struct nvkm_device_chip {
+ struct nvkm_device *nvkm_device_find(u64 name);
+ 
+ /* privileged register interface accessor macros */
+-#define nvkm_rd08(d,a) ioread8((d)->pri + (a))
+-#define nvkm_rd16(d,a) ioread16_native((d)->pri + (a))
+-#define nvkm_rd32(d,a) ioread32_native((d)->pri + (a))
+-#define nvkm_wr08(d,a,v) iowrite8((v), (d)->pri + (a))
+-#define nvkm_wr16(d,a,v) iowrite16_native((v), (d)->pri + (a))
+-#define nvkm_wr32(d,a,v) iowrite32_native((v), (d)->pri + (a))
++static inline bool
++nvkm_device_gone(const struct nvkm_device *device)
++{
++	return unlikely(READ_ONCE(device->gone));
++}
++
++#define nvkm_rd08(d,a) ({                                                      \
++	const struct nvkm_device *_gdev = (d);                                 \
++	nvkm_device_gone(_gdev) ? 0 : ioread8(_gdev->pri + (a));               \
++})
++#define nvkm_rd16(d,a) ({                                                      \
++	const struct nvkm_device *_gdev = (d);                                 \
++	nvkm_device_gone(_gdev) ? 0 : ioread16_native(_gdev->pri + (a));       \
++})
++#define nvkm_rd32(d,a) ({                                                      \
++	const struct nvkm_device *_gdev = (d);                                 \
++	nvkm_device_gone(_gdev) ? 0 : ioread32_native(_gdev->pri + (a));       \
++})
++#define nvkm_wr08(d,a,v) ({                                                    \
++	const struct nvkm_device *_gdev = (d);                                 \
++	if (!nvkm_device_gone(_gdev))                                          \
++		iowrite8((v), _gdev->pri + (a));                               \
++})
++#define nvkm_wr16(d,a,v) ({                                                    \
++	const struct nvkm_device *_gdev = (d);                                 \
++	if (!nvkm_device_gone(_gdev))                                          \
++		iowrite16_native((v), _gdev->pri + (a));                       \
++})
++#define nvkm_wr32(d,a,v) ({                                                    \
++	const struct nvkm_device *_gdev = (d);                                 \
++	if (!nvkm_device_gone(_gdev))                                          \
++		iowrite32_native((v), _gdev->pri + (a));                       \
++})
+ #define nvkm_mask(d,a,m,v) ({                                                  \
+ 	struct nvkm_device *_device = (d);                                     \
+ 	u32 _addr = (a), _temp = nvkm_rd32(_device, _addr);                    \
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/timer.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/timer.h
+index 439a3f72b..bf41e0cbd 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/timer.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/timer.h
+@@ -59,7 +59,7 @@ s64 nvkm_timer_wait_test(struct nvkm_timer_wait *);
+ 		cond                                                           \
+ 	} while ((_taken = nvkm_timer_wait_test(&_wait)) >= 0);                \
+                                                                                \
+-	if (_warn && _taken < 0)                                               \
++	if (_warn && _taken < 0 && _taken != -ENODEV)                          \
+ 		dev_WARN(_wait.tmr->subdev.device->dev, "timeout\n");          \
+ 	_taken;                                                                \
+ })
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/timer/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/timer/base.c
+index e971b6643..2b1fcf9d8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/timer/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/timer/base.c
+@@ -27,7 +27,12 @@ s64
+ nvkm_timer_wait_test(struct nvkm_timer_wait *wait)
+ {
+ 	struct nvkm_subdev *subdev = &wait->tmr->subdev;
+-	u64 time = nvkm_timer_read(wait->tmr);
++	u64 time;
++
++	/* a GPU given up (nvkm_device.gone) reads 0: end every poll at once */
++	if (nvkm_device_gone(subdev->device))
++		return -ENODEV;
++	time = nvkm_timer_read(wait->tmr);
+ 
+ 	if (wait->reads == 0) {
+ 		wait->time0 = time;
+-- 
+2.34.1
+

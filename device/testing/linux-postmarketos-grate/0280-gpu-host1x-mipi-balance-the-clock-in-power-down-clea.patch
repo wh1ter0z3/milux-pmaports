@@ -1,0 +1,57 @@
+From cede91fed23e0a5cd5e48465328934b683a2f4b7 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 26 Dec 2026 07:55:45 +0000
+Subject: [PATCH] gpu: host1x: mipi: balance the clock in power down,
+ clear the clock-lane status
+
+tegra_mipi_power_down() enabled the MIPI-CAL clock to write the bias pad
+registers and never disabled it, so every DPMS off leaked one enable
+(enable_count 3 with the panel off on the Mi Pad 1) and the clock never
+stopped.
+
+Also clear MIPI_CAL_STATUS_2 (TRM 27.1.4, write 1 to clear) before a
+calibration like MIPI_CAL_STATUS, so the clock-lane done bits describe
+the last run.
+---
+ drivers/gpu/host1x-grate/mipi.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/gpu/host1x-grate/mipi.c b/drivers/gpu/host1x-grate/mipi.c
+index 1060cf618..c214a3fa3 100644
+--- a/drivers/gpu/host1x-grate/mipi.c
++++ b/drivers/gpu/host1x-grate/mipi.c
+@@ -41,6 +41,8 @@
+ #define MIPI_CAL_STATUS_DONE		(1 << 16)
+ #define MIPI_CAL_STATUS_ACTIVE		(1 <<  0)
+ 
++#define MIPI_CAL_STATUS_2		0x03
++
+ #define MIPI_CAL_CONFIG_CSIA		0x05
+ #define MIPI_CAL_CONFIG_CSIB		0x06
+ #define MIPI_CAL_CONFIG_CSIC		0x07
+@@ -228,6 +230,9 @@ static int tegra_mipi_power_down(struct tegra_mipi *mipi)
+ 	value |= MIPI_CAL_BIAS_PAD_PDVCLAMP;
+ 	tegra_mipi_writel(mipi, value, MIPI_CAL_BIAS_PAD_CFG0);
+ 
++	/* balance the clk_enable() above, as tegra_mipi_power_up() does */
++	clk_disable(mipi->clk);
++
+ 	return 0;
+ }
+ 
+@@ -427,6 +432,12 @@ int tegra_mipi_start_calibration(struct tegra_mipi_device *device)
+ 	value = tegra_mipi_readl(device->mipi, MIPI_CAL_STATUS);
+ 	tegra_mipi_writel(device->mipi, value, MIPI_CAL_STATUS);
+ 
++	/* and the clock-lane done bits (TRM 27.1.4, write 1 to clear) */
++	if (soc->has_clk_lane) {
++		value = tegra_mipi_readl(device->mipi, MIPI_CAL_STATUS_2);
++		tegra_mipi_writel(device->mipi, value, MIPI_CAL_STATUS_2);
++	}
++
+ 	value = tegra_mipi_readl(device->mipi, MIPI_CAL_CTRL);
+ 	value |= MIPI_CAL_CTRL_START;
+ 	tegra_mipi_writel(device->mipi, value, MIPI_CAL_CTRL);
+-- 
+2.34.1
+
