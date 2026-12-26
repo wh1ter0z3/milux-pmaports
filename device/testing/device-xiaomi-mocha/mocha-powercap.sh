@@ -30,7 +30,7 @@
 # Tunables: /etc/mocha/power.conf (shipped, stock defaults), then /etc/mocha/power.conf.d/*.conf (local overrides).
 for f in /etc/mocha/power.conf /etc/mocha/power.conf.d/*.conf; do [ -r "$f" ] && . "$f"; done
 H=$(ls -d /sys/bus/i2c/devices/1-0040/hwmon/hwmon* 2>/dev/null | head -1)
-CPU=/sys/devices/system/cpu/cpufreq/policy0; GPU=/sys/class/devfreq/57000000.gpu
+CPU=/sys/devices/system/cpu/cpufreq/policy0; GPU=/sys/class/devfreq/57000000.gpu; EMC=/sys/class/devfreq/6000c800.actmon
 PROF=/etc/tuned/active_profile; LOG=/var/log/mocha-powercap.log
 BAT=/sys/class/power_supply/bq27520g4-0; CHG=/sys/class/power_supply/bq24190-charger/online
 STATUS=/run/mocha-battery-health; KEEP=/var/lib/mocha/battery-health
@@ -68,6 +68,12 @@ rm -f $FIFO; mkfifo -m 0622 $FIFO                  # anyone may ask for a boost:
 exec {T}<> $FIFO                                   # read-write: no EOF when a writer closes
 command -v udevadm > /dev/null && { $UDEV > $FIFO 2>/dev/null & }
 CMIN=$(cat $CPU/cpuinfo_min_freq 2>/dev/null || echo 204000)
+# Memory clock floor. tegra30-devfreq lets the CPU clock pull the EMC up only once the measured memory traffic is
+# >= 16 MHz (avg_dependency_threshold), and at the 12.75 MHz bottom step it can never measure that much: with the
+# screen off (no scanout vote) the EMC sat there under full CPU load and the screen took 15 s to come back
+# (2026-12-27). 40.8 MHz keeps the coupling working; the difference is a few mW and nothing in LP0.
+EMC_MIN=${EMC_MIN:-40800000}; EMC_BOOST=${EMC_BOOST:-396000000}
+echo $EMC_MIN > $EMC/min_freq 2>/dev/null
 log() { printf '%(%F %T)T %s\n' -1 "$*" >> $LOG; }
 lvl=$TOP; ok=0; hold=0; tick=0; bc=100; prof=""; cur=""; step=1; online=""; i=0; v=4000; bmsg=""; ev=0
 mode=cpu; want=cpu; wsince=0; util=0; cb0=0; ct0=0; bcap_c=${CF[CTOP]}; bcap_g=${GF[GTOP]}; g=${GF[GTOP]}; blog=0
@@ -207,14 +213,15 @@ while :; do
     # mocha-charge-gate holds a nearly empty battery at a low CPU clock until the desktop may start
     [ -r /run/mocha-charge-gate ] && { read -r gc < /run/mocha-charge-gate; (( c > gc )) && c=$gc; }
     if [ "$c $g" != "$cur" ]; then
-        (( c < bmin )) && { echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; bmin=0; }   # min never above max
+        (( c < bmin )) && { echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; echo $EMC_MIN > $EMC/min_freq 2>/dev/null; bmin=0; }   # min never above max
         echo $c > $CPU/scaling_max_freq 2>/dev/null
         echo $g > $GPU/max_freq 2>/dev/null
         cur="$c $g"
     fi
     # boost: the CPU starts at its ceiling at once (ondemand would ramp from 204 MHz); afterwards back to the minimum
-    if (( boosting )); then (( bmin != c )) && { echo $c > $CPU/scaling_min_freq 2>/dev/null; bmin=$c; }
-    elif (( bmin )); then echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; bmin=0; fi
+    # and the memory clock with it: actmon would take a while to follow from the screen-off floor
+    if (( boosting )); then (( bmin != c )) && { echo $c > $CPU/scaling_min_freq 2>/dev/null; echo $EMC_BOOST > $EMC/min_freq 2>/dev/null; bmin=$c; }
+    elif (( bmin )); then echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; echo $EMC_MIN > $EMC/min_freq 2>/dev/null; bmin=0; fi
     due 600 && health                                     # every minute
     due 3000 && [ $(stat -c %s $LOG 2>/dev/null || echo 0) -gt 1000000 ] && mv $LOG $LOG.1
     # next poll interval; the 1 s V/I ring for the resistance estimate restarts whenever fast mode starts
