@@ -1,0 +1,31 @@
+From e7539fc7f870da281c4742032ab86138af58801c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Sat, 26 Dec 2026 13:58:25 +0000
+Subject: [PATCH 287/287] drm/panel: sharp-lq079l1sx01: keep the panel off for
+ 100 ms
+
+The minimum off time before the next power-up (200 ms) is not from the
+LCY-W13Z51 specification; it only gives the bias rails, which have no
+active discharge, time to bleed off. Halve it to 100 ms to shorten a
+quick screen off/on. The specified power on/off timings (tables 15 and
+17) are unchanged.
+---
+ drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+index e11457cfd..afd11c66d 100644
+--- a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
++++ b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+@@ -48,7 +48,7 @@ static const unsigned int sharp_supply_off_ms[] = { 0, 10, 10, 10 };
+  * them some time to bleed off before the next power-up so that every
+  * screen-on starts from a powered-down panel, as the sequence assumes.
+  */
+-#define SHARP_MIN_OFF_MS	200
++#define SHARP_MIN_OFF_MS	100
+ 
+ struct sharp_panel {
+ 	struct drm_panel panel;
+-- 
+2.34.1
+
