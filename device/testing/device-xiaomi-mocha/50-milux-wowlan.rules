@@ -1,0 +1,11 @@
+// MiLux: wheel users of the local active session may switch "Stay reachable" (wake on Wi-Fi while asleep) from the
+// Settings app: the oneshot units milux-wowlan-on/-off write /etc/mocha/wowlan.conf.d/50-milux.conf and (dis)arm WoWLAN.
+polkit.addRule(function(action, subject) {
+	if (action.id != "org.freedesktop.systemd1.manage-units" ||
+	    !subject.isInGroup("wheel") || !subject.local || !subject.active)
+		return polkit.Result.NOT_HANDLED;
+	var units = [ "milux-wowlan-on.service", "milux-wowlan-off.service" ];
+	if (action.lookup("verb") == "start" && units.indexOf(action.lookup("unit")) >= 0)
+		return polkit.Result.YES;
+	return polkit.Result.NOT_HANDLED;
+});

@@ -1,0 +1,6 @@
+[Unit]
+Description=MiLux Settings: stay reachable while asleep (Wi-Fi stays connected and wakes the tablet)
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'mkdir -p /etc/mocha/wowlan.conf.d && echo WOWLAN=1 > /etc/mocha/wowlan.conf.d/50-milux.conf'
+ExecStart=-/usr/sbin/mocha-wowlan arm

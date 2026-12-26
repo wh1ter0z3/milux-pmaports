@@ -1,0 +1,6 @@
+[Unit]
+Description=MiLux Settings: Wi-Fi off while asleep (longest battery life)
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'mkdir -p /etc/mocha/wowlan.conf.d && echo WOWLAN=0 > /etc/mocha/wowlan.conf.d/50-milux.conf'
+ExecStart=-/usr/sbin/mocha-wowlan disarm
