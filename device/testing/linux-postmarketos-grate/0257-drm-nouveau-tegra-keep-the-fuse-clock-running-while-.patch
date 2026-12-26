@@ -1,0 +1,79 @@
+From 636fc8f431abff329d4679ba5e21ad3962f08dbb Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 25 Dec 2026 04:44:49 +0000
+Subject: [PATCH] drm/nouveau: tegra: keep the fuse clock running while the GPU
+ is bound
+
+GK20A reads its GPC/TPC (floorsweeping) configuration from the fuse block
+when it comes out of reset after a power-up. With the fuse clock gated, as
+it is at idle once the fuse driver has finished, those reads return garbage:
+after a vdd_gpu power cycle GPC0 reported a TPC count of 0x00030000 instead
+of 1 and GR init timed out. A stage-A reset with the rail on never re-reads
+the fuses, which is why only a real power cycle failed.
+
+Get the optional "fuse" clock (already allowed by the nvidia,gk20a binding)
+enabled for the lifetime of the driver, and describe it on the Mi Pad.
+
+Link: https://lore.kernel.org/r/20261016160700.3831336-1-sashal@kernel.org
+Reference: SmokeMainline patches/gk20a-fuse (arttttt)
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts |  5 +++++
+ drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h  |  1 +
+ drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c | 13 +++++++++++++
+ 3 files changed, 19 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 6b6401b08..15b2264f5 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -315,6 +315,11 @@ gpu: gpu@57000000 {
+ 		/* the MC client hot reset flushes and blocks the GPU around a rail power-off (TRM 5.6.6.1) */
+ 		resets = <&tegra_car 184>, <&mc TEGRA124_MC_RESET_GPU>;
+ 		reset-names = "gpu", "mc";
++		/* the fuse clock must run while the GPU powers up: it reads its GPC/TPC config from the fuses */
++		clocks = <&tegra_car TEGRA124_CLK_GPU>,
++			 <&tegra_car TEGRA124_CLK_PLL_P_OUT5>,
++			 <&tegra_car TEGRA124_CLK_FUSE>;
++		clock-names = "gpu", "pwr", "fuse";
+ 	};
+ 
+ 	clock@60006000 {
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index a5acb3900..6e4851b52 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -15,6 +15,7 @@ struct nvkm_device_tegra {
+ 	struct clk *clk;
+ 	struct clk *clk_ref;
+ 	struct clk *clk_pwr;
++	struct clk *clk_fuse;
+ 
+ 	struct regulator *vdd;
+ 	bool vdd_on;		/* our enable of vdd held */
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index e24b22317..35378caf8 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -678,6 +678,19 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		goto free;
+ 	}
+ 
++	/*
++	 * The GPU reads its floorsweeping/TPC configuration from the fuse block
++	 * when it comes out of reset after a power-up. With the fuse clock gated
++	 * those reads return garbage (GPC0 TPC count 0x00030000 instead of 1 after
++	 * a vdd_gpu cycle) and GR init times out. Keep it running for as long as
++	 * the driver is bound. Optional: old device trees have no "fuse" clock.
++	 */
++	tdev->clk_fuse = devm_clk_get_optional_enabled(&pdev->dev, "fuse");
++	if (IS_ERR(tdev->clk_fuse)) {
++		ret = PTR_ERR(tdev->clk_fuse);
++		goto free;
++	}
++
+ 	tdev->pmc = devm_tegra_pmc_get(&pdev->dev);
+ 	if (IS_ERR(tdev->pmc)) {
+ 		ret = PTR_ERR(tdev->pmc);
+-- 
+2.34.1
+

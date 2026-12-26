@@ -1,0 +1,37 @@
+From 10caf29b7a88eb04947259cade313737f346c7e5 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 18:10:36 +0000
+Subject: [PATCH 249/253] soc/tegra: pmc: take the PMC from the seq_file in
+ powergate_show()
+
+Reading /sys/kernel/debug/powergate oopses on the Mi Pad 1 (Tegra124):
+"Unable to handle kernel NULL pointer dereference at virtual address
+00000019 ... PC is at powergate_show+0x38/0xd8", from seq_read.
+
+powergate_show() used its second argument as the PMC. For a
+single_open() file that argument is the iterator value, SEQ_START_TOKEN
+((void *)1); the pointer given to debugfs_create_file() arrives as
+s->private. The first read of pmc->soc then faults at 1 + 0x18. The
+holes in the Tegra124 powergate table are already skipped by
+tegra_powergate_is_valid().
+---
+ drivers/soc/tegra/pmc.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index a6659b56b..42eacca1f 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -1274,7 +1274,8 @@ static int tegra_pmc_grouper_power_off_handler(struct sys_off_data *data)
+ 
+ static int powergate_show(struct seq_file *s, void *data)
+ {
+-	struct tegra_pmc *pmc = data;
++	/* data is the seq_file iterator (SEQ_START_TOKEN), the PMC is the private data */
++	struct tegra_pmc *pmc = s->private;
+ 	unsigned int i;
+ 	int status;
+ 
+-- 
+2.34.1
+

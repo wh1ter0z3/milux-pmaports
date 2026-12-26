@@ -1,0 +1,438 @@
+From a8b0518952c48d10ca61d1186979723a2cbe9ca7 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 18:55:49 +0000
+Subject: [PATCH 254/255] drm/nouveau: tegra: bring the GPU back from a rail
+ power-off, fail safe
+
+r211 stage B switched vdd_gpu off, but the first wake failed on the
+Mi Pad 1: "bus: MMIO read of 00000000 FAULT at 137000 [ PRIVRING ]",
+then "gr: init failed, -110", "resume after rail gating: -110" on every
+attempt, runlist timeouts from sway's ioctl, and a frozen tablet.
+
+A GPU reset (CAR SWR_GPU_RST, stage A) leaves the GPU's priv ring and
+PMC_ENABLE running; after a real power loss they start from reset, and
+nouveau's re-init begins with a fini pass that reads GPCPLL_CFG
+(0x137000) through the ring before its own privring init. The power-off
+also skipped steps the TRM and nvgpu take.
+
+Power-off (nvkm_device_tegra_power_off(), stage B only), in the order
+of TRM 5.6.6.1 (procedure summary) and 5.5.1.1 / Figure 10:
+- L2 cleaned and invalidated (write-back; its contents go with the
+  rail; nvgpu gk20a_mm_suspend()),
+- MC client flushed and blocked through the MC reset controller:
+  MC_CLIENT_HOTRESET_CTRL_1.GPU_FLUSH_ENABLE, waiting for
+  MC_CLIENT_HOTRESET_STATUS_1.GPU_HOTRESET_STATUS (TRM 16.7.1.98/99),
+- clamps (PMC GPU_RG_CNTRL.RAIL_CLAMP, TRM 9.2.180) before the reset,
+- reset (CAR RST_DEVICES_X.SWR_GPU_RST, 5.7.89), clocks off
+  (CLK_OUT_ENB_X.CLK_ENB_GPU, 5.7.86), then the rail.
+Power-up, TRM 5.5.1.2 / Figure 11: rail (DT ramp plus 2 ms), clocks,
+reset asserted, clamps removed, reset released, MC client enabled
+(5.6.6.1 ungating step 4), then the priv ring brought up as nouveau's
+gk20a privring init and nvgpu gk20a_reset_priv_ring() do (PMC_ENABLE,
+ring enumerate/start, SYS decode, GPC2CLK bypass divider, timeouts),
+and a self-test: PMC_BOOT_0 as before the power-off, GPCPLL_CFG
+readable, no ring master error. On failure one more CAR reset cycle.
+The GPU internals are not in the public TRM.
+
+Fail safe: if the GPU does not come back after a rail power-off (self-
+test or nouveau re-init failing), stage B is switched off for the rest
+of the boot (vdd_gpu stays on), and one recovery runs with the rail on:
+GPU held in reset/clamped/stopped, powered up again with the ring
+brought up, nouveau re-initialised. If that also fails, the GPU is left
+in reset, clamped, clocks off (no access can hang the bus, no
+interrupts), and the runtime PM error keeps later resumes away. devfreq
+is only resumed after a successful resume (it reads the GPCPLL).
+
+The MC client reset is optional ("mc" in reset-names).
+
+Reference: nvgpu (L4T 3.10) gk20a_pm_finalize_poweron(),
+gk20a_reset_priv_ring(), gk20a_mm_suspend(); L4T powergate-t12x GPU
+unpowergate ("flush MC after boot/railgate/SC7").
+---
+ .../gpu/drm/nouveau/include/nvkm/core/tegra.h |   6 +
+ drivers/gpu/drm/nouveau/nouveau_drm.c         |  54 ++++-
+ drivers/gpu/drm/nouveau/nouveau_platform.c    |   4 +-
+ .../drm/nouveau/nvkm/engine/device/tegra.c    | 200 ++++++++++++++++++
+ 4 files changed, 253 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index 4ccef8c56..c12265176 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -20,6 +20,10 @@ struct nvkm_device_tegra {
+ 	bool vdd_on;		/* our enable of vdd held */
+ 	bool clks_on;		/* gpu, ref and pwr clocks enabled by power_up */
+ 	bool rail_off;		/* vdd released for rail gating, soctherm GPU sensor held */
++	bool ring_cold;		/* GPU lost power: priv ring and PMC_ENABLE start from reset */
++	bool mc_blocked;	/* GPU memory client flushed and blocked (MC hot reset) */
++	struct reset_control *mc_rst;	/* optional "mc": MC_CLIENT_HOTRESET_CTRL_1.GPU */
++	u32 boot0;		/* PMC_BOOT_0 of the running GPU, for the power-up self-test */
+ 
+ 	struct tegra_pmc *pmc;
+ 
+@@ -58,6 +62,8 @@ struct nvkm_device_tegra_func {
+ int nvkm_device_tegra_railgate(struct nvkm_device *, bool gate);
+ int nvkm_device_tegra_rail_off(struct nvkm_device *);
+ bool nvkm_device_tegra_rail_is_off(struct nvkm_device *);
++int nvkm_device_tegra_power_off(struct nvkm_device *);
++void nvkm_device_tegra_ring_reinit(struct nvkm_device *);
+ int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
+ 			  struct platform_device *,
+ 			  const char *cfg, const char *dbg,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 19eead29b..35c09578f 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -143,12 +143,16 @@ static int nouveau_tegra_railgate_vdd;
+ module_param_named(tegra_railgate_vdd, nouveau_tegra_railgate_vdd, int, 0644);
+ MODULE_PARM_DESC(tegra_railgate_vdd, "Tegra GPU: vdd_gpu off while rail-gated (0 no, 1 yes but on for suspend, 2 also through suspend)");
+ static unsigned int nouveau_tegra_rail_cycles;
++/* set when a resume after a rail power-off failed: vdd_gpu stays on for the rest of the boot */
++static bool nouveau_tegra_railgate_vdd_failed;
+ module_param_named(tegra_rail_cycles, nouveau_tegra_rail_cycles, uint, 0444);
+ MODULE_PARM_DESC(tegra_rail_cycles, "Tegra GPU: times vdd_gpu was switched off by rail gating");
+ 
+ int
+ nouveau_platform_railgate_vdd(void)
+ {
++	if (READ_ONCE(nouveau_tegra_railgate_vdd_failed))
++		return 0;
+ 	return READ_ONCE(nouveau_tegra_railgate_vdd);
+ }
+ 
+@@ -1331,12 +1335,14 @@ nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
+ 	if (!nouveau_platform_runpm(drm->dev->dev))
+ 		return -EBUSY;
+ 
+-	ret = nouveau_platform_railgate_suspend(drm);
+-	if (ret || nouveau_platform_railgate_vdd() <= 0)
+-		return ret;
++	if (nouveau_platform_railgate_vdd() <= 0)
++		return nouveau_platform_railgate_suspend(drm);
+ 
+-	/* stage B: the GPU is gated (reset, clamped, clocks off); now the rail */
+-	ret = nvkm_device_tegra_rail_off(drm->nvkm);
++	/* stage B: state saved, then L2, MC flush, clamp, reset, clocks, rail (tegra.c) */
++	ret = nouveau_do_suspend(drm, true);
++	if (ret)
++		return ret;
++	ret = nvkm_device_tegra_power_off(drm->nvkm);
+ 	if (ret == 0) {
+ 		nouveau_tegra_rail_cycles++;
+ 		if (!told_off) {
+@@ -1382,18 +1388,46 @@ nouveau_platform_runtime_resume(struct nouveau_drm *drm)
+ int
+ nouveau_platform_railgate_resume(struct nouveau_drm *drm)
+ {
++	bool was_off = nvkm_device_tegra_rail_is_off(drm->nvkm);
+ 	int ret;
+ 
+ 	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
+-	if (ret) {
++	if (ret)
+ 		NV_ERROR(drm, "rail ungate: %d\n", ret);
+-		return ret;
++	else {
++		ret = nouveau_do_resume(drm, true);
++		if (ret)
++			NV_ERROR(drm, "resume after rail gating: %d\n", ret);
+ 	}
++	if (!ret || !was_off)
++		return ret;
+ 
+-	ret = nouveau_do_resume(drm, true);
+-	if (ret)
+-		NV_ERROR(drm, "resume after rail gating: %d\n", ret);
++	/*
++	 * The GPU did not come back after vdd_gpu was off. Fail safe: vdd_gpu stays on for the
++	 * rest of this boot (stage A only), and one recovery with the rail on: GPU held in reset,
++	 * clamped and stopped, then powered up again with a CAR reset cycle and the priv ring
++	 * brought up again, and nouveau re-initialised.
++	 */
++	WRITE_ONCE(nouveau_tegra_railgate_vdd_failed, true);
++	NV_ERROR(drm, "rail gating: GPU did not come back after vdd_gpu off (%d); vdd_gpu stays on until reboot\n",
++		 ret);
++	nvkm_device_tegra_railgate(drm->nvkm, true);
++	nvkm_device_tegra_ring_reinit(drm->nvkm);
++	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
++	if (!ret)
++		ret = nouveau_do_resume(drm, true);
++	if (!ret) {
++		NV_WARN(drm, "rail gating: GPU recovered with the rail on\n");
++		return 0;
++	}
+ 
++	/*
++	 * Give up: leave the GPU in reset, clamped, clocks off (rail on), so no access can hang
++	 * the bus and it raises no interrupts. The runtime PM error keeps every later resume
++	 * attempt away; GPU clients get errors until a reboot.
++	 */
++	nvkm_device_tegra_railgate(drm->nvkm, true);
++	NV_ERROR(drm, "rail gating: GPU recovery failed (%d), GPU left powered down until reboot\n", ret);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 1f3a145c7..e909fa96e 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -183,7 +183,9 @@ static int nouveau_platform_rpm_resume(struct device *dev)
+ 	if (!drm)
+ 		return 0;
+ 	ret = nouveau_platform_runtime_resume(drm);
+-	gk20a_devfreq_resume(dev);
++	/* devfreq reads the GPCPLL: keep it away from a GPU that did not come back */
++	if (!ret)
++		gk20a_devfreq_resume(dev);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index ce866ab20..4cc243057 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -24,6 +24,9 @@
+ #include "priv.h"
+ 
+ #include <soc/tegra/soctherm.h>
++#include <subdev/ltc.h>
++
++static int nvkm_device_tegra_ring_up(struct nvkm_device_tegra *tdev);
+ 
+ #if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
+ #include <asm/dma-iommu.h>
+@@ -46,6 +49,12 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ 			goto err_power;
+ 		tdev->vdd_on = true;
+ 		vdd_enabled = true;
++		/*
++		 * Rail back from off: TRM 5.5.1.2 / Figure 11 wants the virtual VDD up before the
++		 * clocks start; on top of the DT enable ramp give the GPU's power-on logic time.
++		 */
++		if (tdev->rail_off)
++			usleep_range(2000, 3000);
+ 	}
+ 
+ 	ret = clk_prepare_enable(tdev->clk);
+@@ -75,6 +84,42 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ 	}
+ 	tdev->clks_on = true;
+ 
++	/* TRM 5.6.6.1 (ungating step 4): enable the MC client after the reset is released */
++	if (tdev->mc_blocked) {
++		reset_control_deassert(tdev->mc_rst);
++		tdev->mc_blocked = false;
++		udelay(10);
++	}
++
++	if (tdev->ring_cold) {
++		ret = nvkm_device_tegra_ring_up(tdev);
++		if (ret) {
++			/* once more after a CAR reset cycle, rail on */
++			reset_control_assert(tdev->rst);
++			udelay(10);
++			reset_control_deassert(tdev->rst);
++			udelay(10);
++			ret = nvkm_device_tegra_ring_up(tdev);
++		}
++		if (ret) {
++			/* leave it in reset and clamped, clocks off, rail on: nothing may touch it */
++			reset_control_assert(tdev->rst);
++			udelay(10);
++			tegra_pmc_powergate_clamp(tdev->pmc, TEGRA_POWERGATE_3D);
++			udelay(10);
++			clk_disable_unprepare(tdev->clk_pwr);
++			clk_disable_unprepare(tdev->clk_ref);
++			clk_disable_unprepare(tdev->clk);
++			tdev->clks_on = false;
++			if (tdev->rail_off) {
++				tdev->rail_off = false;
++				tegra_soctherm_gpu_hold(false);
++			}
++			return ret;
++		}
++		tdev->ring_cold = false;
++	}
++
+ 	if (tdev->rail_off) {
+ 		/* rail back and the partition running: let soctherm read the GPU sensor again */
+ 		tdev->rail_off = false;
+@@ -334,6 +379,143 @@ nvkm_device_tegra_rail_is_off(struct nvkm_device *device)
+ 	return device->func->tegra(device)->rail_off;
+ }
+ 
++static bool
++nvkm_device_tegra_pri_bad(u32 v)
++{
++	/* reads that the priv ring could not complete return 0xbadf.... / 0xbad0.... */
++	return (v >> 16) == 0xbadf || (v >> 20) == 0xbad;
++}
++
++/*
++ * After the GPU had no power, its priv ring and PMC_ENABLE come up from their reset
++ * state; a GPU reset (CAR SWR_GPU_RST) alone, as in stage A, leaves them running. Until
++ * the ring is enumerated, priv register reads fault (seen: "MMIO read of 00000000 FAULT at
++ * 137000 [ PRIVRING ]" at the first wake), and nouveau's re-init starts with a fini pass
++ * that reads GPCPLL before its own privring init runs. Bring the ring up first, as
++ * nouveau's gk20a privring init does, then check the GPU answers: PMC_BOOT_0 as before
++ * the power-off, a SYS priv register (GPCPLL_CFG) readable, no ring master error.
++ *
++ * Reference: nvgpu gk20a_reset_priv_ring() (L4T 3.10), called from
++ * gk20a_pm_finalize_poweron() right after the unrailgate. The GPU internals (ring master
++ * 0x12004c, ring station decode 0x122204) are not in the public Tegra K1 TRM.
++ */
++static int
++nvkm_device_tegra_ring_up(struct nvkm_device_tegra *tdev)
++{
++	struct nvkm_device *device = &tdev->device;
++	u32 boot0, cfg, stat;
++
++	if (!device->pri)
++		return 0;
++
++	/* every unit on, as nouveau's MC init does next anyway */
++	nvkm_wr32(device, 0x000200, 0xffffffff);
++	nvkm_rd32(device, 0x000200);
++	/* priv ring unit reset, enumerate and start the ring, SYS station decode */
++	nvkm_mask(device, 0x000200, 0x20, 0);
++	udelay(20);
++	nvkm_mask(device, 0x000200, 0x20, 0x20);
++	nvkm_wr32(device, 0x12004c, 0x4);
++	nvkm_wr32(device, 0x122204, 0x2);
++	nvkm_rd32(device, 0x122204);
++	nvkm_usec(device, 10000,
++		if (!(nvkm_rd32(device, 0x12004c) & 0x3f))
++			break;
++		NVKM_DELAY
++	);
++	/* acknowledge what the enumeration latched */
++	nvkm_mask(device, 0x12004c, 0x2, 0x2);
++	nvkm_usec(device, 10000,
++		if (!(nvkm_rd32(device, 0x12004c) & 0x3f))
++			break;
++		NVKM_DELAY
++	);
++	/* GPC2CLK_OUT: no slowdown-on-boot divider on the bypass path; priv timeouts */
++	nvkm_mask(device, 0x137250, 0x3f, 0);
++	nvkm_wr32(device, 0x122354, 0x800);
++	nvkm_wr32(device, 0x128328, 0x800);
++	nvkm_wr32(device, 0x124320, 0x800);
++
++	boot0 = nvkm_rd32(device, 0x000000);
++	cfg = nvkm_rd32(device, 0x137000);
++	stat = nvkm_rd32(device, 0x120058);
++	if ((tdev->boot0 && boot0 != tdev->boot0) || nvkm_device_tegra_pri_bad(cfg) ||
++	    (stat & 0x7)) {
++		dev_warn(&tdev->pdev->dev,
++			 "GPU power-up self-test failed: boot0 %08x (want %08x) gpcpll_cfg %08x ring %08x\n",
++			 boot0, tdev->boot0, cfg, stat);
++		nvkm_mask(device, 0x12004c, 0x2, 0x2);
++		return -EIO;
++	}
++	return 0;
++}
++
++/* the next power-up brings the priv ring up again (fail-safe after a failed re-init) */
++void
++nvkm_device_tegra_ring_reinit(struct nvkm_device *device)
++{
++	if (device->func->tegra)
++		device->func->tegra(device)->ring_cold = true;
++}
++
++/*
++ * Stage B power-off of an idle GPU whose state nouveau has saved (runtime suspend), in the
++ * order of TRM 5.6.6.1 (procedure summary) and 5.5.1.1 / Figure 10:
++ *  - its L2 cleaned and invalidated (write-back, and it loses its contents with the rail;
++ *    nvgpu gk20a_mm_suspend() does the same),
++ *  - MC client flushed and blocked: MC_CLIENT_HOTRESET_CTRL_1.GPU_FLUSH_ENABLE, waiting for
++ *    MC_CLIENT_HOTRESET_STATUS_1.GPU_HOTRESET_STATUS (TRM 16.7.1.98/16.7.1.99), through the
++ *    MC reset controller,
++ *  - clamps on (PMC GPU_RG_CNTRL.RAIL_CLAMP, TRM 9.2.180) before the reset,
++ *  - reset (CAR RST_DEVICES_X.SWR_GPU_RST, TRM 5.7.89), clocks off (CLK_OUT_ENB_X.CLK_ENB_GPU,
++ *    TRM 5.7.86),
++ *  - rail off (nvkm_device_tegra_rail_off(): soctherm sensor hold, vdd_gpu released).
++ * Always leaves the GPU gated. Return: 0 with the rail off, else the reason it stays on.
++ */
++int
++nvkm_device_tegra_power_off(struct nvkm_device *device)
++{
++	struct nvkm_device_tegra *tdev;
++	int ret;
++
++	if (!device->func->tegra)
++		return -ENODEV;
++	tdev = device->func->tegra(device);
++	if (!tdev->clks_on)
++		return -EBUSY;
++	if (!tdev->vdd || !tdev->vdd_on || tdev->pdev->dev.pm_domain) {
++		nvkm_device_tegra_railgate(device, true);
++		return -ENODEV;
++	}
++
++	tdev->boot0 = nvkm_rd32(device, 0x000000);
++
++	if (device->ltc) {
++		nvkm_ltc_flush(device->ltc);
++		nvkm_ltc_invalidate(device->ltc);
++	}
++
++	if (tdev->mc_rst) {
++		ret = reset_control_assert(tdev->mc_rst);
++		if (ret)
++			dev_warn(&tdev->pdev->dev, "GPU MC client flush: %d\n", ret);
++		else
++			tdev->mc_blocked = true;
++		udelay(10);
++	}
++
++	tegra_pmc_powergate_clamp(tdev->pmc, TEGRA_POWERGATE_3D);
++	udelay(10);
++	reset_control_assert(tdev->rst);
++	udelay(10);
++	nvkm_device_tegra_clocks_off(tdev);
++
++	ret = nvkm_device_tegra_rail_off(device);
++	if (ret == 0)
++		tdev->ring_cold = true;
++	return ret > 0 ? -EBUSY : ret;
++}
++
+ int
+ nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
+ {
+@@ -410,6 +592,13 @@ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		goto free;
+ 	}
+ 
++	/* optional: the GPU's MC client hot reset (flush/block around a rail power-off) */
++	tdev->mc_rst = devm_reset_control_get_optional_exclusive(&pdev->dev, "mc");
++	if (IS_ERR(tdev->mc_rst)) {
++		dev_warn(&pdev->dev, "no MC client reset: %ld\n", PTR_ERR(tdev->mc_rst));
++		tdev->mc_rst = NULL;
++	}
++
+ 	tdev->clk = devm_clk_get(&pdev->dev, "gpu");
+ 	if (IS_ERR(tdev->clk)) {
+ 		ret = PTR_ERR(tdev->clk);
+@@ -498,6 +687,17 @@ nvkm_device_tegra_rail_is_off(struct nvkm_device *device)
+ 	return false;
+ }
+ 
++int
++nvkm_device_tegra_power_off(struct nvkm_device *device)
++{
++	return -ENOSYS;
++}
++
++void
++nvkm_device_tegra_ring_reinit(struct nvkm_device *device)
++{
++}
++
+ int
+ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		      struct platform_device *pdev,
+-- 
+2.34.1
+

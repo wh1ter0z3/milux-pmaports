@@ -1,0 +1,105 @@
+From 8a69958070de631945efaa22a6654b5f91866a6c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 25 Dec 2026 06:08:06 +0000
+Subject: [PATCH 270/272] soc/tegra: pmc: verify the thermal reset command, fix
+ its checksum carry
+
+After a THERMTRIP the PMC resets the chip (SENSOR_CTRL.ENABLE_RST, TRM 9.2.109) and
+the boot ROM sends the I2C command held in SCRATCH54/55 to the PMIC (TRM 9.2.149,
+9.2.150); on the Mi Pad 1 that clears DEV_ON of the TPS65913 and the tablet powers
+off. Nothing checked that the command reached the scratch registers.
+
+Read SCRATCH54/55 back after writing them and report a mismatch, and report
+whether ENABLE_RST is really set before claiming "emergency thermal reset enabled";
+the message now also shows the command. BLOCK_SCRATCH_WRITE (bit 2) is set by the
+PMC on a sensor reset and must be reset by software (TRM 9.2.109); the driver writes
+it as 1, which resets it (the Mi Pad 1 reads SENSOR_CTRL 0x2 afterwards), so that
+write stays and is documented.
+
+The checksum makes the bytes of the command add up to 0 mod 256. For a sum that is
+already 0 the old code produced 0x100, whose carry landed in bit 24 (the pinmux
+field). Mask the result to a byte. The Mi Pad 1 command (sum 0x98, checksum 0x68,
+SCRATCH55 0xa0680058 as read on r215) is not affected.
+
+Reference: SmokeMainline patches/pmc-thermtrip/0001-soc-tegra124-verify-thermal-command.patch,
+patches/pmc-thermtrip-checksum/0001-soc-tegra-mask-thermal-checksum.patch (arttttt)
+---
+ drivers/soc/tegra/pmc.c | 32 ++++++++++++++++++++++++++++----
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/tegra/pmc.c b/drivers/soc/tegra/pmc.c
+index 42eacca1f..de86f9cf2 100644
+--- a/drivers/soc/tegra/pmc.c
++++ b/drivers/soc/tegra/pmc.c
+@@ -2342,7 +2342,7 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ 	u32 pmu_addr, ctrl_id, reg_addr, reg_data, pinmux;
+ 	struct device *dev = pmc->dev;
+ 	struct device_node *np;
+-	u32 value, checksum;
++	u32 value, checksum, s54, s55, ctrl;
+ 
+ 	if (!pmc->soc->has_tsense_reset)
+ 		return;
+@@ -2376,6 +2376,11 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ 	if (of_property_read_u32(np, "nvidia,pinmux-id", &pinmux))
+ 		pinmux = 0;
+ 
++	/*
++	 * BLOCK_SCRATCH_WRITE (bit 2) is set by the PMC on a sensor reset and must be reset by
++	 * software before the scratch registers take writes (TRM 9.2.109). Writing it as 1
++	 * resets it: on Tegra124 it reads back 0 afterwards.
++	 */
+ 	value = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
+ 	value |= PMC_SENSOR_CTRL_SCRATCH_WRITE;
+ 	tegra_pmc_writel(pmc, value, PMC_SENSOR_CTRL);
+@@ -2383,6 +2388,7 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ 	value = (reg_data << PMC_SCRATCH54_DATA_SHIFT) |
+ 		(reg_addr << PMC_SCRATCH54_ADDR_SHIFT);
+ 	tegra_pmc_writel(pmc, value, PMC_SCRATCH54);
++	s54 = value;
+ 
+ 	value = PMC_SCRATCH55_RESET_TEGRA;
+ 	value |= ctrl_id << PMC_SCRATCH55_CNTRL_ID_SHIFT;
+@@ -2395,18 +2401,36 @@ static void tegra_pmc_init_tsense_reset(struct tegra_pmc *pmc)
+ 	 */
+ 	checksum = reg_addr + reg_data + (value & 0xff) + ((value >> 8) & 0xff)
+ 		+ ((value >> 24) & 0xff);
+-	checksum &= 0xff;
+-	checksum = 0x100 - checksum;
++	/* the bytes must add up to 0 mod 256; a sum of 0 needs a checksum of 0, not 0x100 */
++	checksum = (0x100 - (checksum & 0xff)) & 0xff;
+ 
+ 	value |= checksum << PMC_SCRATCH55_CHECKSUM_SHIFT;
+ 
+ 	tegra_pmc_writel(pmc, value, PMC_SCRATCH55);
++	s55 = value;
++
++	/*
++	 * The boot ROM sends this command to the PMIC after a THERMTRIP (TRM 9.2.149/150):
++	 * check that it landed before arming the reset, so a blocked write is reported
++	 * instead of silently leaving a stale or empty command.
++	 */
++	if (tegra_pmc_readl(pmc, PMC_SCRATCH54) != s54 ||
++	    tegra_pmc_readl(pmc, PMC_SCRATCH55) != s55)
++		dev_err(dev, "thermal reset command did not stick: SCRATCH54 %#x (want %#x), SCRATCH55 %#x (want %#x), SENSOR_CTRL %#x\n",
++			tegra_pmc_readl(pmc, PMC_SCRATCH54), s54,
++			tegra_pmc_readl(pmc, PMC_SCRATCH55), s55,
++			tegra_pmc_readl(pmc, PMC_SENSOR_CTRL));
+ 
+ 	value = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
+ 	value |= PMC_SENSOR_CTRL_ENABLE_RST;
+ 	tegra_pmc_writel(pmc, value, PMC_SENSOR_CTRL);
++	ctrl = tegra_pmc_readl(pmc, PMC_SENSOR_CTRL);
+ 
+-	dev_info(pmc->dev, "emergency thermal reset enabled\n");
++	if (ctrl & PMC_SENSOR_CTRL_ENABLE_RST)
++		dev_info(pmc->dev, "emergency thermal reset enabled (I2C%u dev %#x reg %#x <- %#x, SENSOR_CTRL %#x)\n",
++			 ctrl_id + 1, pmu_addr, reg_addr, reg_data, ctrl);
++	else
++		dev_err(pmc->dev, "emergency thermal reset not armed: SENSOR_CTRL %#x\n", ctrl);
+ 
+ out:
+ 	of_node_put(np);
+-- 
+2.34.1
+

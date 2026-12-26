@@ -1,0 +1,59 @@
+From e02ab6b63473c8ba25ce04688a0d83c63b1ac235 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 25 Dec 2026 16:34:28 +0000
+Subject: [PATCH 272/272] ARM: tegra: mocha: poll the DRAM refresh rate from 60
+ C on the memory sensor
+
+Make the EMC a cooling device and map it to an active trip of mem-thermal at
+60 C (5 C hysteresis): from there tegra124-emc reads the LPDDR3 MR4 twice a second
+and shortens the refresh interval when the DRAM asks for it (2x/4x above 85 C,
+JEDEC). The SoC memory sensor is not the DRAM; under a CPU+GPU load the DRAM asked
+for 2x with this sensor at 76 C (reference measurement), so the trip leaves a wide
+margin. The tablet idles at about 54 C on the charger.
+
+Reference: SmokeMainline patches/emc-hot-refresh/0004-arm-dts-tegra124-mocha-hot-refresh.patch (arttttt)
+---
+ .../boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 27 +++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 15b2264f5..10ddc967b 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -3473,6 +3473,33 @@ map-gpu-balanced {
+ 	};
+ };
+ 
++/*
++ * LPDDR3 needs 2x/4x refresh above 85 C (JEDEC MR4). The DRAM reports what it needs in MR4; from
++ * 60 C on the SoC memory sensor the EMC reads MR4 twice a second and shortens the refresh interval as
++ * asked (tegra124-emc hot_refresh). The SoC sensor is not the DRAM: a CPU+GPU load made the DRAM ask
++ * for 2x with this sensor at 76 C (reference measurement), hence the margin.
++ */
++&emc {
++	#cooling-cells = <2>;
++};
++
++&{/thermal-zones/mem-thermal} {
++	trips {
++		mem_warm_trip: mem-warm {
++			temperature = <60000>;
++			hysteresis = <5000>;
++			type = "active";
++		};
++	};
++
++	cooling-maps {
++		map-dram-refresh {
++			trip = <&mem_warm_trip>;
++			cooling-device = <&emc 1 1>;
++		};
++	};
++};
++
+ &gpio {
+ 	/*
+ 	 * Audio lines the stock kernel drives at boot (Xiaomi gpio tables, P2B schematic): the TFA9890 amplifiers'
+-- 
+2.34.1
+

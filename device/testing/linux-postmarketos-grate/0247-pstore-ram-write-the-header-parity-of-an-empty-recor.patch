@@ -1,0 +1,88 @@
+From 63527bf5cbb76615f544001c7edfb907dc8e1f2c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 16:52:45 +0000
+Subject: [PATCH 247/248] pstore/ram: write the header parity of an empty
+ record instead of warning forever
+
+On the Xiaomi Mi Pad 1 every boot logs "ramoops: uncorrectable error in
+header" nine times since ECC was added to its ramoops region (same
+address, same 128 KiB records as before). Crash capture works.
+
+The records were left empty, with a valid signature, by the layout
+without ECC, so they have no header parity. persistent_ram_init_ecc()
+reports the header as uncorrectable, persistent_ram_post_init() then
+finds a valid, empty buffer and returns without zapping it, so the
+parity is never written and the message comes back on every boot until
+the record happens to be used for an oops. Here that is nine of the ten
+dmesg records; the one that held a panic record since is fine, and the
+console and pmsg zones moved, got zapped and are fine as well.
+
+For an empty record there is nothing to lose: write the header parity.
+Report the uncorrectable header only where it can matter, for a record
+with data; a record without a valid signature is reset anyway.
+---
+ fs/pstore/ram_core.c     | 18 +++++++++++++++++-
+ fs/pstore/ram_internal.h |  1 +
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/fs/pstore/ram_core.c b/fs/pstore/ram_core.c
+index b4ec8009b..e0c59ec64 100644
+--- a/fs/pstore/ram_core.c
++++ b/fs/pstore/ram_core.c
+@@ -237,6 +237,7 @@ static int persistent_ram_init_ecc(struct persistent_ram_zone *prz,
+ 
+ 	prz->corrected_bytes = 0;
+ 	prz->bad_blocks = 0;
++	prz->bad_header = false;
+ 
+ 	numerr = persistent_ram_decode_rs8(prz, buffer, sizeof(*buffer),
+ 					   prz->par_header);
+@@ -244,7 +245,8 @@ static int persistent_ram_init_ecc(struct persistent_ram_zone *prz,
+ 		pr_info("error in header, %d\n", numerr);
+ 		prz->corrected_bytes += numerr;
+ 	} else if (numerr < 0) {
+-		pr_info_ratelimited("uncorrectable error in header\n");
++		/* reported by persistent_ram_post_init() if it matters */
++		prz->bad_header = true;
+ 		prz->bad_blocks++;
+ 	}
+ 
+@@ -540,9 +542,23 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
+ 	if (prz->buffer->sig == sig) {
+ 		if (buffer_size(prz) == 0 && buffer_start(prz) == 0) {
+ 			pr_debug("found existing empty buffer\n");
++			/*
++			 * An empty record whose header parity does not match,
++			 * e.g. one left by a layout without ECC: nothing to
++			 * lose, write the parity instead of complaining about
++			 * it on every boot (an empty record is never zapped).
++			 */
++			if (prz->bad_header) {
++				prz->bad_header = false;
++				prz->bad_blocks = 0;
++				persistent_ram_update_header_ecc(prz);
++			}
+ 			return 0;
+ 		}
+ 
++		if (prz->bad_header)
++			pr_info_ratelimited("uncorrectable error in header\n");
++
+ 		if (buffer_size(prz) > prz->buffer_size ||
+ 		    buffer_start(prz) > buffer_size(prz)) {
+ 			pr_info("found existing invalid buffer, size %zu, start %zu\n",
+diff --git a/fs/pstore/ram_internal.h b/fs/pstore/ram_internal.h
+index 5f6946983..3114a99f5 100644
+--- a/fs/pstore/ram_internal.h
++++ b/fs/pstore/ram_internal.h
+@@ -73,6 +73,7 @@ struct persistent_ram_zone {
+ 	struct rs_control *rs_decoder;
+ 	int corrected_bytes;
+ 	int bad_blocks;
++	bool bad_header;
+ 	struct persistent_ram_ecc_info ecc_info;
+ 
+ 	char *old_log;
+-- 
+2.34.1
+

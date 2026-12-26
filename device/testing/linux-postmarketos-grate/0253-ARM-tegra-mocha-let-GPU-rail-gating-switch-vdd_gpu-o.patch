@@ -1,0 +1,64 @@
+From 3bcdf15e3aff6ec5eb3321add35491ab79894e1d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 18:17:27 +0000
+Subject: [PATCH 253/253] ARM: tegra: mocha: let GPU rail gating switch vdd_gpu
+ off
+
+vdd_gpu (Palmas SMPS45) was regulator-always-on since GK20A was first
+enabled (series 0001), so rail gating could never switch it off; the
+stock kernel leaves SMPS45 off while the GPU idles (SMPS45_CTRL 0x10,
+regulator "vdd-gpu disabled", DT not always-on). Nothing else is
+supplied by SMPS45; LDO8 (vdd_rtc) tracks it in hardware, which the
+Palmas driver now handles before SMPS45 goes off.
+
+- smps45: regulator-boot-on instead of regulator-always-on, and an
+  enable ramp of 1000 us (SMPS45 slews at 2.5 mV/us at worst: 0 ->
+  1.4 V in 560 us; to be checked on a scope).
+- soctherm: vdd-gpu-supply. soctherm enables the rail at probe and
+  holds the GPU tsensor while the rail is off. Its vote keeps the rail
+  on as before in every boot (also without nouveau, and the regulator
+  core does not switch it off as unused 30 s after boot); nouveau holds
+  its own vote while the GPU runs.
+
+The rail only goes off with nouveau.tegra_railgate >= 1, power/control
+= auto and nouveau.tegra_railgate_vdd >= 1 at run time.
+---
+ .../arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 4cbf58d49..a678bbec2 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1732,8 +1732,16 @@ vdd_gpu: smps45 {
+ 						regulator-name = "vdd_gpu";
+ 						regulator-min-microvolt = <700000>;
+ 						regulator-max-microvolt = <1400000>;
+-						/* nouveau hangs on its first register access if the rail drops (seen on Shield Tablet) */
+-						regulator-always-on;
++						/*
++						 * Not always-on, so GPU rail gating can switch it off (stock does). soctherm
++						 * (vdd-gpu-supply) and nouveau each hold it enabled, so it stays on unless
++						 * nouveau.tegra_railgate_vdd asks for it to go off while the GPU is gated;
++						 * nouveau hangs on a register access if the rail drops under a running GPU.
++						 * boot-on: it is on from the bootloader and enabled at registration.
++						 */
++						regulator-boot-on;
++						/* SMPS45 slew at worst 2.5 mV/us: 0 -> 1.4 V in 560 us (VERIFY on a scope) */
++						regulator-enable-ramp-delay = <1000>;
+ 					};
+ 
+ 					vddio_ddr: smps6 {
+@@ -3204,6 +3212,9 @@ vdd_1v8_sensors: regulator-sensors {
+ 	};
+ 
+ 	thermal-sensor@700e2000 {
++		/* the GPU tsensor sits in vdd_gpu: soctherm keeps the rail on and holds it for rail gating */
++		vdd-gpu-supply = <&vdd_gpu>;
++
+ 		throttle-cfgs {
+ 			/*
+ 			 * U903 (NCS2202 comparator) pulls DROOP_ALERT (KB_ROW15, SOC_THERM_OC1) low as soon as VDD_SYS
+-- 
+2.34.1
+

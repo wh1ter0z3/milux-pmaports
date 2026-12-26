@@ -1,0 +1,53 @@
+From 3ccd11290578ff95020dd02a9abcffe0fc0d3a18 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 25 Dec 2026 06:07:19 +0000
+Subject: [PATCH 268/272] thermal: tegra: tegra124-soctherm: hotspot offsets
+ count in half degrees
+
+When every sensor of the CPU or GPU group is stopped, SOC_THERM reports that group
+as PLLX plus the hotspot offset of SOC_THERM_TSENSOR_HOTSPOT_OFF (TRM 37.4.81; the
+TRM gives no unit). The driver writes 10 (CPU) and 5 (GPU), meant as degrees.
+
+Read on the Mi Pad 1 (r215, GPU rail gated, so its sensor stopped by the 0250 hold):
+HOTSPOT_OFF 0x000a0500, PLLX 45.0 C (TEMP2 0x2d00), GPU group 47.5 C (TEMP1 low half
+0x2f80): PLLX + 2.5 C for an offset of 5. The field counts in 0.5 C, so a stopped
+group was reported 5 C (CPU) or 2.5 C (GPU) cooler than intended, and its thermal
+shutdown would have come that much later. Write 20 and 10.
+
+On MiLux nothing stops all four CPU sensors, and the GPU group's thermtrip and
+throttle levels are masked while its sensor is held, so this changes no live
+protection today; it makes the fallback match its intent. Tegra114/132/210 likely
+use the same unit but are not checked here.
+
+Reference: SmokeMainline patches/soctherm-hotspot/0001-thermal-tegra124-hotspot-offset-unit.patch (arttttt)
+---
+ drivers/thermal/tegra/tegra124-soctherm.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/thermal/tegra/tegra124-soctherm.c b/drivers/thermal/tegra/tegra124-soctherm.c
+index d86acff1b..017d84efd 100644
+--- a/drivers/thermal/tegra/tegra124-soctherm.c
++++ b/drivers/thermal/tegra/tegra124-soctherm.c
+@@ -51,7 +51,8 @@ static const struct tegra_tsensor_group tegra124_tsensor_group_cpu = {
+ 	.pdiv = 8,
+ 	.pdiv_ate = 8,
+ 	.pdiv_mask = SENSOR_PDIV_CPU_MASK,
+-	.pllx_hotspot_diff = 10,
++	/* SENSOR_HOTSPOT_OFF counts in 0.5 C: 10 C (measured on the Mi Pad 1) */
++	.pllx_hotspot_diff = 20,
+ 	.pllx_hotspot_mask = SENSOR_HOTSPOT_CPU_MASK,
+ 	.thermtrip_any_en_mask = TEGRA124_THERMTRIP_ANY_EN_MASK,
+ 	.thermtrip_enable_mask = TEGRA124_THERMTRIP_CPU_EN_MASK,
+@@ -70,7 +71,8 @@ static const struct tegra_tsensor_group tegra124_tsensor_group_gpu = {
+ 	.pdiv = 8,
+ 	.pdiv_ate = 8,
+ 	.pdiv_mask = SENSOR_PDIV_GPU_MASK,
+-	.pllx_hotspot_diff = 5,
++	/* 5 C, in 0.5 C units */
++	.pllx_hotspot_diff = 10,
+ 	.pllx_hotspot_mask = SENSOR_HOTSPOT_GPU_MASK,
+ 	.thermtrip_any_en_mask = TEGRA124_THERMTRIP_ANY_EN_MASK,
+ 	.thermtrip_enable_mask = TEGRA124_THERMTRIP_GPU_EN_MASK,
+-- 
+2.34.1
+

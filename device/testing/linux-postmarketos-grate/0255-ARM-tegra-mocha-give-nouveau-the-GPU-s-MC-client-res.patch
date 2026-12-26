@@ -1,0 +1,32 @@
+From 7eac1ce0af9f67f29e12790e91505467c7d49bb4 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 18:55:49 +0000
+Subject: [PATCH 255/255] ARM: tegra: mocha: give nouveau the GPU's MC client
+ reset
+
+The GPU's MC client hot reset (MC_CLIENT_HOTRESET_CTRL_1.GPU_FLUSH_ENABLE,
+TRM 16.7.1.98, already in the Tegra124 MC reset table as
+TEGRA124_MC_RESET_GPU) lets nouveau flush and block the client before
+vdd_gpu goes off and enable it again after power-up, as TRM 5.6.6.1
+asks for power-gated domains. Only used by stage B rail gating.
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index a678bbec2..6b6401b08 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -312,6 +312,9 @@ gpu: gpu@57000000 {
+ 		status = "okay";
+ 		vdd-supply = <&vdd_gpu>;
+ 		#cooling-cells = <2>;
++		/* the MC client hot reset flushes and blocks the GPU around a rail power-off (TRM 5.6.6.1) */
++		resets = <&tegra_car 184>, <&mc TEGRA124_MC_RESET_GPU>;
++		reset-names = "gpu", "mc";
+ 	};
+ 
+ 	clock@60006000 {
+-- 
+2.34.1
+

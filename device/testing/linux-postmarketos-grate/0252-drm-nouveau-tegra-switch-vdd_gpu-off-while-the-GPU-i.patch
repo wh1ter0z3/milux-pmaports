@@ -1,0 +1,404 @@
+From 79d4134f27fc31d7ed143302a24cbc858a31bcf5 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 18:16:46 +0000
+Subject: [PATCH 252/253] drm/nouveau: tegra: switch vdd_gpu off while the GPU
+ is rail-gated (opt-in)
+
+Stage A of GK20A rail gating (tegra_railgate=1, power/control = auto)
+gates the GPU after 2 s idle (reset, PMC clamp, clocks off), but saves
+nothing on the Mi Pad 1 (611 vs 623 mW) because vdd_gpu stays on. The
+stock kernel switches SMPS45 off while the GPU idles.
+
+New runtime parameter nouveau.tegra_railgate_vdd (0644, default 0):
+0 = stage A unchanged; 1 = also release vdd_gpu while gated, but power
+the GPU up again in .prepare before a system suspend, so suspend/LP0
+runs the path it runs today; 2 = keep the rail off through suspend/LP0
+too. nouveau.tegra_rail_cycles (0444) counts rail power-offs.
+
+Power-off after the stage A gating: soctherm holds the GPU tsensor
+(tegra_soctherm_gpu_hold(), it sits in the GPU rail) and drops its own
+vote on vdd_gpu, then nouveau releases its enable. If soctherm cannot
+hold the sensor, the rail stays on. If another vote keeps the rail up
+(an old DTB with regulator-always-on), the hold is released at once.
+Power-up keeps the existing order: rail on (the regulator core waits
+the enable ramp from the DT), gpu/ref/pwr clocks, reset asserted,
+clamps removed, reset released, then the sensor is released; nouveau
+re-initialises every engine as after the stage A reset.
+
+nouveau's own vdd_gpu enable is now tracked: gating without the rail
+(stage A, the default LP0 state save) no longer drops and re-takes it.
+That was a no-op on an always-on regulator; without always-on it would
+switch the rail off on every LP0 and every stage A gating. Clocks are
+tracked too, so a teardown of a gated GPU does not disable them twice.
+The LP0 rail path (tegra_lp0_railgate, off by default) uses the same
+refcounted release instead of regulator_force_disable().
+
+Reference: NVIDIA nvgpu (L4T 3.10) gk20a_tegra_railgate() and
+gk20a_tegra_unrailgate() for the power-off/on order.
+---
+ .../gpu/drm/nouveau/include/nvkm/core/tegra.h |   6 +-
+ drivers/gpu/drm/nouveau/nouveau_drm.c         |  43 +++++-
+ drivers/gpu/drm/nouveau/nouveau_drv.h         |   1 +
+ drivers/gpu/drm/nouveau/nouveau_platform.c    |  22 ++-
+ .../drm/nouveau/nvkm/engine/device/tegra.c    | 134 +++++++++++++++---
+ 5 files changed, 183 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index 7805e422c..4ccef8c56 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -17,6 +17,9 @@ struct nvkm_device_tegra {
+ 	struct clk *clk_pwr;
+ 
+ 	struct regulator *vdd;
++	bool vdd_on;		/* our enable of vdd held */
++	bool clks_on;		/* gpu, ref and pwr clocks enabled by power_up */
++	bool rail_off;		/* vdd released for rail gating, soctherm GPU sensor held */
+ 
+ 	struct tegra_pmc *pmc;
+ 
+@@ -53,7 +56,8 @@ struct nvkm_device_tegra_func {
+ };
+ 
+ int nvkm_device_tegra_railgate(struct nvkm_device *, bool gate);
+-void nvkm_device_tegra_rail_off(struct nvkm_device *);
++int nvkm_device_tegra_rail_off(struct nvkm_device *);
++bool nvkm_device_tegra_rail_is_off(struct nvkm_device *);
+ int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
+ 			  struct platform_device *,
+ 			  const char *cfg, const char *dbg,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 77ec4446b..19eead29b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -130,6 +130,28 @@ static int nouveau_tegra_railgate_ms = 2000;
+ module_param_named(tegra_railgate_ms, nouveau_tegra_railgate_ms, int, 0400);
+ MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms, default 2000)");
+ 
++/*
++ * Stage B: also switch vdd_gpu off while the GPU is gated (runtime, read at each gating;
++ * needs tegra_railgate >= 1 and a DT where only nouveau and soctherm hold vdd_gpu).
++ *
++ * 0 (default): vdd_gpu stays on while gated (stage A).
++ * 1: vdd_gpu off while gated; a system suspend first powers the GPU up again (runtime
++ *    resume in .prepare), so suspend/LP0 runs exactly the path it runs with 0.
++ * 2: vdd_gpu off while gated, and kept off through suspend/LP0 (stock behaviour).
++ */
++static int nouveau_tegra_railgate_vdd;
++module_param_named(tegra_railgate_vdd, nouveau_tegra_railgate_vdd, int, 0644);
++MODULE_PARM_DESC(tegra_railgate_vdd, "Tegra GPU: vdd_gpu off while rail-gated (0 no, 1 yes but on for suspend, 2 also through suspend)");
++static unsigned int nouveau_tegra_rail_cycles;
++module_param_named(tegra_rail_cycles, nouveau_tegra_rail_cycles, uint, 0444);
++MODULE_PARM_DESC(tegra_rail_cycles, "Tegra GPU: times vdd_gpu was switched off by rail gating");
++
++int
++nouveau_platform_railgate_vdd(void)
++{
++	return READ_ONCE(nouveau_tegra_railgate_vdd);
++}
++
+ static bool
+ nouveau_platform_runpm(struct device *dev)
+ {
+@@ -1303,10 +1325,29 @@ nouveau_platform_lp0_resume(struct nouveau_drm *drm)
+ int
+ nouveau_platform_runtime_suspend(struct nouveau_drm *drm)
+ {
++	static bool told_off, told_on;
++	int ret;
++
+ 	if (!nouveau_platform_runpm(drm->dev->dev))
+ 		return -EBUSY;
+ 
+-	return nouveau_platform_railgate_suspend(drm);
++	ret = nouveau_platform_railgate_suspend(drm);
++	if (ret || nouveau_platform_railgate_vdd() <= 0)
++		return ret;
++
++	/* stage B: the GPU is gated (reset, clamped, clocks off); now the rail */
++	ret = nvkm_device_tegra_rail_off(drm->nvkm);
++	if (ret == 0) {
++		nouveau_tegra_rail_cycles++;
++		if (!told_off) {
++			told_off = true;
++			NV_INFO(drm, "rail gating: vdd_gpu off while gated\n");
++		}
++	} else if (!told_on) {
++		told_on = true;
++		NV_WARN(drm, "rail gating: vdd_gpu stays on while gated (%d)\n", ret);
++	}
++	return 0;
+ }
+ 
+ /* save the GPU state and rail-gate it, with or without nouveau.tegra_railgate (LP0 uses it too) */
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 63f3424c8..e57ce8a7b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -336,6 +336,7 @@ bool nouveau_pmops_runtime(void);
+ #include <nvkm/core/tegra.h>
+ 
+ int nouveau_platform_runtime_suspend(struct nouveau_drm *);
++int nouveau_platform_railgate_vdd(void);
+ int nouveau_platform_runtime_resume(struct nouveau_drm *);
+ int nouveau_platform_railgate_suspend(struct nouveau_drm *);
+ int nouveau_platform_lp0_suspend(struct nouveau_drm *);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_platform.c b/drivers/gpu/drm/nouveau/nouveau_platform.c
+index 85dbf5347..1f3a145c7 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_platform.c
++++ b/drivers/gpu/drm/nouveau/nouveau_platform.c
+@@ -110,9 +110,26 @@ static int __maybe_unused nouveau_platform_suspend(struct device *dev)
+ 		gk20a_devfreq_resume(dev);
+ 		return 0;
+ 	}
+-	nvkm_device_tegra_rail_off(drm->nvkm);
++	ret = nvkm_device_tegra_rail_off(drm->nvkm);
+ 	nouveau_platform_lp0_gated = true;
+-	dev_info(dev, "LP0: GPU rail-gated and clamped\n");
++	dev_info(dev, "LP0: GPU rail-gated and clamped, vdd_gpu %s (%d)\n",
++		 ret ? "on" : "off", ret);
++	return 0;
++}
++
++/*
++ * nouveau.tegra_railgate_vdd=1: a GPU gated with vdd_gpu off is powered up again before a
++ * system suspend, so suspend and LP0 take the same path as with the rail on (the runtime PM
++ * core holds a reference from here to complete, so it is not gated again meanwhile).
++ */
++static int nouveau_platform_prepare(struct device *dev)
++{
++	struct nouveau_drm *drm = dev_get_drvdata(dev);
++
++	if (drm && nouveau_platform_rail_gated(dev) &&
++	    nvkm_device_tegra_rail_is_off(drm->nvkm) &&
++	    nouveau_platform_railgate_vdd() < 2)
++		pm_runtime_resume(dev);
+ 	return 0;
+ }
+ 
+@@ -171,6 +188,7 @@ static int nouveau_platform_rpm_resume(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops nouveau_pm_ops = {
++	.prepare = nouveau_platform_prepare,
+ 	SET_SYSTEM_SLEEP_PM_OPS(nouveau_platform_suspend, nouveau_platform_resume)
+ 	SET_RUNTIME_PM_OPS(nouveau_platform_rpm_suspend, nouveau_platform_rpm_resume, NULL)
+ };
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index 1f0d5d481..ce866ab20 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -23,6 +23,8 @@
+ #ifdef CONFIG_NOUVEAU_PLATFORM_DRIVER
+ #include "priv.h"
+ 
++#include <soc/tegra/soctherm.h>
++
+ #if IS_ENABLED(CONFIG_ARM_DMA_USE_IOMMU)
+ #include <asm/dma-iommu.h>
+ #endif
+@@ -30,12 +32,20 @@
+ static int
+ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ {
++	bool vdd_enabled = false;
+ 	int ret;
+ 
+-	if (tdev->vdd) {
++	/*
++	 * vdd_gpu is only enabled here at probe and after a rail power-off: rail gating
++	 * without it (stage A, LP0 state save) keeps our enable. The regulator core waits
++	 * the rail's enable ramp (regulator-enable-ramp-delay) before returning.
++	 */
++	if (tdev->vdd && !tdev->vdd_on) {
+ 		ret = regulator_enable(tdev->vdd);
+ 		if (ret)
+ 			goto err_power;
++		tdev->vdd_on = true;
++		vdd_enabled = true;
+ 	}
+ 
+ 	ret = clk_prepare_enable(tdev->clk);
+@@ -63,6 +73,15 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ 		reset_control_deassert(tdev->rst);
+ 		udelay(10);
+ 	}
++	tdev->clks_on = true;
++
++	if (tdev->rail_off) {
++		/* rail back and the partition running: let soctherm read the GPU sensor again */
++		tdev->rail_off = false;
++		ret = tegra_soctherm_gpu_hold(false);
++		if (ret)
++			dev_warn(&tdev->pdev->dev, "GPU sensor release: %d\n", ret);
++	}
+ 
+ 	return 0;
+ 
+@@ -73,26 +92,43 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ err_clk_ref:
+ 	clk_disable_unprepare(tdev->clk);
+ err_clk:
+-	if (tdev->vdd)
++	if (vdd_enabled) {
+ 		regulator_disable(tdev->vdd);
++		tdev->vdd_on = false;
++	}
+ err_power:
+ 	return ret;
+ }
+ 
+-static int
+-nvkm_device_tegra_power_down(struct nvkm_device_tegra *tdev)
++static void
++nvkm_device_tegra_clocks_off(struct nvkm_device_tegra *tdev)
+ {
+-	int ret;
+-
++	if (!tdev->clks_on)
++		return;
+ 	clk_disable_unprepare(tdev->clk_pwr);
+ 	clk_disable_unprepare(tdev->clk_ref);
+ 	clk_disable_unprepare(tdev->clk);
+ 	udelay(10);
++	tdev->clks_on = false;
++}
++
++/* teardown: clocks off, our vdd_gpu enable released (soctherm keeps the rail on) */
++static int
++nvkm_device_tegra_power_down(struct nvkm_device_tegra *tdev)
++{
++	int ret;
+ 
+-	if (tdev->vdd) {
++	nvkm_device_tegra_clocks_off(tdev);
++
++	if (tdev->vdd && tdev->vdd_on) {
+ 		ret = regulator_disable(tdev->vdd);
+ 		if (ret)
+ 			return ret;
++		tdev->vdd_on = false;
++	}
++	if (tdev->rail_off) {
++		tdev->rail_off = false;
++		tegra_soctherm_gpu_hold(false);
+ 	}
+ 
+ 	return 0;
+@@ -227,23 +263,75 @@ nvkm_device_tegra_irq(struct nvkm_device *device)
+ 
+ /*
+  * Rail gating (nouveau.tegra_railgate): with the GPU idle and its state saved by
+- * nouveau, hold it in reset, clamp its outputs, stop its clocks and release vdd_gpu
+- * (the rail only goes off if the regulator is not always-on); power_up undoes it.
+- */
+-/*
+- * After nvkm_device_tegra_railgate(gate): switch vdd_gpu off even if it is always-on (LP0 only);
+- * the next power-up enables it again.
++ * nouveau, nvkm_device_tegra_railgate(true) holds it in reset, clamps its outputs
++ * (PMC GPU_RG_CNTRL) and stops its clocks; vdd_gpu stays on. power_up undoes it.
++ *
++ * nvkm_device_tegra_rail_off() then also releases vdd_gpu (stage B, rail really off):
++ * soctherm first holds the GPU tsensor (it sits in the GPU rail) and drops its own
++ * enable of the rail, then ours goes. The next power_up enables the rail (the
++ * regulator core waits its enable ramp), runs the clocks, removes the clamps with
++ * the reset held, releases the reset, and lets soctherm read the sensor again;
++ * nouveau then re-initialises every engine as after the reset of stage A (FECS/GPCCS
++ * firmware reloaded by gr init, MMU and instmem set up again; nothing of GK20A's
++ * state survives a GPU reset either).
++ *
++ * Reference: NVIDIA nvgpu gk20a_tegra_railgate()/gk20a_tegra_unrailgate() (L4T 3.10)
++ * for the order: clamp the partition, assert the reset, stop the clocks, then the
++ * rail; on the way up rail, clocks, reset asserted, clamps removed, reset released.
++ * nvgpu also flushes the GPU memory client first; the GPU is idle here (nouveau
++ * suspended every engine), as for stage A, which runs without that flush.
++ *
++ * Return: 0 with the rail off; 1 if our enable was released but the rail stays on
++ * (another vote, e.g. regulator-always-on in an old DTB); negative if refused (no
++ * soctherm sensor hold, regulator error): the rail and our enable stay as they were.
+  */
+-void
++int
+ nvkm_device_tegra_rail_off(struct nvkm_device *device)
+ {
+ 	struct nvkm_device_tegra *tdev;
++	int ret;
+ 
+ 	if (!device->func->tegra)
+-		return;
++		return -ENODEV;
+ 	tdev = device->func->tegra(device);
+-	if (tdev->vdd && regulator_is_enabled(tdev->vdd) > 0)
+-		regulator_force_disable(tdev->vdd);
++	if (!tdev->vdd)
++		return -ENODEV;
++	if (!tdev->vdd_on)
++		return 0;		/* already released */
++	if (tdev->clks_on)
++		return -EBUSY;		/* not gated */
++
++	ret = tegra_soctherm_gpu_hold(true);
++	if (ret) {
++		if (ret != -ENODEV)
++			tegra_soctherm_gpu_hold(false);
++		return ret;
++	}
++
++	ret = regulator_disable(tdev->vdd);
++	if (ret) {
++		tegra_soctherm_gpu_hold(false);
++		return ret;
++	}
++	tdev->vdd_on = false;
++	tdev->rail_off = true;
++
++	if (regulator_is_enabled(tdev->vdd) > 0) {
++		/* still powered by someone else: the sensor is valid, no hold needed */
++		tdev->rail_off = false;
++		tegra_soctherm_gpu_hold(false);
++		return 1;
++	}
++
++	return 0;
++}
++
++bool
++nvkm_device_tegra_rail_is_off(struct nvkm_device *device)
++{
++	if (!device->func->tegra)
++		return false;
++	return device->func->tegra(device)->rail_off;
+ }
+ 
+ int
+@@ -265,7 +353,8 @@ nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
+ 		udelay(10);
+ 	}
+ 
+-	return nvkm_device_tegra_power_down(tdev);
++	nvkm_device_tegra_clocks_off(tdev);
++	return 0;
+ }
+ 
+ static void *
+@@ -397,9 +486,16 @@ nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
+ 	return -ENOSYS;
+ }
+ 
+-void
++int
+ nvkm_device_tegra_rail_off(struct nvkm_device *device)
+ {
++	return -ENOSYS;
++}
++
++bool
++nvkm_device_tegra_rail_is_off(struct nvkm_device *device)
++{
++	return false;
+ }
+ 
+ int
+-- 
+2.34.1
+

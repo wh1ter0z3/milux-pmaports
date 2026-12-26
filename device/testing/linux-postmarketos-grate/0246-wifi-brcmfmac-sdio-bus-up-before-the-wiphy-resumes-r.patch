@@ -1,0 +1,148 @@
+From bb91507e2cb205327cea2618879479d95e699bd5 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 16:52:16 +0000
+Subject: [PATCH 246/248] wifi: brcmfmac: sdio: bus up before the wiphy
+ resumes, recover a stuck WoWLAN
+
+On the Xiaomi Mi Pad 1 (BCM4354, SDIO, out-of-band host wake), a
+suspend with WoWLAN armed (magic packet + disconnect) and an RTC wake
+logged on resume:
+
+  brcmf_fil_cmd_data: bus is down. we have nothing to do.
+  brcmf_report_wowl_wakeind: Get wowl_wakeind failed, err = -5
+  brcmf_fil_cmd_data: bus is down. we have nothing to do.  (3 more)
+
+and afterwards every connection attempt failed with a 4-way handshake
+timeout (reason 15) although scans and association worked, for hours,
+until brcmfmac was reloaded.
+
+The keep-power path parks the data worker in brcmf_sdiod_try_freeze()
+with the device state set to DOWN, and only the worker sets it back to
+DATA once it runs again after brcmf_sdiod_freezer_off() released it.
+The wiphy's resume runs right after the SDIO function's, before the
+worker had a chance, so brcmf_cfg80211_resume() found the bus down and
+every command failed: wake reason, wowl_clear, the pattern clear and
+the power save mode. The firmware stayed in WoWLAN mode, where it
+keeps the host asleep and does not finish handshakes.
+
+Set the state to DATA in brcmf_sdiod_freezer_off() once the chip is
+awake, before releasing the threads. Without WoWLAN nothing changes
+but the moment the state flips (no command is sent on that resume).
+
+If the chip still does not wake, or wowl_clear fails anyway, the
+firmware state cannot be trusted: schedule the existing bus reset
+(remove, SDIO card reset, probe and firmware reload) instead of leaving
+Wi-Fi broken. brcmf_bus_recover() is brcmf_fw_crashed() without the
+memory dump. The resume path only does that with WoWLAN armed.
+---
+ .../broadcom/brcm80211/brcmfmac/bcmsdh.c      | 25 ++++++++++++++++---
+ .../broadcom/brcm80211/brcmfmac/bus.h         |  1 +
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    |  4 ++-
+ .../broadcom/brcm80211/brcmfmac/core.c        | 16 ++++++++++++
+ 4 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+index 71c2f99cd..e2668bc76 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+@@ -830,13 +830,30 @@ static int brcmf_sdiod_freezer_on(struct brcmf_sdio_dev *sdiodev)
+ 	return res;
+ }
+ 
+-static void brcmf_sdiod_freezer_off(struct brcmf_sdio_dev *sdiodev)
++static int brcmf_sdiod_freezer_off(struct brcmf_sdio_dev *sdiodev)
+ {
++	int err;
++
+ 	sdio_claim_host(sdiodev->func1);
+-	brcmf_sdio_sleep(sdiodev->bus, false);
++	err = brcmf_sdio_sleep(sdiodev->bus, false);
+ 	sdio_release_host(sdiodev->func1);
++
++	/*
++	 * The data worker parked in brcmf_sdiod_try_freeze() with the device
++	 * state set to DOWN and sets it back to DATA only when it runs again,
++	 * some time after the threads are released. The wiphy resume that
++	 * follows this one (WoWLAN wake reason, wowl_clear, power save mode)
++	 * then finds the bus down ("bus is down. we have nothing to do"), and
++	 * the firmware stays in its WoWLAN state: associations still work,
++	 * but every 4-way handshake times out. Mark the bus up first.
++	 */
++	if (!err && sdiodev->state == BRCMF_SDIOD_DOWN)
++		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DATA);
++
+ 	atomic_set(&sdiodev->freezer->freezing, 0);
+ 	complete_all(&sdiodev->freezer->resumed);
++
++	return err;
+ }
+ 
+ bool brcmf_sdiod_freezing(struct brcmf_sdio_dev *sdiodev)
+@@ -1247,7 +1264,9 @@ static int brcmf_ops_sdio_resume(struct device *dev)
+ 		if (sdiodev->wowl_enabled && sdiodev->settings->bus.sdio.oob_irq_supported)
+ 			disable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
+ 
+-		brcmf_sdiod_freezer_off(sdiodev);
++		if (brcmf_sdiod_freezer_off(sdiodev) && sdiodev->wowl_enabled)
++			brcmf_bus_recover(&sdiodev->func1->dev,
++					  "chip did not wake after suspend");
+ 	}
+ 
+ 	return ret;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+index 9371c1489..84ef09370 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -314,6 +314,7 @@ void brcmf_dev_reset(struct device *dev);
+ void brcmf_dev_coredump(struct device *dev);
+ /* Indication that firmware has halted or crashed */
+ void brcmf_fw_crashed(struct device *dev);
++void brcmf_bus_recover(struct device *dev, const char *why);
+ 
+ /* Configure the "global" bus state used by upper layers */
+ void brcmf_bus_change_state(struct brcmf_bus *bus, enum brcmf_bus_state state);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index a9bd16f58..c5465079b 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -4191,7 +4191,9 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
+ 
+ 	if (cfg->wowl.active) {
+ 		brcmf_report_wowl_wakeind(wiphy, ifp);
+-		brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0);
++		if (brcmf_fil_iovar_int_set(ifp, "wowl_clear", 0))
++			brcmf_bus_recover(cfg->pub->bus_if->dev,
++					  "firmware did not leave WoWLAN");
+ 		brcmf_config_wowl_pattern(ifp, "clr", NULL, 0, NULL, 0);
+ 		if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL_ARP_ND))
+ 			brcmf_configure_arp_nd_offload(ifp, true);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+index 92ec269f4..a4213f931 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -1182,6 +1182,22 @@ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
++/*
++ * Reset the bus and reload the firmware because its state cannot be trusted
++ * any more (e.g. it did not come out of WoWLAN after a suspend). Unlike
++ * brcmf_fw_crashed() no memory dump is taken: the firmware has not crashed.
++ */
++void brcmf_bus_recover(struct device *dev, const char *why)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++
++	if (!bus_if || !bus_if->drvr)
++		return;
++
++	bphy_err(bus_if->drvr, "%s, resetting the bus\n", why);
++	brcmf_bus_schedule_reset(bus_if);
++}
++
+ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
+ {
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-- 
+2.34.1
+

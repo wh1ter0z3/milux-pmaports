@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 12:30:00 +0530
+Subject: [PATCH] drm/panel: sharp-lq079l1sx01: add a 30 Hz mode for static
+ content
+
+A page of text does not need 60 frames a second. List a second mode,
+1536x2048 at 30 Hz, next to the preferred 60 Hz one, so that userspace
+can switch to it at run time (e.g. "swaymsg output DSI-1 mode
+1536x2048@30Hz" for a reading mode).
+
+The 30 Hz mode keeps the pixel clock (214.8 MHz), the line (1728 pixels)
+and the active area of the 60 Hz mode and only stretches the vertical
+front porch by one frame's worth of lines, 14 -> 2086 (vtotal 2072 ->
+4144). The DSI link rate and the D-PHY timings stay the same; the
+display controller scans the framebuffer out half as often. This is
+the timing the stock Android kernel runs the panel at when idle
+(DC_DISP_FRONT_PORCH vertical 2086 at the same 214.7 MHz pixel clock).
+
+Tested at run time on r208 with the same timings given to sway as a
+custom modeline: DC_DISP_FRONT_PORCH reads 0x08260088, vblank events
+come at 29.5-30 Hz, no DSI errors, and switching back to 60 Hz restores
+0x000e0088. Idle power with a static page, battery only: see the MiLux
+notes (reading mode).
+
+Reference: Artem Bambalov's (arttttt) mocha kernel (an idle refresh
+rate made by stretching the vertical front porch).
+---
+  drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c | 38 ++++++++++++++++++++++++-
+  1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+index 8c00fde1c..2979a4ded 100644
+--- a/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
++++ b/drivers/gpu/drm/panel/panel-sharp-lq079l1sx01.c
+@@ -119,10 +119,46 @@ static const struct drm_display_mode default_mode = {
+ 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+ };
+ 
++/*
++ * Half rate (30 Hz) for static content such as reading: the pixel clock,
++ * the line and the active area stay those of the 60 Hz mode; only the
++ * vertical front porch grows by one frame's worth of lines (14 + 2072),
++ * so every frame lasts two. The DSI link rate does not change, the
++ * display controller fetches the framebuffer half as often.
++ * Reference: Artem Bambalov's (arttttt) mocha kernel (stretched front
++ * porch for an idle refresh rate).
++ */
++static const struct drm_display_mode half_rate_mode = {
++	.clock = (1536 + 136 + 28 + 28) * (2048 + 14 + 8 + 2) * 60 / 1000,
++	.hdisplay = 1536,
++	.hsync_start = 1536 + 136,
++	.hsync_end = 1536 + 136 + 28,
++	.htotal = 1536 + 136 + 28 + 28,
++	.vdisplay = 2048,
++	.vsync_start = 2048 + 14 + 2072,
++	.vsync_end = 2048 + 14 + 2072 + 8,
++	.vtotal = 2048 + 14 + 2072 + 8 + 2,
++	.width_mm = 120,
++	.height_mm = 160,
++	.type = DRM_MODE_TYPE_DRIVER,
++};
++
+ static int sharp_panel_get_modes(struct drm_panel *panel,
+ 				 struct drm_connector *connector)
+ {
+-	return drm_connector_helper_get_modes_fixed(connector, &default_mode);
++	struct drm_display_mode *mode;
++	int count;
++
++	count = drm_connector_helper_get_modes_fixed(connector, &default_mode);
++
++	mode = drm_mode_duplicate(connector->dev, &half_rate_mode);
++	if (!mode)
++		return count;
++
++	drm_mode_set_name(mode);
++	drm_mode_probed_add(connector, mode);
++
++	return count + 1;
+ }
+ 
+ static const struct drm_panel_funcs sharp_panel_funcs = {
+-- 
+2.47.1
+

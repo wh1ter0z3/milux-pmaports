@@ -1,0 +1,180 @@
+From d9a1715beef9fe00c14c73b8d5dcfd3fbb80574c Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 11:59:17 +0530
+Subject: [PATCH 242/243] drm/nouveau: tegra: opt in to GPU rail gating at run
+ time, keep devfreq off a gated GPU
+
+nouveau.tegra_railgate=1 hung the Mi Pad 1 at boot on r159 (two
+self-restarts by the 30 s hardware watchdog, nothing in pstore). Two
+causes are visible in the code of that time:
+
+- The runtime resume re-ran gk20a_clk_init(), which registered devfreq
+  and its OPP table a second time and failed; 0179 fixed that for LP0,
+  and the runtime path goes through the same init.
+- devfreq still reaches the hardware of a suspended GPU:
+  devfreq_suspend_device() only stops the monitor. A thermal cooling
+  state change (the GPU is a cooling device of three thermal zones) runs
+  update_devfreq() through PM QoS, which calls get_dev_status() (PMU
+  counters, GPCPLL) and target() (pstate work programming the GPCPLL),
+  and a read of devfreq's cur_freq reads the GPCPLL. With the GPU in
+  reset and its clocks stopped, such an access hangs the bus.
+
+gk20a devfreq now marks itself gated from suspend to resume: get_cur_freq
+returns the last set clock, get_dev_status reports idle without reading
+the PMU, and target only records that the clock must be requested again
+at resume. This also covers the LP0 path, where the GPU is in reset
+between suspend and resume.
+
+tegra_railgate becomes a level: 0 (default) unchanged, no runtime PM;
+1 sets runtime PM up but forbidden, so the boot behaves as with 0 until
+"echo auto > /sys/bus/platform/devices/57000000.gpu/power/control"
+allows gating ("echo on" stops it); 2 allows it from boot as before.
+With 1 a gating attempt that hangs is undone by the watchdog reboot.
+---
+ drivers/gpu/drm/nouveau/nouveau_drm.c         | 22 ++++++++----
+ .../nouveau/nvkm/subdev/clk/gk20a_devfreq.c   | 36 ++++++++++++++++++-
+ 2 files changed, 51 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index de92c060e..77ec4446b 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -114,11 +114,18 @@ module_param_named(runpm, nouveau_runtime_pm, int, 0400);
+ /*
+  * Tegra (GK20A): power the GPU down when it has been idle for tegra_railgate_ms
+  * (runtime PM of the platform device: state saved as for a runtime suspend, then
+- * reset, clamps, clocks off and vdd_gpu released). Off by default.
++ * reset, clamps, clocks off and vdd_gpu released).
++ *
++ * 0 (default): no runtime PM, as before.
++ * 1: runtime PM set up but forbidden; nothing gates until it is allowed at run
++ *    time with "echo auto > /sys/bus/platform/devices/57000000.gpu/power/control"
++ *    ("echo on" stops it again). A boot with 1 behaves like 0 until then, so a
++ *    gating attempt that hangs is undone by the next (watchdog) reboot.
++ * 2: allowed from boot (the r159 behaviour, which hung the boot then).
+  */
+-static bool nouveau_tegra_railgate;
+-module_param_named(tegra_railgate, nouveau_tegra_railgate, bool, 0400);
+-MODULE_PARM_DESC(tegra_railgate, "Tegra GPU: power down (clamps, clocks, vdd_gpu) when idle (default off)");
++static int nouveau_tegra_railgate;
++module_param_named(tegra_railgate, nouveau_tegra_railgate, int, 0400);
++MODULE_PARM_DESC(tegra_railgate, "Tegra GPU: power down when idle (0 off, 1 opt in at run time through power/control, 2 from boot)");
+ static int nouveau_tegra_railgate_ms = 2000;
+ module_param_named(tegra_railgate_ms, nouveau_tegra_railgate_ms, int, 0400);
+ MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms, default 2000)");
+@@ -126,7 +133,7 @@ MODULE_PARM_DESC(tegra_railgate_ms, "Tegra GPU: idle time before rail gating (ms
+ static bool
+ nouveau_platform_runpm(struct device *dev)
+ {
+-	return nouveau_tegra_railgate && !dev_is_pci(dev);
++	return nouveau_tegra_railgate > 0 && !dev_is_pci(dev);
+ }
+ 
+ static struct drm_driver driver_stub;
+@@ -711,9 +718,12 @@ nouveau_drm_device_init(struct nouveau_drm *drm)
+ 		pm_runtime_set_autosuspend_delay(dev->dev, nouveau_tegra_railgate_ms);
+ 		pm_runtime_get_noresume(dev->dev);
+ 		pm_runtime_enable(dev->dev);
++		if (nouveau_tegra_railgate == 1)
++			pm_runtime_forbid(dev->dev);
+ 		pm_runtime_mark_last_busy(dev->dev);
+ 		pm_runtime_put_autosuspend(dev->dev);
+-		NV_INFO(drm, "rail gating after %d ms idle\n", nouveau_tegra_railgate_ms);
++		NV_INFO(drm, "rail gating after %d ms idle%s\n", nouveau_tegra_railgate_ms,
++			nouveau_tegra_railgate == 1 ? " once allowed (power/control = auto)" : "");
+ 	} else if (nouveau_pmops_runtime()) {
+ 		pm_runtime_use_autosuspend(dev->dev);
+ 		pm_runtime_set_autosuspend_delay(dev->dev, 5000);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
+index aafd79fa6..d3ab725b3 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/clk/gk20a_devfreq.c
+@@ -98,6 +98,17 @@ struct gk20a_devfreq {
+ 
+ 	/** @kbps: EMC bandwidth last requested, in kB/s. */
+ 	u32 kbps;
++
++	/**
++	 * @gated: set by gk20a_devfreq_suspend() until gk20a_devfreq_resume(). The GPU may be in
++	 * reset with its clocks off: a devfreq update that still runs (a thermal cooling state
++	 * change goes through PM QoS even with the monitor suspended, and a read of cur_freq)
++	 * must not touch its registers, or the bus hangs.
++	 */
++	bool gated;
++
++	/** @cur_freq: GPC clock last set, reported while gated. */
++	unsigned long cur_freq;
+ };
+ 
+ static struct gk20a_devfreq *dev_to_gk20a_devfreq(struct device *dev)
+@@ -244,6 +255,12 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+ 	 * runtime-resumed the I2C charger ~65 times a second with an idle GPU. Only ask for a different pstate.
+ 	 */
+ 	gdevfreq = dev_to_gk20a_devfreq(dev);
++	if (gdevfreq && READ_ONCE(gdevfreq->gated)) {
++		/* powered down: request the clock again at resume (pstate 0 = none yet) */
++		*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
++		gdevfreq->pstate = 0;
++		return 0;
++	}
+ 	if (!gdevfreq || gdevfreq->pstate != pstates[i].pstate) {
+ 		ret = nvkm_clk_ustate(base, pstates[i].pstate, 0);
+ 		ret |= nvkm_clk_ustate(base, pstates[i].pstate, 1);
+@@ -257,8 +274,10 @@ static int gk20a_devfreq_target(struct device *dev, unsigned long *freq,
+ 
+ 	*freq = pstates[i].base.domain[nv_clk_src_gpc] * GK20A_CLK_GPC_MDIV;
+ 
+-	if (gdevfreq)
++	if (gdevfreq) {
++		gdevfreq->cur_freq = *freq;
+ 		gk20a_devfreq_set_bw(gdevfreq, *freq);
++	}
+ 
+ 	return 0;
+ }
+@@ -268,6 +287,12 @@ static int gk20a_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+ 	struct nouveau_drm *drm = dev_get_drvdata(dev);
+ 	struct nvkm_subdev *subdev = nvkm_device_subdev(drm->nvkm, NVKM_SUBDEV_CLK, 0);
+ 	struct nvkm_clk *base = nvkm_clk(subdev);
++	struct gk20a_devfreq *gdevfreq = dev_to_gk20a_devfreq(dev);
++
++	if (gdevfreq && READ_ONCE(gdevfreq->gated)) {
++		*freq = gdevfreq->cur_freq;
++		return 0;
++	}
+ 
+ 	*freq = nvkm_clk_read(base, nv_clk_src_gpc) * GK20A_CLK_GPC_MDIV;
+ 
+@@ -293,6 +318,13 @@ static int gk20a_devfreq_get_dev_status(struct device *dev,
+ 
+ 	gk20a_devfreq_get_cur_freq(dev, &status->current_frequency);
+ 
++	if (READ_ONCE(gdevfreq->gated)) {
++		/* powered down: idle, and the PMU counters must not be read */
++		status->busy_time = 0;
++		status->total_time = 1;
++		return 0;
++	}
++
+ 	gk20a_devfreq_update_utilization(gdevfreq);
+ 
+ 	status->busy_time = ktime_to_ns(gdevfreq->busy_time);
+@@ -418,6 +450,7 @@ int gk20a_devfreq_resume(struct device *dev)
+ 		return 0;
+ 
+ 	gdevfreq->pstate = 0;	/* the clock was re-initialised: request it again */
++	WRITE_ONCE(gdevfreq->gated, false);
+ 	return devfreq_resume_device(gdevfreq->devfreq);
+ }
+ 
+@@ -431,6 +464,7 @@ int gk20a_devfreq_suspend(struct device *dev)
+ 		return 0;
+ 
+ 	ret = devfreq_suspend_device(gdevfreq->devfreq);
++	WRITE_ONCE(gdevfreq->gated, true);
+ 
+ 	/* the GPU is powered down: drop its memory bandwidth request until devfreq polls again */
+ 	icc_set_bw(gdevfreq->icc_read, 0, 0);
+-- 
+2.53.0
+

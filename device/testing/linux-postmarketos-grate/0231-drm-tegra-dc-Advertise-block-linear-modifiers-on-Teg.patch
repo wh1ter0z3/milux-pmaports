@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 02:31:30 +0530
+Subject: [PATCH 231/233] drm/tegra: dc: Advertise block-linear modifiers on
+ Tegra124 overlays
+
+The overlay planes only advertise DRM_FORMAT_MOD_LINEAR, although
+windows B and C have their own DC_WINBUF_SURFACE_KIND register and
+tegra_dc_setup_window() programs block-linear surfaces for any window.
+A compositor therefore cannot place a block-linear buffer (GPU render
+target, tiled video frame) on an overlay plane.
+
+Use the SoC's modifier list for the overlays when the display
+controller supports block-linear surfaces (Tegra124 and Tegra210).
+
+Both display drivers get it: drivers/gpu/drm/grate (the one the Mi Pad
+runs) and drivers/gpu/drm/tegra.
+---
+ drivers/gpu/drm/grate/dc.c | 13 ++++++++++++-
+ drivers/gpu/drm/tegra/dc.c | 13 ++++++++++++-
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/grate/dc.c b/drivers/gpu/drm/grate/dc.c
+index a1b6ddd6d..c1151cd2f 100644
+--- a/drivers/gpu/drm/grate/dc.c
++++ b/drivers/gpu/drm/grate/dc.c
+@@ -1411,6 +1411,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
+ 	struct tegra_plane *plane;
+ 	unsigned int num_formats;
+ 	enum drm_plane_type type;
++	const u64 *modifiers;
+ 	const u32 *formats;
+ 	int err;
+ 
+@@ -1425,6 +1426,16 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
+ 	num_formats = dc->soc->num_overlay_formats;
+ 	formats = dc->soc->overlay_formats;
+ 
++	/*
++	 * Windows B and C fetch block-linear surfaces just like window A
++	 * (DC_WINBUF_SURFACE_KIND is per window), so they can scan out the
++	 * same tiled buffers as the primary plane.
++	 */
++	if (dc->soc->supports_block_linear)
++		modifiers = dc->soc->modifiers;
++	else
++		modifiers = linear_modifiers;
++
+ 	err = tegra_plane_interconnect_init(plane);
+ 	if (err) {
+ 		kfree(plane);
+@@ -1438,7 +1449,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
+ 
+ 	err = drm_universal_plane_init(drm, &plane->base, possible_crtcs,
+ 				       &tegra_plane_funcs, formats,
+-				       num_formats, linear_modifiers,
++				       num_formats, modifiers,
+ 				       type, NULL);
+ 	if (err < 0) {
+ 		kfree(plane);
+diff --git a/drivers/gpu/drm/tegra/dc.c b/drivers/gpu/drm/tegra/dc.c
+index 1541a4d09..8eaf72f3e 100644
+--- a/drivers/gpu/drm/tegra/dc.c
++++ b/drivers/gpu/drm/tegra/dc.c
+@@ -1403,6 +1403,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
+ 	struct tegra_plane *plane;
+ 	unsigned int num_formats;
+ 	enum drm_plane_type type;
++	const u64 *modifiers;
+ 	const u32 *formats;
+ 	int err;
+ 
+@@ -1417,6 +1418,16 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
+ 	num_formats = dc->soc->num_overlay_formats;
+ 	formats = dc->soc->overlay_formats;
+ 
++	/*
++	 * Windows B and C fetch block-linear surfaces just like window A
++	 * (DC_WINBUF_SURFACE_KIND is per window), so they can scan out the
++	 * same tiled buffers as the primary plane.
++	 */
++	if (dc->soc->supports_block_linear)
++		modifiers = dc->soc->modifiers;
++	else
++		modifiers = linear_modifiers;
++
+ 	err = tegra_plane_interconnect_init(plane);
+ 	if (err) {
+ 		kfree(plane);
+@@ -1430,7 +1441,7 @@ static struct drm_plane *tegra_dc_overlay_plane_create(struct drm_device *drm,
+ 
+ 	err = drm_universal_plane_init(drm, &plane->base, possible_crtcs,
+ 				       &tegra_plane_funcs, formats,
+-				       num_formats, linear_modifiers,
++				       num_formats, modifiers,
+ 				       type, NULL);
+ 	if (err < 0) {
+ 		kfree(plane);
+-- 
+2.53.0
+

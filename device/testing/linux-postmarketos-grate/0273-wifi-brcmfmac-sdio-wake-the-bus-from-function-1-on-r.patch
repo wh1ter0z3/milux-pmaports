@@ -1,0 +1,120 @@
+From 886459f82d73d72cca942e885a2dabf86cdbc240 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 25 Dec 2026 18:36:58 +0000
+Subject: [PATCH 273/274] wifi: brcmfmac: sdio: wake the bus from function 1 on
+ resume
+
+On the Xiaomi Mi Pad 1 (BCM4354, SDIO, out-of-band host wake) every
+resume with WoWLAN armed, from LP1 and from LP0, still logged
+
+  brcmf_fil_cmd_data: bus is down. we have nothing to do.
+  brcmf_report_wowl_wakeind: Get wowl_wakeind failed, err = -5
+
+and then had to reset the bus and reload the firmware, although the
+chip had kept its power and woke fine: the data worker reported
+"clkstate 3 sleeping 0" (KSO wake done, clocks available) right after,
+only with the device state still DOWN.
+
+The keep-power resume (KSO wake, device state back to DATA, threads
+released) ran from the resume callback of function 2, while the wiphy
+is a child of function 1. The SDIO functions and the wiphy are all
+marked for async suspend/resume, and the PM core starts a child as soon
+as its parent has resumed, so brcmf_cfg80211_resume() ran in parallel
+with function 2 and found the bus down: no wake reason, no wowl_clear,
+power save left at PM_MAX, firmware left in WoWLAN.
+
+Do the keep-power resume from function 1, the parent of the wiphy, so
+it is finished before the wiphy resumes. Suspend already runs on
+function 1, after its children (the wiphy, which sends the WoWLAN
+configuration). The power-off path (probe again on resume) stays on
+function 2.
+
+Also log the WoWLAN wake indication on every WoWLAN resume (including
+"not woken by Wi-Fi" for an RTC or power key wake), and report a GTK
+rekey failure wake to cfg80211, which was skipped when it was the only
+indication.
+---
+ .../broadcom/brcm80211/brcmfmac/bcmsdh.c      | 33 +++++++++++++------
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    | 11 ++++++-
+ 2 files changed, 33 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+index e2668bc76..21035ba06 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+@@ -1250,25 +1250,38 @@ static int brcmf_ops_sdio_resume(struct device *dev)
+ 	bool cap_power_off = !!(func->card->host->caps & MMC_CAP_POWER_OFF_CARD);
+ 
+ 	brcmf_dbg(SDIO, "Enter: F%d\n", func->num);
+-	if (func->num != 2)
+-		return 0;
+ 
+-	if (!sdiodev->wowl_enabled && cap_power_off) {
+-		/* bus was powered off and device removed, probe again */
+-		ret = brcmf_sdiod_probe(sdiodev);
+-		if (ret)
+-			brcmf_err("Failed to probe device on resume\n");
+-		else
+-			brcmf_bus_allow_reset_work(bus_if);
+-	} else {
++	/*
++	 * Power kept: wake the chip and mark the bus up from function 1, the
++	 * parent of the wiphy. The SDIO functions and the wiphy suspend and
++	 * resume asynchronously, and the PM core starts a child as soon as its
++	 * parent is done, so the wiphy resume (WoWLAN wake reason, wowl_clear,
++	 * power save mode) ran in parallel with function 2 and found the bus
++	 * still down ("bus is down", "Get wowl_wakeind failed, err = -5").
++	 */
++	if (sdiodev->wowl_enabled || !cap_power_off) {
++		if (func->num != 1)
++			return 0;
++
+ 		if (sdiodev->wowl_enabled && sdiodev->settings->bus.sdio.oob_irq_supported)
+ 			disable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
+ 
+ 		if (brcmf_sdiod_freezer_off(sdiodev) && sdiodev->wowl_enabled)
+ 			brcmf_bus_recover(&sdiodev->func1->dev,
+ 					  "chip did not wake after suspend");
++		return 0;
+ 	}
+ 
++	if (func->num != 2)
++		return 0;
++
++	/* bus was powered off and device removed, probe again */
++	ret = brcmf_sdiod_probe(sdiodev);
++	if (ret)
++		brcmf_err("Failed to probe device on resume\n");
++	else
++		brcmf_bus_allow_reset_work(bus_if);
++
+ 	return ret;
+ }
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index c5465079b..56db2c964 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -4123,9 +4123,18 @@ static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 	}
+ 
+ 	wakeind = le32_to_cpu(wake_ind_le.ucode_wakeind);
++	/* Log the wake reason, also when it was not Wi-Fi (e.g. the RTC). */
++	wiphy_info(wiphy, "WoWLAN resume: wakeind 0x%x%s%s%s%s%s%s\n", wakeind,
++		   wakeind & BRCMF_WOWL_MAGIC ? " magic" : "",
++		   wakeind & BRCMF_WOWL_NET ? " pattern" : "",
++		   wakeind & (BRCMF_WOWL_DIS | BRCMF_WOWL_BCN | BRCMF_WOWL_RETR) ?
++		   " disconnect" : "",
++		   wakeind & BRCMF_WOWL_GTK_FAILURE ? " gtk-rekey-failure" : "",
++		   wakeind & BRCMF_WOWL_PFN_FOUND ? " net-detect" : "",
++		   wakeind ? "" : " (not woken by Wi-Fi)");
+ 	if (wakeind & (BRCMF_WOWL_MAGIC | BRCMF_WOWL_DIS | BRCMF_WOWL_BCN |
+ 		       BRCMF_WOWL_RETR | BRCMF_WOWL_NET |
+-		       BRCMF_WOWL_PFN_FOUND)) {
++		       BRCMF_WOWL_PFN_FOUND | BRCMF_WOWL_GTK_FAILURE)) {
+ 		wakeup = &wakeup_data;
+ 		memset(&wakeup_data, 0, sizeof(wakeup_data));
+ 		wakeup_data.pattern_idx = -1;
+-- 
+2.34.1
+

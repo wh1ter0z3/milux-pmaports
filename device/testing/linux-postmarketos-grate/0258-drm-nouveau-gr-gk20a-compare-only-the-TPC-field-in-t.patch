@@ -1,0 +1,49 @@
+From e4d41f5d17061075797f66dc6cdda3b8a71afeb9 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 25 Dec 2026 04:56:49 +0000
+Subject: [PATCH] drm/nouveau/gr/gk20a: compare only the TPC field in the cold
+ GPC check
+
+GPC0_FS_GPC (0x502608) holds the TPC count in bits 4:0 and the ZCULL count in
+bits 20:16. At probe the upper field reads 0, after a vdd_gpu power cycle with
+the fuse clock running it reads 0x00040001: one TPC, as expected. The check
+compared the whole register and declared a working GPU dead.
+---
+ drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c
+index e586e3786..f19c9706f 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c
+@@ -241,7 +241,8 @@ gk20a_gr_cold_reset(struct gf100_gr *gr)
+ }
+ 
+ /*
+- * First GR init after a rail power-up: GPC0 must answer (its TPC count as read at probe)
++ * First GR init after a rail power-up: GPC0 must answer (its TPC count as read at probe;
++ * only bits 4:0 of GPC0_FS_GPC are the TPC count, bits 20:16 (ZCULLs) differ after a cold start)
+  * before anything else; else one nvgpu-style GR reset, and if the GPC still does not
+  * answer fail at once instead of running into the 2-5 s FECS/ctxsw timeouts.
+  */
+@@ -252,7 +253,7 @@ gk20a_gr_cold_check(struct gf100_gr *gr)
+ 	struct nvkm_device *device = subdev->device;
+ 	u32 tpc = nvkm_rd32(device, 0x502608);
+ 
+-	if (!gk20a_gr_gpc_bad(tpc) && tpc == gr->tpc_nr[0])
++	if (!gk20a_gr_gpc_bad(tpc) && (tpc & 0x1f) == (gr->tpc_nr[0] & 0x1f))
+ 		return 0;
+ 
+ 	nvkm_warn(subdev, "GPC0 after power-up: tpc %08x (want %u), ring gpcs %08x, fecs %08x, pmc %08x\n",
+@@ -262,7 +263,7 @@ gk20a_gr_cold_check(struct gf100_gr *gr)
+ 	tpc = nvkm_rd32(device, 0x502608);
+ 	nvkm_warn(subdev, "GPC0 after GR reset: tpc %08x, ring gpcs %08x\n",
+ 		  tpc, nvkm_rd32(device, 0x120078));
+-	if (gk20a_gr_gpc_bad(tpc) || tpc != gr->tpc_nr[0])
++	if (gk20a_gr_gpc_bad(tpc) || (tpc & 0x1f) != (gr->tpc_nr[0] & 0x1f))
+ 		return -ENODEV;
+ 	return 0;
+ }
+-- 
+2.34.1
+

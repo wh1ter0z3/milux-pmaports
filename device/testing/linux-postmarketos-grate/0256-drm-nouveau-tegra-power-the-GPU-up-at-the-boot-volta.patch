@@ -1,0 +1,355 @@
+From f6a02b0377565fc130e7b7d0723d4d8d80ff6816 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 19:18:34 +0000
+Subject: [PATCH] drm/nouveau: tegra: power the GPU up at the boot voltage,
+ check the GPC, block a dead GPU
+
+r212 brought the priv ring back after a vdd_gpu power-off, but the first
+GR init then faulted on GPC0 ("MMIO read FAULT at 503018 [PRIVRING]",
+gf100_gr_init_ctxctl timeout, gr init -110), also in the rail-on
+recovery, and sway's ioctls kept reaching the GPU after the give-up.
+
+Power-up voltage: vdd_gpu keeps the voltage of the last pstate while it
+is off, 0.7 V at idle on the Mi Pad 1 (72 MHz), and comes back at that
+voltage, while every boot powers the GPU up at the bootloader's 1.1 V.
+The hub (PMC, priv ring, FECS) answers after a 0.7 V power-up, GPC0
+does not, and a CAR reset at 0.7 V (the r212 recovery) does not help:
+the GPC most likely needs more than the idle voltage to power up. TRM
+5.5.1.2 / Figure 11 only orders the virtual VDD before clocks, clamps
+and reset; the level is the driver's. vdd_gpu is now set back to the
+voltage seen at probe (clamped to 0.9-1.2 V) before it is enabled
+after a rail power-off; devfreq lowers it from its next pstate change.
+VERIFY: the GPC power-up threshold is not documented.
+
+GR after a cold power-up: the first GR init checks that GPC0 answers
+(its TPC count, 0x502608, as read at probe) before anything else. If it
+does not, it logs the ring/FECS/PMC state and does the GR reset of
+nvgpu's gk20a_init_gr_prepare() and gr_gk20a_ctx_reset(): PGRAPH, BLG
+and PERFMON in reset for 50 ms (nouveau's NvGrResetWar length), the
+priv ring enumerated again, FE power mode forced on, SYS/GPC/BE
+contexts reset, FE power mode back to auto. If GPC0 still does not
+answer, GR init fails at once (no 2-5 s FECS timeouts).
+
+Fail safe:
+- the rail-on recovery now first sets the boot voltage, then powers up
+  with the ring brought up and the GPC check/reset;
+- after a failed recovery the GPU stays in reset, clamped, clocks off,
+  and a "GPU dead" latch makes every nouveau ioctl and every runtime
+  resume return -ENODEV at once, so nothing reaches the GPU again (r212
+  let sway's ioctls run into runlist timeouts every 26 s and start
+  another GR init).
+An unbind/probe of nouveau is not attempted: with the compositor's DRM
+file open that teardown is not safe.
+
+Reference: nvgpu (L4T 3.10) gr_gk20a.c gk20a_init_gr_prepare(),
+gr_gk20a_ctx_reset(); L4T powergate-t12x.c tegra12x_gpu_unpowergate().
+---
+ .../gpu/drm/nouveau/include/nvkm/core/tegra.h |  4 +
+ drivers/gpu/drm/nouveau/nouveau_drm.c         | 29 +++++-
+ .../drm/nouveau/nvkm/engine/device/tegra.c    | 63 ++++++++++++-
+ .../gpu/drm/nouveau/nvkm/engine/gr/gk20a.c    | 88 +++++++++++++++++++
+ 4 files changed, 182 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+index c12265176..a5acb3900 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/tegra.h
+@@ -24,6 +24,8 @@ struct nvkm_device_tegra {
+ 	bool mc_blocked;	/* GPU memory client flushed and blocked (MC hot reset) */
+ 	struct reset_control *mc_rst;	/* optional "mc": MC_CLIENT_HOTRESET_CTRL_1.GPU */
+ 	u32 boot0;		/* PMC_BOOT_0 of the running GPU, for the power-up self-test */
++	int vdd_boot_uv;	/* vdd_gpu as the bootloader left it: the cold power-up voltage */
++	bool gr_cold;		/* first GR init after a rail power-up still pending */
+ 
+ 	struct tegra_pmc *pmc;
+ 
+@@ -64,6 +66,8 @@ int nvkm_device_tegra_rail_off(struct nvkm_device *);
+ bool nvkm_device_tegra_rail_is_off(struct nvkm_device *);
+ int nvkm_device_tegra_power_off(struct nvkm_device *);
+ void nvkm_device_tegra_ring_reinit(struct nvkm_device *);
++bool nvkm_device_tegra_take_gr_cold(struct nvkm_device *);
++int nvkm_device_tegra_boot_voltage(struct nvkm_device *);
+ int nvkm_device_tegra_new(const struct nvkm_device_tegra_func *,
+ 			  struct platform_device *,
+ 			  const char *cfg, const char *dbg,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 35c09578f..38ecb1095 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -145,6 +145,11 @@ MODULE_PARM_DESC(tegra_railgate_vdd, "Tegra GPU: vdd_gpu off while rail-gated (0
+ static unsigned int nouveau_tegra_rail_cycles;
+ /* set when a resume after a rail power-off failed: vdd_gpu stays on for the rest of the boot */
+ static bool nouveau_tegra_railgate_vdd_failed;
++/*
++ * Set when the GPU could not be brought back at all: it stays in reset, clamped, clocks off,
++ * and every GPU ioctl and runtime resume fails at once without touching it.
++ */
++static bool nouveau_tegra_gpu_dead;
+ module_param_named(tegra_rail_cycles, nouveau_tegra_rail_cycles, uint, 0444);
+ MODULE_PARM_DESC(tegra_rail_cycles, "Tegra GPU: times vdd_gpu was switched off by rail gating");
+ 
+@@ -1381,6 +1386,8 @@ nouveau_platform_runtime_resume(struct nouveau_drm *drm)
+ {
+ 	if (!nouveau_platform_runpm(drm->dev->dev))
+ 		return 0;
++	if (READ_ONCE(nouveau_tegra_gpu_dead))
++		return -ENODEV;
+ 
+ 	return nouveau_platform_railgate_resume(drm);
+ }
+@@ -1411,7 +1418,18 @@ nouveau_platform_railgate_resume(struct nouveau_drm *drm)
+ 	WRITE_ONCE(nouveau_tegra_railgate_vdd_failed, true);
+ 	NV_ERROR(drm, "rail gating: GPU did not come back after vdd_gpu off (%d); vdd_gpu stays on until reboot\n",
+ 		 ret);
++	/*
++	 * Full re-init with the rail on, as close to probe as possible in place: GPU in reset,
++	 * clamped, stopped; vdd_gpu back at the boot voltage; power-up with the priv ring brought
++	 * up again; the first GR init checks the GPC and does the nvgpu GR reset; nouveau
++	 * re-initialised. (Unbinding and probing nouveau again is not done: with sway's open
++	 * DRM file that teardown is not safe.)
++	 */
+ 	nvkm_device_tegra_railgate(drm->nvkm, true);
++	ret = nvkm_device_tegra_boot_voltage(drm->nvkm);
++	if (ret)
++		NV_WARN(drm, "rail gating: boot voltage for recovery: %d\n", ret);
++	usleep_range(1000, 2000);
+ 	nvkm_device_tegra_ring_reinit(drm->nvkm);
+ 	ret = nvkm_device_tegra_railgate(drm->nvkm, false);
+ 	if (!ret)
+@@ -1427,7 +1445,9 @@ nouveau_platform_railgate_resume(struct nouveau_drm *drm)
+ 	 * attempt away; GPU clients get errors until a reboot.
+ 	 */
+ 	nvkm_device_tegra_railgate(drm->nvkm, true);
+-	NV_ERROR(drm, "rail gating: GPU recovery failed (%d), GPU left powered down until reboot\n", ret);
++	WRITE_ONCE(nouveau_tegra_gpu_dead, true);
++	NV_ERROR(drm, "rail gating: GPU recovery failed (%d), GPU left powered down until reboot; GPU ioctls fail from now on\n",
++		 ret);
+ 	return ret;
+ }
+ 
+@@ -1551,11 +1571,18 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	struct drm_device *dev = filp->minor->dev;
+ 	long ret;
+ 
++	if (READ_ONCE(nouveau_tegra_gpu_dead))
++		return -ENODEV;
++
+ 	ret = pm_runtime_get_sync(dev->dev);
+ 	if (ret < 0 && ret != -EACCES) {
+ 		pm_runtime_put_autosuspend(dev->dev);
+ 		return ret;
+ 	}
++	if (READ_ONCE(nouveau_tegra_gpu_dead)) {
++		pm_runtime_put_autosuspend(dev->dev);
++		return -ENODEV;
++	}
+ 
+ 	switch (_IOC_NR(cmd) - DRM_COMMAND_BASE) {
+ 	case DRM_NOUVEAU_NVIF:
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+index 4cc243057..e24b22317 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/device/tegra.c
+@@ -44,6 +44,23 @@ nvkm_device_tegra_power_up(struct nvkm_device_tegra *tdev)
+ 	 * the rail's enable ramp (regulator-enable-ramp-delay) before returning.
+ 	 */
+ 	if (tdev->vdd && !tdev->vdd_on) {
++		if (!tdev->vdd_boot_uv) {
++			/* probe: the voltage the GPU first powered up at (1.1 V on the Mi Pad 1) */
++			int uv = regulator_get_voltage(tdev->vdd);
++
++			tdev->vdd_boot_uv = uv > 0 ? clamp(uv, 900000, 1200000) : 1000000;
++		} else if (tdev->rail_off) {
++			/*
++			 * The rail keeps the voltage of the last pstate (0.7 V at idle). The GPC does
++			 * not come up from a cold power-on there (r212: GPC0 priv registers fault
++			 * after every rail cycle); power up at the boot voltage, devfreq lowers it
++			 * again from the first pstate change on.
++			 */
++			ret = regulator_set_voltage(tdev->vdd, tdev->vdd_boot_uv, 1200000);
++			if (ret)
++				dev_warn(&tdev->pdev->dev, "vdd_gpu %d uV for power-up: %d\n",
++					 tdev->vdd_boot_uv, ret);
++		}
+ 		ret = regulator_enable(tdev->vdd);
+ 		if (ret)
+ 			goto err_power;
+@@ -511,11 +528,43 @@ nvkm_device_tegra_power_off(struct nvkm_device *device)
+ 	nvkm_device_tegra_clocks_off(tdev);
+ 
+ 	ret = nvkm_device_tegra_rail_off(device);
+-	if (ret == 0)
++	if (ret == 0) {
+ 		tdev->ring_cold = true;
++		tdev->gr_cold = true;
++	}
+ 	return ret > 0 ? -EBUSY : ret;
+ }
+ 
++/* GR init after a rail power-up: check the GPC answers first (gk20a_gr_init) */
++bool
++nvkm_device_tegra_take_gr_cold(struct nvkm_device *device)
++{
++	struct nvkm_device_tegra *tdev;
++	bool cold;
++
++	if (!device->func->tegra)
++		return false;
++	tdev = device->func->tegra(device);
++	cold = tdev->gr_cold;
++	tdev->gr_cold = false;
++	return cold;
++}
++
++/* fail-safe recovery with the rail on: back to the boot voltage first */
++int
++nvkm_device_tegra_boot_voltage(struct nvkm_device *device)
++{
++	struct nvkm_device_tegra *tdev;
++
++	if (!device->func->tegra)
++		return -ENODEV;
++	tdev = device->func->tegra(device);
++	if (!tdev->vdd || !tdev->vdd_boot_uv)
++		return -ENODEV;
++	tdev->gr_cold = true;
++	return regulator_set_voltage(tdev->vdd, tdev->vdd_boot_uv, 1200000);
++}
++
+ int
+ nvkm_device_tegra_railgate(struct nvkm_device *device, bool gate)
+ {
+@@ -698,6 +747,18 @@ nvkm_device_tegra_ring_reinit(struct nvkm_device *device)
+ {
+ }
+ 
++bool
++nvkm_device_tegra_take_gr_cold(struct nvkm_device *device)
++{
++	return false;
++}
++
++int
++nvkm_device_tegra_boot_voltage(struct nvkm_device *device)
++{
++	return -ENOSYS;
++}
++
+ int
+ nvkm_device_tegra_new(const struct nvkm_device_tegra_func *func,
+ 		      struct platform_device *pdev,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c
+index e73d38e1b..e586e3786 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c
+@@ -20,6 +20,7 @@
+  * DEALINGS IN THE SOFTWARE.
+  */
+ #include "gf100.h"
++#include <core/tegra.h>
+ #include "ctxgf100.h"
+ 
+ #include <core/firmware.h>
+@@ -185,12 +186,99 @@ gk20a_gr_set_hww_esr_report_mask(struct gf100_gr *gr)
+ 	nvkm_wr32(device, 0x419e4c, 0x7f);
+ }
+ 
++static bool
++gk20a_gr_gpc_bad(u32 v)
++{
++	return (v >> 16) == 0xbadf || (v >> 20) == 0xbad;
++}
++
++/*
++ * After a cold power-up of the GPU (rail gating stage B), the GR reset of nvgpu's
++ * gk20a_init_gr_prepare() and gr_gk20a_ctx_reset(): PGRAPH, BLG and PERFMON held in reset
++ * (50 ms, as nouveau's NvGrResetWar for GR not answering priv accesses after a cold
++ * boot), the priv ring enumerated again so the GPC stations join, the FE power mode
++ * forced on, the SYS/GPC/BE contexts reset, the FE power mode back to auto.
++ * Reference: nvgpu (L4T 3.10) gr_gk20a.c.
++ */
++static void
++gk20a_gr_cold_reset(struct gf100_gr *gr)
++{
++	struct nvkm_device *device = gr->base.engine.subdev.device;
++
++	nvkm_mask(device, 0x000200, 0x18001000, 0x00000000);
++	nvkm_rd32(device, 0x000200);
++	msleep(50);
++	nvkm_mask(device, 0x000200, 0x18001000, 0x18001000);
++	nvkm_rd32(device, 0x000200);
++
++	nvkm_wr32(device, 0x12004c, 0x4);
++	nvkm_wr32(device, 0x122204, 0x2);
++	nvkm_rd32(device, 0x122204);
++	nvkm_usec(device, 10000,
++		if (!(nvkm_rd32(device, 0x12004c) & 0x3f))
++			break;
++		NVKM_DELAY
++	);
++
++	nvkm_wr32(device, 0x404170, 0x00000012);
++	nvkm_usec(device, 2000,
++		if (!(nvkm_rd32(device, 0x404170) & 0x10))
++			break;
++		NVKM_DELAY
++	);
++	nvkm_wr32(device, 0x409614, 0x00000070);
++	nvkm_rd32(device, 0x409614);
++	udelay(20);
++	nvkm_wr32(device, 0x409614, 0x00000770);
++	nvkm_rd32(device, 0x409614);
++	udelay(20);
++	nvkm_wr32(device, 0x404170, 0x00000010);
++	nvkm_usec(device, 2000,
++		if (!(nvkm_rd32(device, 0x404170) & 0x10))
++			break;
++		NVKM_DELAY
++	);
++}
++
++/*
++ * First GR init after a rail power-up: GPC0 must answer (its TPC count as read at probe)
++ * before anything else; else one nvgpu-style GR reset, and if the GPC still does not
++ * answer fail at once instead of running into the 2-5 s FECS/ctxsw timeouts.
++ */
++static int
++gk20a_gr_cold_check(struct gf100_gr *gr)
++{
++	struct nvkm_subdev *subdev = &gr->base.engine.subdev;
++	struct nvkm_device *device = subdev->device;
++	u32 tpc = nvkm_rd32(device, 0x502608);
++
++	if (!gk20a_gr_gpc_bad(tpc) && tpc == gr->tpc_nr[0])
++		return 0;
++
++	nvkm_warn(subdev, "GPC0 after power-up: tpc %08x (want %u), ring gpcs %08x, fecs %08x, pmc %08x\n",
++		  tpc, gr->tpc_nr[0], nvkm_rd32(device, 0x120078),
++		  nvkm_rd32(device, 0x409604), nvkm_rd32(device, 0x000200));
++	gk20a_gr_cold_reset(gr);
++	tpc = nvkm_rd32(device, 0x502608);
++	nvkm_warn(subdev, "GPC0 after GR reset: tpc %08x, ring gpcs %08x\n",
++		  tpc, nvkm_rd32(device, 0x120078));
++	if (gk20a_gr_gpc_bad(tpc) || tpc != gr->tpc_nr[0])
++		return -ENODEV;
++	return 0;
++}
++
+ int
+ gk20a_gr_init(struct gf100_gr *gr)
+ {
+ 	struct nvkm_device *device = gr->base.engine.subdev.device;
+ 	int ret;
+ 
++	if (nvkm_device_tegra_take_gr_cold(device)) {
++		ret = gk20a_gr_cold_check(gr);
++		if (ret)
++			return ret;
++	}
++
+ 	/* Clear SCC RAM */
+ 	nvkm_wr32(device, 0x40802c, 0x1);
+ 
+-- 
+2.34.1
+

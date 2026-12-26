@@ -1,0 +1,51 @@
+From 5a2a72ed26fc17426c905a2a49947f3d69bcc7b5 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 16:53:36 +0000
+Subject: [PATCH 248/248] ARM: tegra: mocha: run the Wi-Fi SDIO in SDR50, not
+ SDR104
+
+The BCM4354 on SDMMC1 ran in SDR104 at 81.6 MHz. Mainline has no SDR104
+enable, tap or pad calibration for the Tegra124 SDMMC: tuning fails at
+boot ("tuning execution failed: -110") and the host counted 246 command
+timeouts, 15 command CRC, 1 data timeout and 2 data CRC errors in about
+30 minutes (r209), plus a "failed backplane access" with -84 6 s after
+boot.
+
+SDR50 at the same clock needs no tuning on this controller. With
+sdhci_tegra.sdr50_mask=4 on the command line (r209, 2026-12-24): no
+tuning error, no boot-time -84, 0 errors in the first hour; 325 command
+timeouts and 6 command CRC over 4 hours that included three suspend
+cycles, a firmware stuck in WoWLAN with hours of failed joins and a
+brcmfmac reload. Throughput is the same (measured on r159).
+
+Describe the host as SDR50 (with SDR25/SDR12) so the default needs no
+command line option; sdr50_mask stays for other boards.
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index 19d74057b..4cbf58d49 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -2823,7 +2823,16 @@ sdmmc1: mmc@700b0000 {
+ 		bus-width = <4>;
+ 		non-removable;
+ 
+-		sd-uhs-sdr104;
++		/*
++		 * SDR50 at the same 82 MHz, not SDR104: mainline has no SDR104
++		 * enable, tap or pad calibration for the Tegra124 SDMMC, and
++		 * SDR104 tuning fails here (CMD19 -110), with ~500 command
++		 * timeouts and ~30 CRC errors an hour on the BCM4354. SDR50
++		 * needs no tuning and gives the same throughput.
++		 */
++		sd-uhs-sdr12;
++		sd-uhs-sdr25;
++		sd-uhs-sdr50;
+ 		mmc-ddr-1_8v;
+ 
+ 		mmc-pwrseq = <&brcm_wifi_pwrseq>;
+-- 
+2.34.1
+

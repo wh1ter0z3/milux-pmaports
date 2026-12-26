@@ -1,0 +1,39 @@
+From c89c82a29b590130575f0860511bba4336fcd5c0 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Fri, 25 Dec 2026 06:07:34 +0000
+Subject: [PATCH 269/272] thermal: gov_step_wise: don't wrap the cooling state
+ below zero
+
+With the zone at or above a trip, the trend dropping and the cooling device still
+at state 0, get_target_state() computed cur_state - 1 on an unsigned long. The
+result, ULONG_MAX, was clamped to instance->upper: the device jumped to its
+deepest state instead of staying near the bottom. This can happen when the trip
+was entered on a stable trend (instance not yet set) or a trip temperature was
+lowered while cooling. On the Mi Pad 1 the upper limits of several maps are
+THERMAL_NO_LIMIT, i.e. the lowest CPU or GPU clock.
+
+Only step down from a non-zero state.
+
+Reference: SmokeMainline patches/thermal-step-wise/0001-thermal-step-wise-avoid-underflow.patch (arttttt),
+upstream report https://lore.kernel.org/all/20261214-b4-thermal-step-wise-underflow-v1-1-c2b546bb29bc@linaro.org/
+---
+ drivers/thermal/gov_step_wise.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/thermal/gov_step_wise.c b/drivers/thermal/gov_step_wise.c
+index 4fa4377f0..630d71ed9 100644
+--- a/drivers/thermal/gov_step_wise.c
++++ b/drivers/thermal/gov_step_wise.c
+@@ -61,7 +61,8 @@ static unsigned long get_target_state(struct thermal_instance *instance,
+ 		 * down.
+ 		 */
+ 		if (trend == THERMAL_TREND_DROPPING)
+-			return clamp(cur_state - 1,
++			/* cur_state is unsigned: 0 - 1 would clamp to the upper limit */
++			return clamp(cur_state ? cur_state - 1 : 0,
+ 				     min(instance->lower + 1, instance->upper),
+ 				     instance->upper);
+ 	} else if (trend == THERMAL_TREND_DROPPING) {
+-- 
+2.34.1
+

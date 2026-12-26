@@ -1,0 +1,53 @@
+From 62f4f36f4dff0f3ad96a620d170796105e1d0d87 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 11:36:13 +0530
+Subject: [PATCH 241/243] ARM: tegra: mocha: ramoops with a userspace log,
+ function trace and ECC
+
+The Mi Pad 1 restarts now and then without a trace in the journal. ramoops
+already keeps the kernel console and oops records across a warm reset.
+Add the other pstore front ends so the next one leaves more behind:
+
+- pmsg (128 KiB, /dev/pmsg0): userspace can log there, e.g. battery
+  voltage, current and temperatures every few seconds, which survives a
+  watchdog reset or a quick PMIC restart that the journal does not;
+- ftrace (128 KiB): only used when switched on through
+  /sys/kernel/debug/pstore/record_ftrace;
+- ECC (16 bytes per block): the DRAM is not refreshed for a moment during
+  a watchdog or PMIC reset, and the bootloader runs before Linux reads it.
+
+8 oops/panic records of 128 KiB and the 512 KiB console remain. The
+layout changes, so the first boot finds no valid old records.
+---
+ arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+index b03683d83..19d74057b 100644
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -59,12 +59,20 @@ reserved-memory {
+ 		#size-cells = <2>;
+ 		ranges;
+ 
+-		/* crash log kept across warm resets (the vendor kernel's persistent_ram range) */
++		/*
++		 * Crash log kept across warm resets (the vendor kernel's persistent_ram range):
++		 * 8 oops/panic records, the console, a userspace log (/dev/pmsg0) and the
++		 * function trace when it is switched on; ECC because the DRAM goes unrefreshed
++		 * for a moment during a watchdog or PMIC reset.
++		 */
+ 		ramoops@fd400000 {
+ 			compatible = "ramoops";
+ 			reg = <0x0 0xfd400000 0x0 0x200000>;
+ 			record-size = <0x20000>;
+ 			console-size = <0x80000>;
++			pmsg-size = <0x20000>;
++			ftrace-size = <0x20000>;
++			ecc-size = <16>;
+ 		};
+ 
+ 		/*
+-- 
+2.53.0
+

@@ -1,0 +1,82 @@
+From 883feb83d3190ab815a0fdb13b61551685ccca2a Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Thu, 24 Dec 2026 11:35:59 +0530
+Subject: [PATCH 240/243] wifi: brcmfmac: sdio: runtime switch for the bus
+ sleep, detail on backplane errors
+
+On the Xiaomi Mi Pad 1 (BCM4354 on SDIO, Tegra124 SDMMC1 in SDR104 at
+81.6 MHz) every boot logs one "failed backplane access over SDIO, halting
+operation" about 2 s after the firmware is up, and the SDIO host counts
+command timeouts and a few CRC errors over a day. The BCM4354 is a
+save/restore chip: when the bus has been idle for one watchdog tick the
+driver clears KSO and the chip sleeps; the next access first has to wake it
+through the KSO handshake. That handshake is the prime suspect for the
+errors, but it cannot be told apart from signal problems without turning
+it off.
+
+Add brcmfmac.sdio_idle (runtime, 0644, default -1 = unchanged): 0 keeps
+the bus awake (no clock drop, no KSO sleep), N > 0 sleeps after N idle
+ticks. It is read on every watchdog tick, so it can be switched without
+reloading the driver.
+
+Log the state next to the existing message (kept as is, scripts match it):
+the error code, SDIO device state, clock state, whether the bus was
+asleep, save/restore and pending interrupts.
+---
+ .../broadcom/brcm80211/brcmfmac/sdio.c        | 23 +++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
+index 381801af3..6dd646e92 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c
+@@ -323,6 +323,17 @@ struct rte_console {
+ 					 */
+ #define BRCMF_IDLE_INTERVAL	1
+ 
++/*
++ * sdio_idle (runtime, 0644): -1 = driver default (put the bus to sleep after
++ * BRCMF_IDLE_INTERVAL idle watchdog ticks: clock request dropped, and on
++ * save/restore chips such as the BCM4354 the KSO bit cleared), 0 = never put
++ * the bus to sleep, N > 0 = after N idle ticks. A debug aid for SDIO errors
++ * that may come from the sleep/wake (KSO) handshake; 0 costs Wi-Fi idle power.
++ */
++static int brcmf_sdio_idle = -1;
++module_param_named(sdio_idle, brcmf_sdio_idle, int, 0644);
++MODULE_PARM_DESC(sdio_idle, "SDIO bus sleep after N idle watchdog ticks (-1 driver default, 0 never)");
++
+ #define KSO_WAIT_US 50
+ #define MAX_KSO_ATTEMPTS (PMU_MAX_TRANSITION_DLY/KSO_WAIT_US)
+ #define BRCMF_SDIO_MAX_ACCESS_ERRORS	5
+@@ -2725,6 +2736,9 @@ static void brcmf_sdio_dpc(struct brcmf_sdio *bus)
+ 
+ 	if ((bus->sdiodev->state != BRCMF_SDIOD_DATA) || (err != 0)) {
+ 		brcmf_err("failed backplane access over SDIO, halting operation\n");
++		brcmf_err("SDIO: err %d state %d clkstate %d sleeping %d sr %d ipend %d\n",
++			  err, bus->sdiodev->state, bus->clkstate, bus->sleeping,
++			  bus->sr_enabled, atomic_read(&bus->ipend));
+ 		atomic_set(&bus->intstatus, 0);
+ 		if (bus->ctrl_frame_stat) {
+ 			sdio_claim_host(bus->sdiodev->func1);
+@@ -3730,11 +3744,16 @@ static void brcmf_sdio_bus_watchdog(struct brcmf_sdio *bus)
+ 
+ 	/* On idle timeout clear activity flag and/or turn off clock */
+ 	if (!bus->dpc_triggered) {
++		int idletime;
++
+ 		rmb();
+-		if ((!bus->dpc_running) && (bus->idletime > 0) &&
++		idletime = READ_ONCE(brcmf_sdio_idle);
++		if (idletime < 0)
++			idletime = bus->idletime;
++		if ((!bus->dpc_running) && (idletime > 0) &&
+ 		    (bus->clkstate == CLK_AVAIL)) {
+ 			bus->idlecount++;
+-			if (bus->idlecount > bus->idletime) {
++			if (bus->idlecount > idletime) {
+ 				brcmf_dbg(SDIO, "idle\n");
+ 				sdio_claim_host(bus->sdiodev->func1);
+ #ifdef DEBUG
+-- 
+2.53.0
+

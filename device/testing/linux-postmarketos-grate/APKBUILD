@@ -3,7 +3,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=linux-postmarketos-grate
 pkgver=7.3.1
-pkgrel=203
+pkgrel=217
 _commit="eab1ff1e1eefc77e0adb3384f45dc3aadd9f5714"
 pkgdesc="Linux kernel with experimental patches for Tegra"
 url="https://codeberg.org/libre-tegra/linux"
@@ -238,6 +238,40 @@ source="$pkgname-$_tag.tar.gz::https://codeberg.org/libre-tegra/linux/archive/$_
 	0224-media-tegra-video-tegra124-isp-same-aspect-configura.patch
 	0225-media-i2c-ov5693-sensor-scaler-between-1-1-and-2-1.patch
 	0226-media-tegra-msenc-export-work-area-ranges-as-dma-buf.patch
+	0230-drm-tegra-dc-Allow-YUV-formats-on-the-Tegra124-prima.patch
+	0231-drm-tegra-dc-Advertise-block-linear-modifiers-on-Teg.patch
+	0232-drm-tegra-dc-Support-90-270-degree-rotation-on-Tegra.patch
+	0233-drm-tegra-dc-Add-COLOR_ENCODING-and-COLOR_RANGE-plan.patch
+	0240-wifi-brcmfmac-sdio-runtime-switch-for-the-bus-sleep-.patch
+	0241-ARM-tegra-mocha-ramoops-with-a-userspace-log-functio.patch
+	0242-drm-nouveau-tegra-opt-in-to-GPU-rail-gating-at-run-t.patch
+	0243-soc-tegra-pmc-extra-LP0-wake-events-for-wake-on-Wi-F.patch
+	0244-drm-panel-sharp-lq079l1sx01-add-a-30-Hz-mode-for-sta.patch
+	0245-gpio-tegra-don-t-unmask-a-pin-on-resume-that-the-IRQ.patch
+	0246-wifi-brcmfmac-sdio-bus-up-before-the-wiphy-resumes-r.patch
+	0247-pstore-ram-write-the-header-parity-of-an-empty-recor.patch
+	0248-ARM-tegra-mocha-run-the-Wi-Fi-SDIO-in-SDR50-not-SDR1.patch
+	0249-soc-tegra-pmc-take-the-PMC-from-the-seq_file-in-powe.patch
+	0250-thermal-tegra-soctherm-hold-the-GPU-sensor-while-the.patch
+	0251-regulator-palmas-fix-LDO8-before-SMPS45-is-switched-.patch
+	0252-drm-nouveau-tegra-switch-vdd_gpu-off-while-the-GPU-i.patch
+	0253-ARM-tegra-mocha-let-GPU-rail-gating-switch-vdd_gpu-o.patch
+	0254-drm-nouveau-tegra-bring-the-GPU-back-from-a-rail-pow.patch
+	0255-ARM-tegra-mocha-give-nouveau-the-GPU-s-MC-client-res.patch
+	0256-drm-nouveau-tegra-power-the-GPU-up-at-the-boot-volta.patch
+	0257-drm-nouveau-tegra-keep-the-fuse-clock-running-while-.patch
+	0258-drm-nouveau-gr-gk20a-compare-only-the-TPC-field-in-t.patch
+	0264-thermal-tegra-soctherm-GPU-and-MEM-share-one-shutdow.patch
+	0265-thermal-tegra-soctherm-change-a-HOT-trip-without-tak.patch
+	0266-thermal-tegra-soctherm-mask-the-level-0-interrupt-fo.patch
+	0267-thermal-tegra-soctherm-no-register-access-while-susp.patch
+	0268-thermal-tegra-tegra124-soctherm-hotspot-offsets-coun.patch
+	0269-thermal-gov_step_wise-don-t-wrap-the-cooling-state-b.patch
+	0270-soc-tegra-pmc-verify-the-thermal-reset-command-fix-i.patch
+	0271-memory-tegra124-emc-refresh-LPDDR3-faster-when-it-is.patch
+	0272-ARM-tegra-mocha-poll-the-DRAM-refresh-rate-from-60-C.patch
+	0273-wifi-brcmfmac-sdio-wake-the-bus-from-function-1-on-r.patch
+	0274-soc-tegra-pmc-arm-the-Wi-Fi-host-wake-LP0-event-with.patch
 "
 builddir="$srcdir/linux"
 options="
@@ -285,7 +319,7 @@ package() {
 
 sha512sums="
 dc186ac92e0c0285fda36cf0e508d09c9683c57238ded3668b355129a1c72ddc59bd72ee93c7fbdac0d472516b1d4903357c04ed2fa43f7b6695d70274deb579  linux-postmarketos-grate-stable.tar.gz
-9a1dd02eaef98f70ba963dcb2b42fd0996ab168c04cfd9087e2d6d458e5c655b04be4f92df90c6f542ab04eb51c3102b58cbd614477f4d7ef6d184fd3f073d35  config-postmarketos-grate.armv7
+9666c27121264883b5f518d825e5d9eab23628636645af62651381e8dc7e2d9610c77ba3e90a8e270c2c5ab99aaa38d949a9e34766001f2ce206268859f40840  config-postmarketos-grate.armv7
 6be9926b09f16814c190aac460e0fceb2f3a603ff19f4982dc549415e3ae0feb378f0f27432bbfa448cae35b77cfe20783e9a5aa6c354d5b0fe150c15e85ea31  0001-ARM-tegra-mocha-enable-GK20A-and-keep-vdd_gpu-on.patch
 f7aa80ca74790c05319d2ab51ef550f52f67ab4e6961149abed2d23fa7fc930874b1370f5adaaafbdcd92671793765f439949471edb14d5ccd210cdcad4532db  0002-usb-tegra-mocha-device-only-port-with-forced-B-sessi.patch
 1230193197ebf83177a735523f6a888fe093f6d34f9e867d385cdb6660a5331f605f1b598ec6ee716229228be7ff8d8647750bdcd76a0272ee758029c504eb0c  0003-ARM-tegra-mocha-disable-DFLL-CPU-overheating-on-main.patch
@@ -494,4 +528,38 @@ e8f550c1eed1ed35e6f27e54f799b746a773fac935bb2b60d073f5de04965db329ec33857b052d56
 e5a5954f646963b2a472cfe5fca612d8d84032db8853e05b73cac4a801bb575c7a7c7e341c1d0549c7cc8aad49d1d2d8b073f01115646f6f0ef11663e876e888  0224-media-tegra-video-tegra124-isp-same-aspect-configura.patch
 f7e2c5cc1d502c167214afcced72647a1f9b54b27f8d936c55f27fcf05eb7bf9aa6cf0b824fa73716ae7d7d92a4777fe4be143721dca7936bfd232193842fb2b  0225-media-i2c-ov5693-sensor-scaler-between-1-1-and-2-1.patch
 e99359fa5b41a134858ce2cf6db6b6e45ed17ffa4f91419db8416598aeca6ac071ce92e6520494c8c77972f2a55652587bf4ea5b34aeae20a80018d708ac04e3  0226-media-tegra-msenc-export-work-area-ranges-as-dma-buf.patch
+7419c6a7faaa1dda0133d8026351cb200aa9fb99f3eecf37a75bd7a811cc0f1b0f58d4c9162627e11b014874d63c3639e495e2fabc42e8bc9c7fb0a926a95ab3  0230-drm-tegra-dc-Allow-YUV-formats-on-the-Tegra124-prima.patch
+fbb13bd917ccf554ecc68bc22154b52924cd763927d9cdb6a393b5b0bf4d8db8d5b8b20e0d8c4fc908fcd24955c5a693f03d1ab203a752bf114cba92d485589e  0231-drm-tegra-dc-Advertise-block-linear-modifiers-on-Teg.patch
+1cac18bddcb4f8905f35f1fe0ad93095aeca3b4303d81aa8ee2c8737a08dcdfbd0369dc986bf7a0f0d5759745acbc299e1b9f6dba058d4de644dd2ad28544dfa  0232-drm-tegra-dc-Support-90-270-degree-rotation-on-Tegra.patch
+42b864a8460eddf4e082a94d1158a4e9e8d6bef9867fcddeaa17e9d96ec87ed17c1edfb0d7c5983dac03f0e0f267a90e75cffc51581bc975d16af858ffb77357  0233-drm-tegra-dc-Add-COLOR_ENCODING-and-COLOR_RANGE-plan.patch
+13c4675fb4f55800a20cdd40ba49da37fa2646628173874cd454d417976bda2d2ac042cdbe2c6a3fcb196c4f87f705955c376b23746aa1d27bee7135a568cd4c  0240-wifi-brcmfmac-sdio-runtime-switch-for-the-bus-sleep-.patch
+bff885ada32f80d60227c4c93019668519095bb135df71006814ad6e5746b102d72cbabdfab343f29d527818382e62fbf5df5e55344b95df6a11fb4d474f36a3  0241-ARM-tegra-mocha-ramoops-with-a-userspace-log-functio.patch
+93435327ccfd1d7eac88eee980062f44ddd0413c9a7d4c0d90e8ffeee52fc8134f6f54213cf0957f74f63b5a17e95c237ff2fb75345622157da2726594800c9b  0242-drm-nouveau-tegra-opt-in-to-GPU-rail-gating-at-run-t.patch
+9903ac120709cd55e7dabb909144098d257e7acd3476dfab3408d2ea71e1b126a6f30ef4f6fc337288d73d1cc07d22b268b2de86bd59bc663d932c2d95bb1a5d  0243-soc-tegra-pmc-extra-LP0-wake-events-for-wake-on-Wi-F.patch
+77f44216708b0a5dbed4a46f5db52d3e76499318156964b4a3adbf1c838612c3d741bbae82085018eb6b85825f5032918e56557bf129437494619d704223d930  0244-drm-panel-sharp-lq079l1sx01-add-a-30-Hz-mode-for-sta.patch
+3c37a6578ee1672f6884d163aa200f948454724ca9f52980c4c20e6aad0189f550ec65045c55ecd247795f8c9afad89944ea080e5fcf77fd5c274246f129cfb0  0245-gpio-tegra-don-t-unmask-a-pin-on-resume-that-the-IRQ.patch
+55f76b24304feec73b211d8ff26b72174b54a36d56df17a41629acd3d03dceb321b8f5dcd7b156a4fd65847182961b4e5d80a1306fdc4157aafa45907495af0b  0246-wifi-brcmfmac-sdio-bus-up-before-the-wiphy-resumes-r.patch
+211c7df6f2427b12986e4f98195b3fb42581b4df871eec57f003180288689d9c61781ff4aeba2f1a6f410d60a6e87f6f576225282724e38529b3d7e73a3a86f6  0247-pstore-ram-write-the-header-parity-of-an-empty-recor.patch
+cee96c8033eba39c6c523986a6271b1d43d0a5c931161e2960698a9f018320abe26f147fa62d75c79cff66218e56b87df469d38d565771e0ef331f46dc18a3e1  0248-ARM-tegra-mocha-run-the-Wi-Fi-SDIO-in-SDR50-not-SDR1.patch
+4054b252a66b25c32aee5bda37776df3c533a7166abc075756075e83fd7580cc03c3cb14bcc8f061125ba5e48b208665838b8df51b0053325c825223d3a8ea9e  0249-soc-tegra-pmc-take-the-PMC-from-the-seq_file-in-powe.patch
+23eac454cf8221e5968588d2b31a54498082a8e233b282d6ac1595be3f43c609b9d61b92cfe26da545939cf57a82930514ae0551464f9c5705da53cba5d70ae1  0250-thermal-tegra-soctherm-hold-the-GPU-sensor-while-the.patch
+ac19a1b9cf5a51ab917c072b9cebfe1851f051746173eb21b9e5f66e1d67055ab14c93891a59f82210d2dabe3d0c4f6afcb0232edcc63b4570fb48e9913e3522  0251-regulator-palmas-fix-LDO8-before-SMPS45-is-switched-.patch
+667cc79c3d4939e1f4c3c2f92d64853eeea943af198dd35b39546468f2a3daa16537275e17b3083375823604398c01f79ef3d19694fb0f84fe460958a282a661  0252-drm-nouveau-tegra-switch-vdd_gpu-off-while-the-GPU-i.patch
+7f48d8f74bf7a3aa5519830f51e1571803cdc24b3687351144d72705c152b0994c4e8271b6b11fbc60ce5d7c9fc8d3e872f0ef433f9bcf92a2c04f3752d7e916  0253-ARM-tegra-mocha-let-GPU-rail-gating-switch-vdd_gpu-o.patch
+2cd5c7946272b98a3ef7de5bdb82abfc27fa7d39251f37fb373b043ab027e31a78db930e26b2e414dda7b9d969ffe2e7d90baa1b47bd14a0b726a1a9719fd660  0254-drm-nouveau-tegra-bring-the-GPU-back-from-a-rail-pow.patch
+131f8c5ff3214f7d077dae40608780469399d99b832a85399dfc0b3a708b4fe3fc31986ec6249b7523546fe9f7c2d64f85e492406fd590a59a4e9618160d4c86  0255-ARM-tegra-mocha-give-nouveau-the-GPU-s-MC-client-res.patch
+bea782a90fee7ffe54311d0dffccb31d87bcfba183dd1a6ad0670e329f86d3ec7d96d97e0754817f92ab9167cb2c0e63fe9af73f77a56a95a809e85d4d5f99ff  0256-drm-nouveau-tegra-power-the-GPU-up-at-the-boot-volta.patch
+e3465d98f5b0c7408ef634fbf140fcc4a4b2fa665daf2335cad816aeacb71e39ec8bf881601100ef92e02647cc5db9916144e571a7032687c656e8fe256ba27b  0257-drm-nouveau-tegra-keep-the-fuse-clock-running-while-.patch
+072ef4d662b7878b2c16584326fe46b7eabc03e1dab59efb79b1a2bf4d2594c65665e16bc02ded8315e8074e18868265927ef1c55239df35c179ba1162244beb  0258-drm-nouveau-gr-gk20a-compare-only-the-TPC-field-in-t.patch
+737f41e1ce89498a65705bdced53f8ddb13cd472d3b8b38a3d492616a240921b5d6343d54c5598a9bcedf32920c53e1e034bff2bf51ee56583b9640f4bd5c5d1  0264-thermal-tegra-soctherm-GPU-and-MEM-share-one-shutdow.patch
+3bf61ce813be164325ae241a6e75b32be04d7834637bed7c9f10313c93c2c2c8ca2d56453613dcdd06b1e416ee1d8680e54bd745a2c0ebf9d48113eb00435d7a  0265-thermal-tegra-soctherm-change-a-HOT-trip-without-tak.patch
+100b18a1318cae27e65bc192f2c9160eaa6eff3294beb9b805b722653ed3a7a6dd2591d5d425cde37065232b4c121ee57109e0c369af05b71d871f58a4d7bb65  0266-thermal-tegra-soctherm-mask-the-level-0-interrupt-fo.patch
+46019a543acb719dd443bf26bbe1da728a79af8715e753bc7c3ca63b12faa0aa26d321af256714338b52c31e736bd277ff2d93d8d1ac9faf0f583c0fe2dd03d1  0267-thermal-tegra-soctherm-no-register-access-while-susp.patch
+2be143af2411d7e7f0493a86583facae2ef3982a2f3b3057077f18f7727b9931917ff433d03575bf38e000cccd77addcc140e3c7a73e25e2b14b535ac8226418  0268-thermal-tegra-tegra124-soctherm-hotspot-offsets-coun.patch
+f5e70920548fcb0dd4e9758d95f1c5b854cd41658857375ef6f777322bf5864fc3d814145f75d41f0b8c415c17443c1abf7901a345f9e43a9c84fe7c5c9a799c  0269-thermal-gov_step_wise-don-t-wrap-the-cooling-state-b.patch
+139d7e5dc0b3e332f47baa240ba37f17284a581fb69adca43a496617bee12c6c8137d0c22ad99b771ace64897f25080d445df13a0b3d2ac2b44509db8da82262  0270-soc-tegra-pmc-verify-the-thermal-reset-command-fix-i.patch
+031fc5c0c9c78e20e0801a4fe476d3d8b4e480c609b5ef9f5849ff2f3ee561e23d2ff68e49fe30ac91653c0d22bce49bb06cda1a21ad5b46df33179e5359e176  0271-memory-tegra124-emc-refresh-LPDDR3-faster-when-it-is.patch
+3955dc52567efb3b649ac9ca531395548d7818e4719a881d9117f834e6c1b648e27cb8dc8a2d0377cb270d911d0763172ecc7620b2a3c7625fe3e81d5f6f6baf  0272-ARM-tegra-mocha-poll-the-DRAM-refresh-rate-from-60-C.patch
+9f26c628254036b940915674aac320675d1a7744c916d6b2188d07071612a29dbdebdef3684b57d26d5df515743882344700dbe8b30ef9c239606575ef846761  0273-wifi-brcmfmac-sdio-wake-the-bus-from-function-1-on-r.patch
+f46db7f94c698bee8d1bf9a4304873005167bd3aacb77e95e24b271fb911c4d72aa9c49ba4ae620af9b9b5954a02cbad825f7b595a47c74a57eb7db8a26aed8a  0274-soc-tegra-pmc-arm-the-Wi-Fi-host-wake-LP0-event-with.patch
 "
