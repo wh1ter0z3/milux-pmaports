@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=114
+pkgrel=115
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -39,6 +39,7 @@ source="
 	90_device-xiaomi-mocha.gschema.override
 	90-mocha-sleep.conf
 	90-mocha-wifi-powersave.conf
+	90-mocha-ipv6.conf
 	90-mocha-journald.conf
 	90-mocha-watchdog.conf
 	90-mocha-crash.conf
@@ -196,6 +197,7 @@ package() {
 	install -Dm644 "$srcdir"/90_device-xiaomi-mocha.gschema.override -t "$pkgdir"/usr/share/glib-2.0/schemas/
 	install -Dm644 "$srcdir"/90-mocha-sleep.conf -t "$pkgdir"/usr/lib/systemd/sleep.conf.d/
 	install -Dm644 "$srcdir"/90-mocha-wifi-powersave.conf -t "$pkgdir"/usr/lib/NetworkManager/conf.d/
+	install -Dm644 "$srcdir"/90-mocha-ipv6.conf -t "$pkgdir"/usr/lib/NetworkManager/conf.d/
 	install -Dm644 "$srcdir"/90-mocha-journald.conf -t "$pkgdir"/usr/lib/systemd/journald.conf.d/
 	install -Dm644 "$srcdir"/90-mocha-watchdog.conf -t "$pkgdir"/usr/lib/systemd/system.conf.d/
 	install -Dm644 "$srcdir"/90-mocha-crash.conf -t "$pkgdir"/usr/lib/sysctl.d/
@@ -235,6 +237,7 @@ be3e97326e8cba197b6840d85a03f9d3b7631cf00a1e9335fbb29897aa3119f3e3b462e0dfdb1b1a
 fcb450cf21e9cba557f3bc58c0c1216a70942784eeb035d971f826145d053b888ac7292c8809700fc3d386fdf985ac59b51bbb22f21704a31a024e121b04831c  90_device-xiaomi-mocha.gschema.override
 baaf865e5a6fd7b533220928c4eb9ce7e2a98002702af9c76a03daed36e7f76c279c4950dca70a0d9357c1a2c8283147fffd76593ff270e2f4e162279492efb9  90-mocha-sleep.conf
 3e902e2dc0e26a735d65c1bbb101cd43b67a0faeaba940d704efd95cd846c2dbeae5b79b8ec6d5c138b28e1eb80e0468d6e3700298d120ba2910f4b89634b346  90-mocha-wifi-powersave.conf
+e8a30ba025e42bf68bd1c3bfba74b81ee566d15b0611057f7656cf8e49b08a19275ffe843e8cd21b31baf4c5e61bca1edf87489507249967e308ff48a3ce2eb3  90-mocha-ipv6.conf
 34036fe0e33407d58a9723448ebd89ba74e64c6c14592d385527047777245c06adfceaa5a51e68c59848acc07abd33b5e869f5cfc3b31e053c978920f9e640b0  90-mocha-journald.conf
 a21fc69bc090bc408548996530ac9f643fb3695613bd941a28d5f2019fb58afb303b62dc4816ccb5e89731a1fdd0cb0faa8f3697b529b13c28639545b8f7b541  90-mocha-watchdog.conf
 b704c23cd09c26089e8d5d86698a8950e766fd453bfc2f0591c89724375ec6cca4212201760b6fa8be7254f6efec5bb50040faf54bbd9a7ff47577785d836ad6  90-mocha-crash.conf
