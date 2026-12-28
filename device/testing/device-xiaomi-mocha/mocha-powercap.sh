@@ -6,6 +6,10 @@
 #  - launch boost (like Android's): a line "boost" written to /run/mocha-powercap.fifo (milux-home does on an app tap)
 #    gives the CPU the whole budget for BOOST_S seconds and pins its minimum to that clock (no ramp from 204 MHz):
 #    an app starts ~30 % faster at 2.1 GHz than at 1.2 GHz. The budget and the droop/thermal limits still apply.
+#  - video playback hint: a line "video" in the same FIFO (a player sends it every few seconds while it plays
+#    hardware-decoded video that needs little CPU/GPU) caps the CPU at VIDEO_CPU_KHZ and the GPU at VIDEO_GPU_HZ for
+#    VIDEO_S seconds. ondemand and simple_ondemand jump to the ceiling on every short burst (decode, a frame), and
+#    1.7 GHz / 612 MHz bursts at their voltages heat the tablet for work that 1 GHz / 396 MHz does in time.
 #  - reactive capping against the battery: a worn cell sags hard under load, so when VDD_BAT droops the clocks
 #    step down, and they climb back once it has recovered (like NVIDIA's sysedp reactive capping, in userspace)
 #  - heat is the kernel's: step-wise trips on soctherm's CPU sensor (85 C) and the TMP451 diode (80/83/90 C), then
@@ -64,6 +68,7 @@ OCV_SOC=(0 5 10 20 50 80 100); OCV_MV=(3400 3585 3739 3829 3959 4169 4350)   # t
 # the loop sleeps in read -t (no fork) on a FIFO: power-supply uevents (udevadm writes them in) and boost requests
 UDEV="udevadm monitor --kernel --subsystem-match=power_supply"
 FIFO=/run/mocha-powercap.fifo; BOOST_S=${BOOST_S:-6}; boost_until=0; bmin=0
+VIDEO_S=${VIDEO_S:-8}; VIDEO_CPU=${VIDEO_CPU_KHZ:-1020000}; VIDEO_GPU=${VIDEO_GPU_HZ:-396000000}; video_until=0
 rm -f $FIFO; mkfifo -m 0622 $FIFO                  # anyone may ask for a boost: it stays within the budget
 exec {T}<> $FIFO                                   # read-write: no EOF when a writer closes
 command -v udevadm > /dev/null && { $UDEV > $FIFO 2>/dev/null & }
@@ -103,6 +108,10 @@ busy() {     # sets want: cpu | gpu | bal, from CPU utilisation (/proc/stat) and
     (( ct - ct0 >= 40 )) && { util=$(( (cb - cb0) * 100 / (ct - ct0) )); cb0=$cb; ct0=$ct; }   # >= 0.1 s of 4 CPUs
     local gm gb=0 cbz=0 th=396000000
     read -r gc < $GPU/cur_freq 2>/dev/null || gc=0
+    # a runtime-suspended GPU (power-gated when idle) keeps reporting the clock it last ran at: idle, not busy
+    # (otherwise an idle desktop after any GPU burst counted as "gpu busy" and flip-flopped the ceilings)
+    { read -r grs < $GPU/device/power/runtime_status; } 2>/dev/null || grs=active
+    [ "$grs" = active ] || gc=0
     read -r gm < $GPU/max_freq 2>/dev/null || gm=$g               # effective ceiling: ours, or lower under thermal capping
     (( gm < th )) && th=$gm                                       # a GPU capped low is busy when pinned at its cap
     (( gc >= th && gc > 72000000 )) && gb=1
@@ -150,6 +159,8 @@ while :; do
     if read -t $t -u $T line; then
         case $line in
             boost*) (( EPOCHSECONDS >= boost_until )) && log "boost ${BOOST_S} s"; boost_until=$((EPOCHSECONDS + BOOST_S)) ;;
+            video*) (( EPOCHSECONDS >= video_until )) && log "video playback: CPU <= $((VIDEO_CPU/1000)) MHz, GPU <= $((VIDEO_GPU/1000000)) MHz"
+                    video_until=$((EPOCHSECONDS + VIDEO_S)) ;;
             *) ev=1 ;;                                # a power-supply uevent (charger in or out): act now
         esac
     elif (( $? <= 128 )); then exec {T}<&-; exec {T}<> <(:); log "uevent monitor gone: polling only"
@@ -210,6 +221,8 @@ while :; do
     c=${LCPU[$lvl]}; g=${LGPU[$lvl]}                              # reactive capping on droop
     (( c > bcap_c )) && c=$bcap_c; (( g > bcap_g )) && g=$bcap_g
     (( c > PC )) && c=$PC; (( g > PG )) && g=$PG
+    # video playback hint (a boost, e.g. an app launched over the video, wins)
+    if (( EPOCHSECONDS < video_until && !boosting )); then (( c > VIDEO_CPU )) && c=$VIDEO_CPU; (( g > VIDEO_GPU )) && g=$VIDEO_GPU; fi
     # mocha-charge-gate holds a nearly empty battery at a low CPU clock until the desktop may start
     [ -r /run/mocha-charge-gate ] && { read -r gc < /run/mocha-charge-gate; (( c > gc )) && c=$gc; }
     if [ "$c $g" != "$cur" ]; then
