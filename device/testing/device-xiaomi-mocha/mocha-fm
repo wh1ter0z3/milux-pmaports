@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
 # mocha-fm: BCM4354 FM radio on the Xiaomi Mi Pad (root). The headphone cable is the antenna.
-#   mocha-fm on [MHz] [speaker|headset|none]   start (default: the last station or 98.3, speaker)
+#   mocha-fm on [MHz] [speaker|headset|none]   start (default: the last station or 87.5, the bottom of the band, speaker)
 #   mocha-fm path speaker|headset|none | tune MHz | next | prev | vol 0-255|up|down | rssi | scan | rds [secs]
 #   mocha-fm rec start|stop|status | off
 # Sequence as stock MIUI (com.broadcom.fm, miui-trace-20261215/audio/logcat_fm_session.txt): FM chip on, codec FM
@@ -142,7 +142,7 @@ playing() { [ -f $RUN/hold.pid ] && kill -0 $(cat $RUN/hold.pid) 2>/dev/null; }
 
 case $1 in
 on)
-    F=${2:-$(cat $RUN/freq 2>/dev/null || echo 98.3)}; OUT=${3:-$(cat $RUN/output 2>/dev/null || echo speaker)}
+    F=${2:-$(cat $RUN/freq 2>/dev/null || echo 87.5)}; OUT=${3:-$(cat $RUN/output 2>/dev/null || echo speaker)}
     hciconfig $HCI up
     # enableFmNative: 0x00 = FM on | RDS on. Written once at power-up the RDS bit does not stick (reads back
     # 0x01): again once up.
@@ -216,7 +216,7 @@ scan)       # repeated hardware seeks up the band (as stock's auto-scan); prints
     done
     [ -f $RUN/freq ] && tune $(cat $RUN/freq) ;;
 next|prev)  # seek to the next station up or down from the current one
-    seek_setup; cur=$(khz $(cat $RUN/freq 2>/dev/null || echo 98.3))
+    seek_setup; cur=$(khz $(cat $RUN/freq 2>/dev/null || echo 87.5))
     r=$(seek_$( [ $1 = next ] && echo up || echo down ) $cur) && [ -n "$r" ] && set -- $r && tune $(echo $1 | awk '{ print $1 / 1000 }') && echo "$(cat $RUN/freq) MHz  $2 dBm" ;;
 off)
     # tolerate already-dead processes (set -e would stop here and skip the cleanup)
