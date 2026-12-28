@@ -1,0 +1,430 @@
+#!/sbin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+#
+# MiLux installer for Android recoveries (TWRP 3.x, TWRP 12.1, OrangeFox R12) on the Xiaomi Mi Pad 1 (mocha).
+# Run by the recovery as: update-binary <api> <fd> <zip>.
+#
+# Writes exactly three eMMC partitions, found by their GPT names: UDA (MiLux root), APP (MiLux /boot) and LNX
+# (upstream U-Boot, started by the stock bootloader). Never the partition table, boot0/boot1, the bootloader
+# partitions (NVC RMB EBT RBL DFI TOS WB0 ...), SOS (the recovery) or anything else. Before the first write it
+# checks the device, the partition layout, the trusted OS, the battery and every payload checksum; any failure
+# up to that point leaves the tablet exactly as it was. Every written slice is read back and compared.
+#
+# Plain POSIX sh: mksh (TWRP 12.1 / OrangeFox) and busybox ash (TWRP 3.x) run it. No shell arithmetic on byte
+# counts (mksh arithmetic is 32-bit): sizes are in 512-byte sectors or MiB. Tools come from the recovery; any that
+# is missing or fails its self-test is replaced by the busybox in this zip (milux/bin, run through its own musl
+# loader, so nothing has to be installed).
+
+OUTFD=$2
+ZIP=$3
+W=/tmp/milux-install
+LOG=/tmp/milux-install.log
+# mksh puts here-documents and command substitutions' temp files in TMPDIR, by default /data/local/tmp on UDA.
+# (Reference: arttttt's SmokeMainline installer, which documents this mksh behaviour.)
+TMPDIR=$W
+export TMPDIR
+umask 022
+
+WROTE=0          # 1 once the first byte went to the eMMC
+MOUNTED=""       # our own mount points, unmounted on exit
+ZIPDIR_WRITABLE=""
+
+# ---------------------------------------------------------------- output
+ui() {
+	if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+		printf 'ui_print %s\nui_print\n' "$*" > "/proc/self/fd/$OUTFD"
+	fi
+	printf '%s\n' "$*"
+	printf '%s\n' "$*" >> "$LOG"
+}
+log() { printf '%s\n' "$*" >> "$LOG"; }
+progress() {	# progress PERCENT
+	p=$1
+	[ "$p" -gt 100 ] && p=100
+	if [ "$p" -ge 100 ]; then f=1.00; elif [ "$p" -lt 10 ]; then f=0.0$p; else f=0.$p; fi
+	if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+		printf 'set_progress %s\n' "$f" > "/proc/self/fd/$OUTFD"
+	fi
+}
+cleanup() {
+	for m in $MOUNTED; do umount "$m" 2>/dev/null; done
+	MOUNTED=""
+	sync
+}
+die() {
+	ui " "
+	ui "ERROR: $*"
+	if [ "$WROTE" = 0 ]; then
+		ui "Nothing was written. The tablet is as it was."
+	else
+		ui "!!! The install stopped half way. Android is gone and MiLux is incomplete."
+		ui "!!! The recovery (SOS) and the bootloader were not touched: run this zip again,"
+		ui "!!! or restore your recovery backup (all partitions)."
+	fi
+	ui "Log: $LOG"
+	cleanup
+	save_log
+	exit 1
+}
+save_log() {
+	[ -n "$ZIPDIR_WRITABLE" ] && cp "$LOG" "$ZIPDIR_WRITABLE/milux-install.log" 2>/dev/null
+	return 0
+}
+
+# ---------------------------------------------------------------- tools
+NEED="cat cp cut dd grep gunzip gzip head ls mkdir mknod mount readlink rm sha256sum sleep stat sync tar tr umount unzip wc"
+zipget() { unzip -p "$ZIP" "$1"; }
+
+bb() { "$W/bin/ld-musl-armhf.so.1" "$W/bin/busybox" "$@"; }
+use_bb() {	# use_bb TOOL: route TOOL to the busybox in the zip
+	case " $FALLBACK " in *" $1 "*) return 0 ;; esac
+	[ "$BB_OK" = 1 ] || die "the recovery has no working '$1' and the busybox in the zip does not run"
+	eval "$1() { bb $1 \"\$@\"; }"
+	log "tool: $1 -> busybox in the zip"
+	FALLBACK="$FALLBACK $1"
+}
+
+setup_tools() {
+	command -v unzip >/dev/null 2>&1 || die "this recovery has no unzip"
+	mkdir -p "$W/bin" "$W/dev" || die "cannot create $W"
+	zipget milux/bin/busybox > "$W/bin/busybox" 2>/dev/null
+	zipget milux/bin/ld-musl-armhf.so.1 > "$W/bin/ld-musl-armhf.so.1" 2>/dev/null
+	chmod 755 "$W/bin/busybox" "$W/bin/ld-musl-armhf.so.1" 2>/dev/null
+	BB_OK=0
+	[ "$(bb echo milux 2>/dev/null)" = milux ] && BB_OK=1
+	log "busybox in the zip runs: $BB_OK"
+	FALLBACK=""
+	for t in $NEED; do
+		command -v "$t" >/dev/null 2>&1 || use_bb "$t"
+	done
+	# functional self-tests of what the installer relies on
+	[ "$(printf abc | sha256sum 2>/dev/null | cut -d ' ' -f 1)" = \
+	  ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ] || use_bb sha256sum
+	[ "$(zipget milux/selftest.gz 2>/dev/null | gunzip -c 2>/dev/null)" = milux ] || use_bb gunzip
+	[ "$(dd if=/dev/zero bs=1048576 count=2 2>/dev/null | wc -c | tr -d ' ')" = 2097152 ] || use_bb dd
+	[ "$(stat -c '%t %T' /dev/null 2>/dev/null)" = "1 3" ] || use_bb stat
+	[ "$(readlink -f / 2>/dev/null)" = / ] || use_bb readlink
+	[ "$(printf milux | gzip -c 2>/dev/null | gunzip -c 2>/dev/null)" = milux ] || use_bb gzip
+	# tar without -z: busybox tar -z execs an external gzip for compression, which a recovery may not have
+	mkdir -p "$W/tt/a" && echo milux > "$W/tt/a/f"
+	if ! tar -cf "$W/tt.tar" -C "$W/tt" a 2>/dev/null || [ "$(tar -xOf "$W/tt.tar" a/f 2>/dev/null)" != milux ]; then
+		use_bb tar
+	fi
+	rm -rf "$W/tt" "$W/tt.tar"
+	[ -z "$FALLBACK" ] || ui "Using the zip's busybox for:$FALLBACK"
+}
+
+# ---------------------------------------------------------------- device facts
+prop() {	# prop NAME: a recovery property, from getprop or the prop files
+	v=""
+	command -v getprop >/dev/null 2>&1 && v=$(getprop "$1" 2>/dev/null)
+	if [ -z "$v" ]; then
+		for f in /prop.default /default.prop /system/etc/prop.default /vendor/build.prop; do
+			[ -f "$f" ] || continue
+			v=$(grep "^$1=" "$f" 2>/dev/null | head -n 1 | cut -d = -f 2-)
+			[ -n "$v" ] && break
+		done
+	fi
+	printf '%s' "$v"
+}
+
+ue() {	# ue SYSFS_BLOCK_NAME KEY: a value from its uevent
+	grep "^$2=" "/sys/class/block/$1/uevent" 2>/dev/null | head -n 1 | cut -d = -f 2-
+}
+
+DISK=""
+part_by_name() {	# part_by_name NAME -> sysfs name (mmcblk0p29) on $DISK
+	for u in /sys/class/block/*/uevent; do
+		[ "$(grep '^PARTNAME=' "$u" 2>/dev/null | cut -d = -f 2-)" = "$1" ] || continue
+		n=${u%/uevent}; n=${n##*/}
+		if [ -z "$DISK" ] || [ "${n%p*}" = "$DISK" ]; then printf '%s' "$n"; return 0; fi
+	done
+	return 1
+}
+
+node_for() {	# node_for SYSFS_NAME -> a block device node with the right major:minor
+	maj=$(ue "$1" MAJOR); min=$(ue "$1" MINOR)
+	[ -n "$maj" ] && [ -n "$min" ] || return 1
+	want="$(printf '%x %x' "$maj" "$min")"
+	for d in "/dev/block/$1" "/dev/$1"; do
+		[ -b "$d" ] && [ "$(stat -c '%t %T' "$d" 2>/dev/null)" = "$want" ] && { printf '%s' "$d"; return 0; }
+	done
+	rm -f "$W/dev/$1"
+	mknod "$W/dev/$1" b "$maj" "$min" 2>/dev/null || return 1
+	printf '%s' "$W/dev/$1"
+}
+
+devnum() {	# devnum SYSFS_NAME: st_dev as the kernel encodes it (new_encode_dev)
+	maj=$(ue "$1" MAJOR); min=$(ue "$1" MINOR)
+	echo $(( (min & 255) | (maj << 8) | ((min >> 8) << 20) ))
+}
+
+# ---------------------------------------------------------------- mounts
+# every mount whose source is one of the target partitions (or a FUSE/sdcardfs view of /data) is unmounted,
+# deepest first; a busy one stops the install before anything is written
+unmount_targets() {
+	rev=""
+	while read -r src mp fstype rest; do
+		rev="$src $mp $fstype
+$rev"
+	done < /proc/mounts
+	printf '%s' "$rev" > "$W/mounts.rev"
+	while read -r src mp fstype; do
+		[ -n "$mp" ] || continue
+		hit=0
+		case $fstype in
+			sdcardfs|esdfs|fuse|fuse.*)
+				case $mp in /sdcard|/sdcard/*|/storage/*|/mnt/runtime/*|/mnt/user/*|/data/*) hit=1 ;; esac ;;
+		esac
+		if [ $hit = 0 ] && [ -b "$src" ]; then
+			r=$(stat -L -c '%t %T' "$src" 2>/dev/null)
+			for t in $TARGET_RDEVS; do [ "$r" = "$(echo "$t" | tr : ' ')" ] && hit=1; done
+		fi
+		[ $hit = 1 ] || continue
+		log "unmount $mp ($src $fstype)"
+		umount "$mp" 2>>"$LOG" || die "cannot unmount $mp (busy). Unmount it in the recovery's Mount menu and try again."
+	done < "$W/mounts.rev"
+	# check: nothing of ours is still mounted
+	while read -r src mp fstype rest; do
+		[ -b "$src" ] || continue
+		r=$(stat -L -c '%t %T' "$src" 2>/dev/null)
+		for t in $TARGET_RDEVS; do
+			[ "$r" = "$(echo "$t" | tr : ' ')" ] && die "$src is still mounted on $mp"
+		done
+	done < /proc/mounts
+}
+
+# ---------------------------------------------------------------- start
+rm -rf "$W"
+mkdir -p "$W"
+: > "$LOG"
+ui " "
+ui "MiLux installer for the Xiaomi Mi Pad 1"
+[ -f "$ZIP" ] || die "cannot read the zip ($ZIP)"
+setup_tools
+progress 1
+
+# ---- manifest
+zipget milux/manifest > "$W/manifest" 2>/dev/null || die "milux/manifest missing from the zip"
+VERSION=$(grep '^version ' "$W/manifest" | cut -d ' ' -f 2)
+EXPECT_DEV=$(grep '^device ' "$W/manifest" | cut -d ' ' -f 2)
+LAYOUT=$(grep '^layout ' "$W/manifest" | cut -d ' ' -f 2-)
+[ -n "$VERSION" ] && [ -n "$EXPECT_DEV" ] && [ -n "$LAYOUT" ] || die "the manifest is incomplete"
+ui "Version: $VERSION"
+log "recovery: twrp=$(prop ro.twrp.version) fox=$(prop ro.build.fox_id)$(prop ro.orangefox.version)" \
+	"android=$(prop ro.build.version.release) kernel=$(cat /proc/version 2>/dev/null)"
+
+# ---- 1. device
+ui "Checking the device..."
+D1=$(prop ro.product.device); D2=$(prop ro.build.product); D3=$(prop ro.product.name)
+log "props: ro.product.device=$D1 ro.build.product=$D2 ro.product.name=$D3"
+if [ -z "$D1$D2$D3" ]; then
+	ui "  (the recovery reports no device name; checking the partition layout only)"
+else
+	case " $D1 $D2 $D3 " in
+		*" $EXPECT_DEV "*|*" omni_$EXPECT_DEV "*|*" twrp_$EXPECT_DEV "*|*" fox_$EXPECT_DEV "*) ;;
+		*) die "this is not a Mi Pad 1 ($EXPECT_DEV): the recovery says '$D1 $D2 $D3'" ;;
+	esac
+fi
+
+# ---- 2. partition layout (GPT names, by number, on one eMMC)
+U=$(part_by_name UDA) || die "no partition named UDA: not a Mi Pad 1 layout"
+DISK=${U%p*}
+t=$(cat "/sys/block/$DISK/device/type" 2>/dev/null)
+[ -z "$t" ] || [ "$t" = MMC ] || die "$DISK is not the eMMC ($t)"
+i=0
+for name in $LAYOUT; do
+	i=$((i + 1))
+	got=$(ue "${DISK}p$i" PARTNAME)
+	[ "$got" = "$name" ] || die "unexpected partition table: ${DISK}p$i is '$got', expected '$name'. Not written."
+done
+[ -e "/sys/class/block/${DISK}p$((i + 1))" ] && die "unexpected partition table: more than $i partitions on $DISK"
+log "layout: $i partitions on $DISK as expected"
+
+TARGET_RDEVS=""
+for name in LNX APP UDA; do
+	n=$(part_by_name $name) || die "partition $name not found"
+	num=$(grep "^part $name " "$W/manifest" | cut -d ' ' -f 3)
+	minsec=$(grep "^part $name " "$W/manifest" | cut -d ' ' -f 4)
+	[ "$n" = "${DISK}p$num" ] || die "$name is $n, expected ${DISK}p$num"
+	sec=$(cat "/sys/class/block/$n/size")
+	[ "$sec" -ge "$minsec" ] || die "$name is too small: $sec sectors, the image needs $minsec"
+	node=$(node_for "$n") || die "no device node for $name ($n)"
+	eval "DEV_$name=\$node; SYS_$name=\$n"
+	TARGET_RDEVS="$TARGET_RDEVS $(printf '%x:%x' "$(ue "$n" MAJOR)" "$(ue "$n" MINOR)")"
+	ui "  $name = $n ($((sec / 2048)) MiB) -> $node"
+done
+
+# ---- 3. the zip must not live on a partition this install overwrites
+ZREAL=$(readlink -f "$ZIP" 2>/dev/null); [ -n "$ZREAL" ] || ZREAL=$ZIP
+case $ZREAL in
+	/sdcard/*|/data/*|/storage/emulated/*|/mnt/runtime/*|/mnt/user/*|/system/*|/system_root/*)
+		die "the zip is on internal storage ($ZREAL), which this install erases. Copy it to a microSD card or USB stick, or use adb sideload." ;;
+esac
+zd=$(stat -L -c %d "$ZREAL" 2>/dev/null)
+for name in LNX APP UDA; do
+	eval "n=\$SYS_$name"
+	[ "$zd" = "$(devnum "$n")" ] && die "the zip is stored on $name, which this install erases. Copy it to a microSD card or USB stick."
+done
+ZIPDIR=${ZREAL%/*}
+case $ZREAL in
+	/external_sd/*|/usb-otg/*|/usbstorage/*|/usb_otg/*|/sdcard1/*|/external_SD/*)
+		[ -w "$ZIPDIR" ] && ZIPDIR_WRITABLE=$ZIPDIR ;;
+esac
+ui "  zip: $ZREAL"
+
+# ---- 4. trusted OS: the MiLux kernel needs the PSCI 0.2 TLK (it is never written here)
+n=$(part_by_name TOS) || die "partition TOS not found"
+tnode=$(node_for "$n") || die "no device node for TOS"
+dd if="$tnode" of="$W/tos.bin" bs=1048576 2>/dev/null || die "cannot read TOS"
+th=$(sha256sum "$W/tos.bin" | cut -d ' ' -f 1)
+log "TOS sha256 $th"
+if grep -q "^tos-sha256 $th" "$W/manifest"; then
+	ui "  trusted OS: the PSCI 0.2 TLK MiLux is tested with"
+elif grep -q psci_t124 "$W/tos.bin" 2>/dev/null; then
+	ui "  trusted OS: a PSCI TLK of an unknown build (MiLux is tested with the Feb 2017 PSCI 0.2 build)"
+else
+	rm -f "$W/tos.bin"
+	die "the trusted OS (TOS) has no PSCI support. MiLux needs the PSCI 0.2 TOS that LineageOS 18.1/19.1 for the Mi Pad installs. This zip never writes TOS; see the install guide."
+fi
+rm -f "$W/tos.bin"
+
+# ---- 5. battery
+cap=""; online=0
+for ps in /sys/class/power_supply/*; do
+	[ -f "$ps/type" ] || continue
+	case $(cat "$ps/type" 2>/dev/null) in
+		Battery) [ -z "$cap" ] && cap=$(cat "$ps/capacity" 2>/dev/null) ;;
+		Mains|USB|USB_*) [ "$(cat "$ps/online" 2>/dev/null)" = 1 ] && online=1 ;;
+	esac
+done
+if [ -n "$cap" ]; then
+	ui "  battery: $cap %$([ $online = 1 ] && echo ', charging')"
+	if [ "$cap" -lt 50 ] && { [ $online = 0 ] || [ "$cap" -lt 25 ]; }; then
+		die "charge the battery first (at least 50 %, or 25 % with the charger connected)"
+	fi
+else
+	ui "  battery: unknown (cannot read it); keep the charger connected"
+fi
+progress 3
+
+# ---- 6. every payload checksum, before anything is written
+ui "Checking the images in the zip (a few minutes)..."
+TOTAL=0; NSL=0
+while read -r kind part off len raw gz file; do
+	[ "$kind" = slice ] || continue
+	TOTAL=$((TOTAL + len)); NSL=$((NSL + 1))
+done < "$W/manifest"
+[ $NSL -gt 0 ] || die "the manifest lists no images"
+k=0
+while read -r kind part off len raw gz file; do
+	[ "$kind" = slice ] || continue
+	k=$((k + 1))
+	h=$(zipget "milux/payload/$file" | sha256sum | cut -d ' ' -f 1)
+	[ "$h" = "$gz" ] || die "checksum mismatch in the zip: $file (download it again)"
+	progress $((3 + k * 17 / NSL))
+done < "$W/manifest"
+ui "  $NSL image parts OK"
+
+# ---- 7. unmount everything on the targets
+unmount_targets
+
+# ---- 8. save this tablet's own speaker / Bluetooth / camera files from Android (APP), if they are there
+FW=""
+mkdir -p "$W/stock" "$W/fw/etc" "$W/fw/vendor/lib"
+if mount -o ro -t ext4 "$DEV_APP" "$W/stock" 2>/dev/null || mount -o ro -t f2fs "$DEV_APP" "$W/stock" 2>/dev/null ||
+	mount -o ro "$DEV_APP" "$W/stock" 2>/dev/null; then
+	MOUNTED="$W/stock $MOUNTED"
+	# MIUI keeps them in /system/etc/firmware; system-as-root images have them one level down, and some ROMs under
+	# vendor/. Packed as etc/firmware + vendor/lib, the layout milux-firmware-import (and flash.sh) use.
+	for base in "$W/stock" "$W/stock/system"; do
+		for d in etc/firmware vendor/etc/firmware vendor/firmware; do
+			[ -f "$base/$d/tfa9890_boot.patch" ] || continue
+			log "stock firmware: ${base#$W/stock}/$d"
+			cp -a "$base/$d" "$W/fw/etc/" 2>>"$LOG" && { [ -d "$W/fw/etc/firmware" ] || mv "$W/fw/etc/${d##*/}" "$W/fw/etc/firmware"; } &&
+				{ cp -a "$base/vendor/lib/libnvodm_imager.so" "$W/fw/vendor/lib/" 2>/dev/null || true; } &&
+				tar -cf "$W/fw.tar" -C "$W/fw" etc vendor 2>>"$LOG" &&
+				gzip -c "$W/fw.tar" > "$W/milux-stock-firmware.tar.gz" 2>>"$LOG" && FW=$W/milux-stock-firmware.tar.gz
+			rm -f "$W/fw.tar"
+			break 2
+		done
+	done
+	umount "$W/stock" 2>>"$LOG" || die "cannot unmount the Android system partition"
+	MOUNTED=""
+fi
+rm -rf "$W/fw"
+if [ -n "$FW" ]; then
+	ui "  saved this tablet's speaker, Bluetooth and camera files from Android"
+	[ -n "$ZIPDIR_WRITABLE" ] && cp "$FW" "$ZIPDIR_WRITABLE/milux-stock-firmware.tar.gz" 2>/dev/null &&
+		ui "  (a copy is next to the zip: milux-stock-firmware.tar.gz, keep it)"
+else
+	ui "  no Android firmware found on APP (Android already gone?): the speakers stay silent until"
+	ui "  you run milux-firmware-import with a backup of Android's system (see the install guide)"
+fi
+progress 20
+
+# ---------------------------------------------------------------- write
+ui " "
+ui "Writing MiLux. Do not turn the tablet off."
+WROTE=1
+done_mib=0
+while read -r kind part off len raw gz file; do
+	[ "$kind" = slice ] || continue
+	eval "dev=\$DEV_$part"
+	# 64 KiB blocks: toybox dd reading a pipe with bs=1M failed with EFAULT in the fox_12.1 test (under qemu;
+	# not seen natively, but small blocks cost nothing and the read-back below checks every byte anyway)
+	zipget "milux/payload/$file" | gunzip -c | dd of="$dev" bs=65536 seek=$((off * 16)) conv=notrunc 2>>"$LOG"
+	done_mib=$((done_mib + len))
+	progress $((20 + done_mib * 60 / TOTAL))
+	log "wrote $file -> $part @ ${off} MiB"
+done < "$W/manifest"
+sync
+ui "  written; reading everything back..."
+
+# ---------------------------------------------------------------- verify by reading back
+for name in LNX APP UDA; do
+	eval "dev=\$DEV_$name"
+	blockdev --flushbufs "$dev" 2>/dev/null
+done
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+done_mib=0
+while read -r kind part off len raw gz file; do
+	[ "$kind" = slice ] || continue
+	eval "dev=\$DEV_$part"
+	h=$(dd if="$dev" bs=65536 skip=$((off * 16)) count=$((len * 16)) 2>/dev/null | sha256sum | cut -d ' ' -f 1)
+	[ "$h" = "$raw" ] || die "read-back mismatch on $part at $off MiB ($file)"
+	done_mib=$((done_mib + len))
+	progress $((80 + done_mib * 17 / TOTAL))
+done < "$W/manifest"
+ui "  every part reads back correctly"
+
+# ---------------------------------------------------------------- firmware onto the new /boot (APP, ext2)
+if [ -n "$FW" ]; then
+	mkdir -p "$W/boot"
+	if mount -t ext2 "$DEV_APP" "$W/boot" 2>/dev/null || mount -t ext4 "$DEV_APP" "$W/boot" 2>/dev/null; then
+		MOUNTED="$W/boot"
+		if [ -f "$W/boot/extlinux/extlinux.conf" ] && cp "$FW" "$W/boot/milux-stock-firmware.tar.gz" 2>>"$LOG" &&
+			[ "$(sha256sum "$W/boot/milux-stock-firmware.tar.gz" | cut -d ' ' -f 1)" = "$(sha256sum "$FW" | cut -d ' ' -f 1)" ]; then
+			ui "  the firmware is on /boot: MiLux installs it at the first start"
+		else
+			rm -f "$W/boot/milux-stock-firmware.tar.gz"
+			ui "  could not put the firmware on /boot; install it later with milux-firmware-import"
+		fi
+		sync
+		umount "$W/boot" 2>>"$LOG"
+		MOUNTED=""
+	else
+		ui "  could not mount the new /boot to add the firmware; install it later with milux-firmware-import"
+	fi
+fi
+progress 100
+cleanup
+ui " "
+ui "MiLux $VERSION is installed."
+ui "Reboot -> System. Do NOT wipe or format Data now (that is MiLux's root),"
+ui "and do not let the recovery install its app. The first start takes a few"
+ui "minutes: it grows the root filesystem, installs the firmware and restarts once."
+save_log
+rm -rf "$W"
+exit 0
