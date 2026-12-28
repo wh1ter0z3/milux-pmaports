@@ -11,6 +11,10 @@ Files: [`release/make-recovery-zip.sh`](../release/make-recovery-zip.sh) (builde
 [`release/recovery/update-binary`](../release/recovery/update-binary) (the installer),
 [`release/audit-rootfs.sh`](../release/audit-rootfs.sh) (release audit of the root image),
 [`release/test/test-recovery-zip.sh`](../release/test/test-recovery-zip.sh) (offline test, OCI).
+Boot logo step: [`release/recovery/bootlogo.sh`](../release/recovery/bootlogo.sh),
+[`release/bootlogo/milux-bootlogo.c`](../release/bootlogo/milux-bootlogo.c) (+ `build-helper.sh`, the pictures),
+[`release/test/test-bootlogo.sh`](../release/test/test-bootlogo.sh) (offline test, no root). See
+[Boot logo](#boot-logo-rbl--boot0).
 
 ## Recommendation in short
 
@@ -20,10 +24,12 @@ Files: [`release/make-recovery-zip.sh`](../release/make-recovery-zip.sh) (builde
   This is the same layout `flash.sh` and the running dev tablet use (read on the tablet 2026-12-28: `/` =
   `mmcblk0p29` `pmOS_root`, `/boot` = `mmcblk0p26` `pmOS_boot`, LNX = the `Mocha-UBoot` boot image, whose first
   661504 bytes are byte-identical to `u-boot-mocha-upstream.img` from the 2026-12-23 release build).
-- **Never touched:** the partition table (both GPT copies), `mmcblk0boot0/boot1`, every bootloader and firmware
-  partition (NVC RMB EBT RBL DFI **TOS** EKS FB WB0 MSC USP MDM MLO MRO BKB PST MDA LOG MRW BKC BKD), LN1, **SOS
+- **Never touched:** the partition table (both GPT copies), `mmcblk0boot1`, every bootloader and firmware
+  partition (NVC RMB EBT DFI EKS FB WB0 MSC USP MDM MLO MRO BKB PST MDA LOG MRW BKC BKD), LN1, **SOS
   (the recovery itself, so the user can always get back into it)**, BKE, AP1, CAC. The offline test proves it
-  byte for byte. The partition table is **not** needed: the stock layout already has the three partitions, and
+  byte for byte. Exceptions, each with a backup next to the zip first: **TOS** when it holds another TLK (see
+  below), and the **boot logo step** (RBL p4 and the 64 BCT copies in `mmcblk0boot0`, only on the exact stock
+  bootloader MiLux was tested with; EBT stays stock as the fallback). The partition table is **not** needed: the stock layout already has the three partitions, and
   the zip refuses to run on any other layout.
 - **Payload:** raw filesystem images, cut into 128 MiB slices, each gzip-compressed and stored in the zip;
   written with `dd` straight to the partitions. Root filesystem shrunk to its minimum (rounded up to 128 MiB) and
@@ -51,7 +57,7 @@ partitions with the same filesystems; only the root filesystem is smaller in the
 
 | # | name | size | zip |
 |---|---|---|---|
-| 1-5 | NVC RMB EBT RBL DFI | 2-8 MiB | never (bootloaders, BCT) |
+| 1-5 | NVC RMB EBT RBL DFI | 2-8 MiB | never, except RBL (p4) in the boot logo step |
 | 6 | TOS | 4 MiB | never; **read** to check it is a PSCI TLK |
 | 7-21 | EKS FB WB0 MSC USP MDM MLO MRO BKB PST MDA LOG MRW BKC BKD | 1-32 MiB | never (BKB holds the factory Wi-Fi/BT addresses) |
 | 22 | **LNX** | 20 MiB | **U-Boot** (Android boot image, zero-padded to the full 20 MiB) |
@@ -60,7 +66,7 @@ partitions with the same filesystems; only the root filesystem is smaller in the
 | 27-28 | AP1 CAC | 4.4 MiB / 384 MiB | never |
 | 29 | **UDA** | 13742637056 B (26841088 sectors) | **MiLux root**, ext4 at its start, grown at the first boot |
 
-`mmcblk0boot0`/`boot1` (4 MiB each) exist and are never opened. The 64 GB model has a larger UDA (**VERIFY**: same
+`mmcblk0boot0`/`boot1` (4 MiB each) exist; boot1 is never opened, boot0 only by the boot logo step. The 64 GB model has a larger UDA (**VERIFY**: same
 29 names?); the zip accepts any UDA at least as big as the root image, but the name list must match exactly.
 
 **Trusted OS (TOS, p6).** The dev tablet's TOS holds NVIDIA's TLK built "Feb 16 2017" with
@@ -128,7 +134,15 @@ milux/bin/busybox, milux/bin/ld-musl-armhf.so.1, milux/bin/SOURCES.txt
                         Alpine armv7 busybox 1.38.0-r13 + musl 1.2.6-r7, unmodified, the fallback for any tool
                         a recovery lacks (run as `ld-musl-armhf.so.1 busybox <applet>`, nothing is installed)
 milux/payload/uda.NNN.gz, app.NNN.gz, lnx.000.gz    the images, 128 MiB raw per slice, stored (not deflated)
+milux/payload/tos.img.gz                            the tested PSCI 0.2 TLK (written only over another TLK)
+milux/bootlogo/milux-bootlogo   the logo tool, armv7, static (musl), ~46 KB, built from release/bootlogo/
+milux/bootlogo/bootlogo.sh      the logo step, sourced by update-binary
+milux/bootlogo/bootlogo.bin.gz  MiLux's two pictures as raw B G R 0 pixels (42 KB); SOURCES.txt
 ```
+
+The manifest also lists `bootlogo-file NAME SHA256` for the three logo files (checked with the payload, before any
+write), `bootlogo-data SHA256` (the unpacked pixels) and `bootlogo-rbl SHA256` (the patched RBL it must produce).
+`BOOTLOGO=0` builds a zip without the step.
 
 Write order: UDA, APP, LNX last. Until LNX changes, the stock boot path still points at Android's kernel; if the
 install dies earlier, the recovery is untouched either way.
@@ -167,7 +181,9 @@ install dies earlier, the recovery is untouched either way.
 11. Mount the new APP (ext2) read-write and add `milux-stock-firmware.tar.gz`; the image's
     `milux-firmware-firstboot.service` installs it at the first boot (`milux-firmware-import`), deletes it and
     restarts once. The same hand-off `flash.sh` uses.
-12. Print what to do next; save the log next to the zip when the card is writable.
+12. Boot logo, last of all (see [Boot logo](#boot-logo-rbl--boot0)): only on the tested stock bootloader, with
+    backups next to the zip; every other case prints "boot logo unchanged: <reason>" and the install still succeeds.
+13. Print what to do next; save the log next to the zip when the card is writable.
 
 Errors before step 9 print "Nothing was written. The tablet is as it was." After that: a loud message that Android
 is gone, the recovery and bootloader are intact, run the zip again or restore the backup.
@@ -175,6 +191,93 @@ is gone, the recovery and bootloader are intact, run the zip again or restore th
 POSIX details that matter on these shells: no shell arithmetic on byte counts (mksh's is 32-bit; everything is in
 sectors or MiB), `/proc/self/fd/$OUTFD` for `ui_print` (mksh cannot redirect to fd > 9), no `local`, no arrays,
 `while read; done < file` (no pipeline subshells), no GNU options.
+
+## Boot logo (RBL + boot0)
+
+The power-on "MI" picture lives inside Xiaomi's bootloader (no logo partition; research in the workbench,
+`notes/boot-logo.md`). The installer replaces it with the MiLux logo (128x120, and the 506x656 fastboot picture) on
+every tablet that runs the exact stock bootloader the dev tablet runs, as the last step of the install. Done by hand
+on the dev tablet on 2026-12-28: the MiLux logo shows at power-on (so nvtboot tries RBL first and accepts the
+re-signed BCT).
+
+**No Xiaomi code in the zip.** The zip ships MiLux's own pixels (`bootlogo.bin.gz`, = `release/bootlogo/*.png` as
+B G R 0), the tool and the expected hashes. `milux-bootlogo` patches the tablet's own RBL and re-signs the tablet's
+own BCT. AES-128, AES-CMAC and SHA-256 are in the tool (from FIPS-197, RFC 4493, FIPS 180-4; known-answer self-test
+on every run), no libraries.
+
+**What changes.** RBL (p4, one of the two identical 8 MiB copies of the stock bootloader): the pixels of the two
+picture records (0x831dc.., 0x92204..; 1,389,184 bytes; headers and code untouched), giving exactly the image tested
+on the dev tablet (sha256 `5e661c6c…`). boot0: in each of the 64 BCT copies (0x0, 0x2000, then every 0x4000 to
+0xf8000) the CMAC field of bootloader entry 2 (RBL, at 0x1da4 + 0x1c) = AES-CMAC (zero key) of the new RBL's first
+4 MiB, and the BCT signature at 0x310 = CMAC over [0x6b0, 0x2000); 32 bytes per copy, nothing else (the tool asserts
+it). EBT (p3) and BCT entry 3 (EBT's CMAC) stay stock: nvtboot falls back to EBT if RBL is rejected.
+
+**Checks before any write** (any failure = "boot logo unchanged", nothing written, install succeeds):
+- an empty file `milux-keep-mi-logo` next to the zip: skipped (keep the Mi logo);
+- the zip is on a writable microSD card / USB stick (the backups go there; `adb sideload` skips the logo);
+- the logo files' sha256 match the manifest; the tool runs and passes its self-test;
+- EBT = p3 at sector 12288, RBL = p4 at 28672, both 16384 sectors; `<disk>boot0` and `boot1` are 8192 sectors
+  (the BCT addresses the bootloader by block number counted from the start of boot0);
+- `milux-bootlogo check RBL EBT BOOT0` says `stock`: EBT and RBL sha256 = the stock `a5810b32…` (all 8 MiB); all 64
+  BCT copies identical and each signature valid with the zero key (this also proves the key and offsets are right
+  for this unit); entries 2 and 3 have the tested block numbers (1408, 896), length 4 MiB, load/entry 0x80108000
+  and attributes (9, 8); both hold CMAC(stock) = `d554334c…`. `milux` (already done) skips quietly; anything else is
+  `unknown` and skipped;
+- `ro_lock_until_next_power_on` of boot0 is 0, and `force_ro` can be set to 0 and back to 1;
+- the patched RBL hashes to the manifest's value, the new BCT passes `check` as `milux`;
+- the backups are written next to the zip and read back: `milux-rbl-backup-<sha12>.img` (8 MiB) and
+  `milux-boot0-backup-<sha12>.img` (4 MiB), named after the first 12 hex digits of their sha256 (`a5810b329bf8`,
+  and `1f6cb0edb78e` for the dev tablet's boot0);
+- RBL and boot0 are read a second time and must still match.
+
+**Writes**, in this order: RBL (all 8 MiB), `sync`, `blockdev --flushbufs`, drop caches, read back and compare, up
+to 3 attempts. Then `echo 0 > /sys/block/mmcblk0boot0/force_ro`, the 64 BCT slots (8 KiB each, nothing between
+them), read back all 4 MiB, up to 3 attempts (and one whole-image write), `force_ro` back to 1. Order rationale:
+until boot0 changes, the BCT still holds the stock RBL's CMAC, so a half-written or patched RBL is rejected and
+nvtboot starts EBT; EBT and its BCT entry are stock in every intermediate state. If RBL does not verify: the
+backup goes back (verified) and the install ends normally with the Mi logo. If boot0 does not verify: boot0's
+backup, then RBL's go back. If a restore does not verify either: "DO NOT REBOOT" with the exact restore commands,
+and the installer exits with an error (MiLux itself is installed by then).
+
+**Restore the Mi logo** (TWRP / OrangeFox terminal, in the folder with the backups, e.g. `cd /external_sd`; the
+names carry the hashes of the backups, the installer prints them):
+
+```sh
+echo 0 > /sys/block/mmcblk0boot0/force_ro
+dd if=milux-boot0-backup-1f6cb0edb78e.img of=/dev/block/mmcblk0boot0 bs=65536
+echo 1 > /sys/block/mmcblk0boot0/force_ro
+dd if=milux-rbl-backup-a5810b329bf8.img of=/dev/block/mmcblk0p4 bs=65536     # p4 = RBL
+sync
+sha256sum /dev/block/mmcblk0boot0 /dev/block/mmcblk0p4    # must equal the hashes in the two file names (full)
+```
+
+Do it in this order and without a reboot in between (between the two writes RBL is rejected and EBT starts, the
+same intermediate state as during the install). A TWRP backup does not include RBL or boot0, so keep the two files.
+(Flashing a MIUI fastboot ROM from the stock fastboot probably rewrites the bootloader and BCT too: **VERIFY**.)
+
+**Residual risk.**
+- Power loss during the RBL write: the BCT still hashes the stock RBL, so nvtboot rejects the half-written RBL and
+  starts the stock EBT ("Instance[%d] bootloader is corrupted trying for next Instance !"). This fallback is in
+  nvtboot's strings but **was not tested on hardware** (VERIFY: on the dev tablet, stock boot0 + MiLux RBL must boot
+  with the Mi logo from EBT).
+- Power loss during the boot0 write (64 x 8 KiB, well under a second): copies are mixed old/new; the Boot ROM
+  uses the first copy whose signature verifies and a torn copy fails its signature, so it boots with either the
+  old BCT (RBL rejected -> EBT) or the new one (MiLux RBL). Only if no copy verified would the tablet stay in APX;
+  then the recovery is RCM (`tegrarcm` with the backup BCT, needs the motherboard test pad), not something a user
+  can do easily.
+- RBL rejected for another reason (a unit whose nvtboot checks differently): nvtboot falls back to the untouched
+  stock EBT (same VERIFY as above).
+- The patched RBL itself is byte-identical to the one running on the dev tablet; only the pixels differ from stock.
+
+**Tests.** `release/test/test-bootlogo.sh` (no root; the stock dumps from `LOGO_ORIG`, private, never committed;
+skipped with a notice without them): the tool reproduces the dev tablet's images exactly (RBL `5e661c6c…`, boot0
+`8070a67a…`, the Python reference `make-boot-logo.py`'s output), an independent Python `cryptography` check of every
+BCT copy, `check` on 12 damaged inputs (all `unknown`), the patch commands refuse non-tested inputs; then
+`bootlogo.sh` on fake block files under dash, busybox ash and bash --posix, with force_ro emulated (boot0 writes fail
+while it is 1) and injected write faults (RBL / boot0 write corrupt once -> originals back; always -> "DO NOT
+REBOOT"). `make-recovery-zip.sh` runs it on the armv7 tool under qemu when `LOGO_ORIG` is set.
+`test-recovery-zip.sh` adds full-install cases logo-stock (OrangeFox profile), logo-stock-bb (TWRP 3 busybox),
+logo-milux, logo-unknown, logo-badbct (minimal busybox) and logo-optout.
 
 ## First boot
 
@@ -278,7 +381,8 @@ with 2 GB RAM. Replace Android; the way back is the recovery backup.
    also System Image / all) to the microSD card or a computer. `flash.sh`'s TWRP route and
    `image/check-partitions.sh` do the same from fastboot.
 2. To go back: boot the recovery (Power + Volume Up; the zip never touches it), **Restore** the backup (Boot =
-   LNX, System = APP, Data = UDA), reboot. Or flash a MIUI fastboot ROM from the stock fastboot mode, or reinstall
+   LNX, System = APP, Data = UDA), reboot. The Mi logo comes back only with the two bootloader backups (see
+   [Boot logo](#boot-logo-rbl--boot0)); Android does not need it. Or flash a MIUI fastboot ROM from the stock fastboot mode, or reinstall
    LineageOS for the Mi Pad from the recovery.
 
 ## Building and testing (OCI)
@@ -385,6 +489,12 @@ Per recovery (official TWRP 3.4.0, Artem's TWRP, Artem's OrangeFox R12.0):
    `/etc/machine-id` new, `ssh` off.
 6. Way back: restore the backup from step 0 in the same recovery and boot Android once.
 7. Sideload once (`adb sideload MiLux-…zip`) in one recovery that supports it.
+8. Boot logo (on a tablet with the stock bootloader; the dev tablet already has it and must print "MiLux
+   (already)"): before installing note `sha256sum /dev/block/mmcblk0p3 /dev/block/mmcblk0p4 /dev/block/mmcblk0boot0`
+   and `cat /sys/block/mmcblk0boot0/force_ro`; after the install the screen shows "boot logo: MiLux (written and
+   verified)", the two backups are on the card with the noted hashes, p3 is unchanged, force_ro is 1 again; power on
+   shows the MiLux logo. Run once with `milux-keep-mi-logo` next to the zip (nothing changes). Prove the EBT
+   fallback once on the dev tablet before the release (see the residual risk in [Boot logo](#boot-logo-rbl--boot0)).
 
 ## Open questions
 

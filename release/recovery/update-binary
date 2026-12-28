@@ -5,11 +5,13 @@
 # MiLux installer for Android recoveries (TWRP 3.x, TWRP 12.1, OrangeFox R12) on the Xiaomi Mi Pad 1 (mocha).
 # Run by the recovery as: update-binary <api> <fd> <zip>.
 #
-# Writes exactly three eMMC partitions, found by their GPT names: UDA (MiLux root), APP (MiLux /boot) and LNX
-# (upstream U-Boot, started by the stock bootloader). Never the partition table, boot0/boot1, the bootloader
-# partitions (NVC RMB EBT RBL DFI TOS WB0 ...), SOS (the recovery) or anything else. Before the first write it
-# checks the device, the partition layout, the trusted OS, the battery and every payload checksum; any failure
-# up to that point leaves the tablet exactly as it was. Every written slice is read back and compared.
+# Writes three eMMC partitions, found by their GPT names: UDA (MiLux root), APP (MiLux /boot) and LNX (upstream
+# U-Boot, started by the stock bootloader); TOS only when it holds another NVIDIA TLK (backup first). Last of all,
+# and only on the exact stock bootloader MiLux was tested with, the boot logo step (bootlogo.sh) changes RBL (one
+# of the two stock bootloader copies) and the BCT copies in boot0; EBT, the other copy, stays stock as the fallback.
+# Never the partition table, boot1, NVC RMB EBT DFI WB0 ..., SOS (the recovery) or anything else. Before the first
+# write it checks the device, the partition layout, the trusted OS, the battery and every payload checksum; any
+# failure up to that point leaves the tablet exactly as it was. Every write is read back and compared.
 #
 # Plain POSIX sh: mksh (TWRP 12.1 / OrangeFox) and busybox ash (TWRP 3.x) run it. No shell arithmetic on byte
 # counts (mksh arithmetic is 32-bit): sizes are in 512-byte sectors or MiB. Tools come from the recovery; any that
@@ -143,8 +145,10 @@ part_by_name() {	# part_by_name NAME -> sysfs name (mmcblk0p29) on $DISK
 	return 1
 }
 
-node_for() {	# node_for SYSFS_NAME -> a block device node with the right major:minor
-	maj=$(ue "$1" MAJOR); min=$(ue "$1" MINOR)
+node_for() {	# node_for SYSFS_NAME [UEVENT_FILE] -> a block device node with the right major:minor
+	uf=${2:-/sys/class/block/$1/uevent}
+	maj=$(grep '^MAJOR=' "$uf" 2>/dev/null | head -n 1 | cut -d = -f 2-)
+	min=$(grep '^MINOR=' "$uf" 2>/dev/null | head -n 1 | cut -d = -f 2-)
 	[ -n "$maj" ] && [ -n "$min" ] || return 1
 	want="$(printf '%x %x' "$maj" "$min")"
 	for d in "/dev/block/$1" "/dev/$1"; do
@@ -348,6 +352,13 @@ while read -r kind part off len raw gz file; do
 	progress $((3 + k * 17 / NSL))
 done < "$W/manifest"
 ui "  $NSL image parts OK"
+# the boot logo files (tool, script, MiLux's pixels); no Xiaomi code is in the zip
+mkdir -p "$W/bootlogo"
+while read -r kind name sha; do
+	[ "$kind" = bootlogo-file ] || continue
+	zipget "milux/bootlogo/$name" > "$W/bootlogo/$name" 2>/dev/null
+	[ "$(sha256sum "$W/bootlogo/$name" | cut -d ' ' -f 1)" = "$sha" ] || die "checksum mismatch in the zip: $name (download it again)"
+done < "$W/manifest"
 
 # ---- 7. unmount everything on the targets
 unmount_targets
@@ -461,6 +472,47 @@ if [ -n "$FW" ]; then
 	else
 		ui "  could not mount the new /boot to add the firmware; install it later with milux-firmware-import"
 	fi
+fi
+
+# ---------------------------------------------------------------- boot logo, last of all (bootlogo.sh)
+# Only after MiLux and the TOS are written and verified: a failed install never reaches the bootloader. Every
+# reason to skip (unknown bootloader, no writable card for the backups, milux-keep-mi-logo next to the zip, ...)
+# leaves RBL and boot0 untouched and the install succeeds with the Mi logo.
+bootlogo() {
+	[ -f "$W/bootlogo/bootlogo.sh" ] && [ -f "$W/bootlogo/milux-bootlogo" ] || return 0
+	. "$W/bootlogo/bootlogo.sh"
+	ui "Boot logo..."
+	BL_OPTOUT=0; [ -e "$ZIPDIR/milux-keep-mi-logo" ] && BL_OPTOUT=1
+	BL_BAKDIR=$ZIPDIR_WRITABLE
+	BL_HELPER=$W/bootlogo/milux-bootlogo; chmod 755 "$BL_HELPER"
+	BL_DATA=$W/bootlogo/bootlogo.bin
+	BL_MILUX_SHA=$(grep '^bootlogo-rbl ' "$W/manifest" | cut -d ' ' -f 2)
+	raw=$(grep '^bootlogo-data ' "$W/manifest" | cut -d ' ' -f 2)
+	gunzip -c "$W/bootlogo/bootlogo.bin.gz" > "$BL_DATA" 2>>"$LOG" && [ -n "$raw" ] && [ -n "$BL_MILUX_SHA" ] &&
+		[ "$(sha256sum "$BL_DATA" | cut -d ' ' -f 1)" = "$raw" ] || { bl_skip "the zip's logo data does not unpack"; return 0; }
+	# EBT = p3, RBL = p4 at 6 and 14 MiB, boot0 and boot1 4 MiB each: the BCT addresses the bootloader by block
+	# number counted from the start of boot0, so these must be exactly as on the tested tablet
+	r=$(part_by_name RBL); e=$(part_by_name EBT)
+	[ "$r" = "${DISK}p4" ] && [ "$e" = "${DISK}p3" ] &&
+		[ "$(cat "/sys/class/block/$r/start" 2>/dev/null)" = 28672 ] && [ "$(cat "/sys/class/block/$r/size" 2>/dev/null)" = 16384 ] &&
+		[ "$(cat "/sys/class/block/$e/start" 2>/dev/null)" = 12288 ] && [ "$(cat "/sys/class/block/$e/size" 2>/dev/null)" = 16384 ] ||
+		{ bl_skip "the bootloader partitions are not where MiLux expects them"; return 0; }
+	BOOT0_SYS=/sys/block/${DISK}boot0
+	[ "$(cat "$BOOT0_SYS/size" 2>/dev/null)" = 8192 ] && [ "$(cat "/sys/block/${DISK}boot1/size" 2>/dev/null)" = 8192 ] ||
+		{ bl_skip "this recovery shows no eMMC boot partitions"; return 0; }
+	RBL_DEV=$(node_for "$r") && EBT_DEV=$(node_for "$e") && BOOT0_DEV=$(node_for "${DISK}boot0" "$BOOT0_SYS/uevent") ||
+		{ bl_skip "no device node for the bootloader"; return 0; }
+	log "bootlogo: RBL $RBL_DEV EBT $EBT_DEV boot0 $BOOT0_DEV ($BOOT0_SYS)"
+	bootlogo_step
+}
+bootlogo
+if [ $? = 2 ]; then
+	ui " "
+	ui "MiLux is installed, but the bootloader must be restored as shown above before a reboot."
+	ui "Log: $LOG"
+	cleanup
+	save_log
+	exit 1
 fi
 progress 100
 cleanup

@@ -17,6 +17,10 @@
 #   TOS_IMAGE   the tested TOS partition image (4 MiB, the PSCI 0.2 TLK): the installer writes it when the tablet
 #               holds another NVIDIA TLK (stock MIUI's 2015 build has no PSCI 0.2). Must hash to the tested value.
 #               Reference: Artem Bambalov (arttttt), TosForPSCI-0.2 (redistribution terms: VERIFY, docs/RECOVERY-ZIP.md)
+#   BOOTLOGO=0  leave the boot logo step out of the zip (default 1: milux-bootlogo, armv7 static, built here from
+#               release/bootlogo/milux-bootlogo.c, + bootlogo.sh + MiLux's pixels; no Xiaomi bytes)
+#   LOGO_ORIG   dir with the stock RBL.img EBT.img boot0.img dumps (private, never in a repository): if set, the
+#               armv7 helper is tested against them under qemu-arm-static (test/test-bootlogo.sh) before packing
 #
 # What it does to the images (file contents are not changed): /boot is shrunk to BOOT_MIB, the root filesystem to
 # its minimum rounded up to 128 MiB (the tablet's initramfs grows it to the whole UDA partition at the first boot),
@@ -47,6 +51,9 @@ LAYOUT="NVC RMB EBT RBL DFI TOS EKS FB WB0 MSC USP MDM MLO MRO BKB PST MDA LOG M
 TOS_TESTED=a43f82678f9d8897a27f577b99545c2e9a325c2979cc074ff7df7d6758c7aed4
 TOS_KNOWN="$TOS_TESTED ${TOS_SHA256:-}"
 TOS_IMAGE=${TOS_IMAGE:-$HOME/milux-recovery-zip/tos/tos-psci-0.2.bin}
+BOOTLOGO=${BOOTLOGO:-1}
+BL_MILUX_RBL=5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891   # stock RBL + MiLux pictures
+BL_DATA_RAW=47af6b773ae1c293f4b47e4b62809e7bac82c2f0ad80689e34866ddb64d94e07    # bootlogo.bin
 [ -f "$TOS_IMAGE" ] || { echo "make-recovery-zip: TOS_IMAGE $TOS_IMAGE missing" >&2; exit 1; }
 [ "$(stat -c %s "$TOS_IMAGE")" = 4194304 ] && [ "$(sha256sum "$TOS_IMAGE" | cut -d ' ' -f 1)" = "$TOS_TESTED" ] ||
 	{ echo "make-recovery-zip: TOS_IMAGE is not the tested 4 MiB PSCI 0.2 TLK" >&2; exit 1; }
@@ -147,6 +154,34 @@ mkslices LNX "$WORK/lnx.img" lnx
 # the trusted OS image (written by the installer only over another NVIDIA TLK, last of all)
 gzip -9 -n -c "$TOS_IMAGE" > "$Z/milux/payload/tos.img.gz"
 
+# the boot logo step: the tool, the script, MiLux's own pixels
+if [ "$BOOTLOGO" = 1 ]; then
+	echo "== boot logo"
+	mkdir -p "$Z/milux/bootlogo"
+	sh "$HERE/bootlogo/build-helper.sh" "$WORK/milux-bootlogo" armv7
+	[ "$(gunzip -c "$HERE/bootlogo/bootlogo.bin.gz" | sha256sum | cut -d ' ' -f 1)" = "$BL_DATA_RAW" ] ||
+		{ echo "bootlogo.bin.gz is not the tested picture data" >&2; exit 1; }
+	if [ -n "${LOGO_ORIG:-}" ]; then
+		HELPER=$WORK/milux-bootlogo HELPER_QEMU=qemu-arm-static BLTEST=$WORK/bootlogo-test LOGO_ORIG=$LOGO_ORIG \
+			bash "$HERE/test/test-bootlogo.sh" > "$OUT/bootlogo-test-$VERSION.txt" 2>&1 ||
+			{ tail -n 20 "$OUT/bootlogo-test-$VERSION.txt"; echo "the boot logo test failed" >&2; exit 1; }
+		tail -n 1 "$OUT/bootlogo-test-$VERSION.txt"
+		rm -rf "$WORK/bootlogo-test"
+	fi
+	install -m 755 "$WORK/milux-bootlogo" "$Z/milux/bootlogo/milux-bootlogo"
+	install -m 644 "$HERE/recovery/bootlogo.sh" "$Z/milux/bootlogo/bootlogo.sh"
+	install -m 644 "$HERE/bootlogo/bootlogo.bin.gz" "$Z/milux/bootlogo/bootlogo.bin.gz"
+	{
+		echo "milux-bootlogo: built from release/bootlogo/milux-bootlogo.c (GPL-3.0-or-later, MiLux),"
+		echo "  linked statically with musl ($(cat "$WORK/milux-bootlogo.musl"), MIT, https://musl.libc.org)"
+		echo "bootlogo.sh: release/recovery/bootlogo.sh (GPL-3.0-or-later)"
+		echo "bootlogo.bin.gz: MiLux's boot logo (128x120) and fastboot picture (506x656) as raw B G R 0 pixels,"
+		echo "  = release/bootlogo/*.png. No Xiaomi code or data is in this zip: the tool patches the tablet's own"
+		echo "  bootloader copy (RBL) and re-signs the tablet's own BCT."
+	} > "$Z/milux/bootlogo/SOURCES.txt"
+	rm -f "$WORK/milux-bootlogo" "$WORK/milux-bootlogo.musl"
+fi
+
 {
 	echo "format 1"
 	echo "version $VERSION"
@@ -154,6 +189,13 @@ gzip -9 -n -c "$TOS_IMAGE" > "$Z/milux/payload/tos.img.gz"
 	echo "layout $LAYOUT"
 	for h in $TOS_KNOWN; do echo "tos-sha256 $h"; done
 	echo "tos-image $TOS_TESTED $(sha256sum "$Z/milux/payload/tos.img.gz" | cut -d ' ' -f 1) tos.img.gz"
+	if [ "$BOOTLOGO" = 1 ]; then
+		for f in milux-bootlogo bootlogo.sh bootlogo.bin.gz; do
+			echo "bootlogo-file $f $(sha256sum "$Z/milux/bootlogo/$f" | cut -d ' ' -f 1)"
+		done
+		echo "bootlogo-data $BL_DATA_RAW"
+		echo "bootlogo-rbl $BL_MILUX_RBL"
+	fi
 	echo "part LNX 22 $(( $(stat -c %s "$WORK/lnx.img") / 512 ))"
 	echo "part APP 26 $(( $(stat -c %s "$WORK/app.img") / 512 ))"
 	echo "part UDA 29 $(( $(stat -c %s "$WORK/uda.img") / 512 ))"
@@ -176,9 +218,12 @@ MiLux $VERSION for the Xiaomi Mi Pad 1 (mocha): installer for TWRP / OrangeFox.
 
 THIS ERASES ANDROID AND ALL DATA ON THE TABLET. Back up all partitions in the recovery first.
 Put this zip on a microSD card or USB stick (not internal storage) or use adb sideload, then
-Install it from the recovery. It writes UDA (MiLux root), APP (MiLux /boot) and LNX (U-Boot)
-only, after checking the device, the partition layout, the trusted OS, the battery and every
-checksum. Guide: https://github.com/wh1ter0z3/milux-pmaports/blob/main/docs/INSTALL.md
+Install it from the recovery. It writes UDA (MiLux root), APP (MiLux /boot) and LNX (U-Boot),
+and TOS when needed, after checking the device, the partition layout, the trusted OS, the
+battery and every checksum. Last, on the stock bootloader only, it puts the MiLux logo into the
+bootloader (RBL and the BCT in boot0; backups go next to the zip). To keep the Mi logo, put an
+empty file named milux-keep-mi-logo next to the zip.
+Guide: https://github.com/wh1ter0z3/milux-pmaports/blob/main/docs/INSTALL.md
 EOF
 (cd "$Z" && find . -type f ! -name SHA256SUMS | sort | sed 's|^\./||' | xargs sha256sum > milux/SHA256SUMS)
 

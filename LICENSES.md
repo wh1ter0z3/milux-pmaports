@@ -25,4 +25,7 @@ author lines. Each own file says which applies in its `SPDX-License-Identifier` 
    pmos-spin Plymouth script. They have no header; their licence and attribution are TBD.
 2. **`gstnb12glconvert.c` and `nb12-egltest.c`** are our own code but already had LGPL-2.1-or-later and MIT headers;
    they were kept. Change them to GPL-3.0-or-later too? (LGPL is the usual choice for GStreamer elements.)
-3. **Artwork** (charger theme images): origin recorded above, licence TBD.
+3. **Artwork** (charger theme images, and the boot logo pictures in `release/bootlogo/`: `logo-milux-128x120.png`,
+   `fastboot-milux-506x656.png` and their raw pixels `bootlogo.bin.gz`, made from the same MiLux splash art): origin
+   recorded above, licence TBD. `release/bootlogo/milux-bootlogo.c` and `release/recovery/bootlogo.sh` are
+   GPL-3.0-or-later (SPDX headers).

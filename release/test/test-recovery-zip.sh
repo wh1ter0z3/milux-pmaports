@@ -17,6 +17,14 @@
 #    stock files); then the first boot is emulated (e2fsck -p + resize2fs, what the initramfs runs) and the grown
 #    filesystem must be clean, fill UDA and hold the same files as the build's root image;
 #  - refusal cases: exit status 1, the expected message, and nothing changed at all.
+# The eMMC boot partitions are faked too: boot0 is a 4 MiB file on its own loop device, and a tmpfs over the chroot's
+# /sys/block holds <disk>/device/type (MMC), <disk>boot0/{uevent,size,force_ro,ro_lock_until_next_power_on} and
+# <disk>boot1/size, the way an MMC kernel shows them. boot0 is in every "must not change" set. Boot logo cases
+# (logo-*) put the stock EBT/RBL/boot0 dumps (LOGO_ORIG, private, never in a repository; the cases are skipped with
+# a notice without them) on the fake eMMC: logo-stock must end with RBL = the tested MiLux RBL, boot0 = the tested
+# BCT, EBT stock, force_ro 1 and verified backups next to the zip; the other logo cases must change nothing on
+# RBL/EBT/boot0 and still install. (force_ro itself is not enforced by a loop device: test-bootlogo.sh, which needs
+# no root, emulates it and injects write faults.)
 # Recovery profiles:
 #  fox     OrangeFox fox_12.1 userland (mksh, toybox, ziptool unzip, toolbox getprop) from a real fox_12.1 ramdisk,
 #          its aarch64 binaries run through qemu (qwrap); Artem-style /dev/block/platform/sdhci-tegra.3/by-name/LNX
@@ -25,7 +33,7 @@
 #  minimal busybox ash with only basic applets: no sha256sum/tar/stat, a broken gunzip, no getprop, no prop files:
 #          the installer must fall back to the busybox in the zip
 # Settings: ZIP (default: newest MiLux-*-recovery.zip in OUT), OUT (default ~/milux-recovery-zip/out), BASE,
-# FOXROOT (unpacked fox_12.1 ramdisk), CASES (default: all).
+# FOXROOT (unpacked fox_12.1 ramdisk), TESTDIR (default BASE/test), CASES (default: all), LOGO_ORIG (dir with the stock RBL.img EBT.img boot0.img).
 set -u
 U=${SUDO_USER:-ubuntu}
 H=$(getent passwd "$U" | cut -d: -f6)
@@ -37,8 +45,13 @@ FOXROOT=${FOXROOT:-$BASE/recoveries/fox-gts3/root}
 TOOLS=${TOOLS:-$BASE/work/tools}            # armv7 busybox/musl/e2fsprogs from make-recovery-zip.sh
 SRCROOT=${SRCROOT:-}                        # the build's original root image, for the file-tree comparison
 HERE=$(cd "$(dirname "$0")" && pwd)
-T=$BASE/test
-CASES=${CASES:-"fox-ok twrp3-ok minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout"}
+T=${TESTDIR:-$BASE/test}
+CASES=${CASES:-"fox-ok twrp3-ok minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
+LOGO_ORIG=${LOGO_ORIG:-$BASE/bootlogo-orig}
+STOCK_RBL=a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0
+STOCK_B0=1f6cb0edb78e7ccec29080d5d6a573b17319b20ce9ba0a6507bce33b5b52bfa7
+MILUX_RBL=5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891
+MILUX_B0=8070a67ab93c1b1547e65288a0ab4f1344663a1ace8e2ed20fe5b2f3dab2f6d6
 TOSIMG=${TOSIMG:-$HOME/milux-recovery-zip/tos/tos-psci-0.2.bin}   # the tested TLK the zip writes over another TLK
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo -E)" >&2; exit 1; }
 [ -f "$ZIP" ] || { echo "no zip" >&2; exit 1; }
@@ -130,6 +143,7 @@ snap() {	# snap LOOP FILE
 		dd if="$L" bs=512 count=34 status=none | sha256sum | sed 's/-$/gpt-primary/'
 		dd if="$L" bs=512 skip=$((EMMC_SECTORS - 33)) count=33 status=none | sha256sum | sed 's/-$/gpt-backup/'
 		for i in $(seq 1 21) 23 24 25 27 28; do echo "$(sha256sum < "${L}p$i" | cut -d' ' -f1) p$i"; done
+		echo "$(sha256sum < "$LB0" | cut -d' ' -f1) boot0"
 		# APP and UDA past the images
 		s=$(cat /sys/class/block/${n}p26/size)
 		echo "$(dd if="${L}p26" bs=1M skip=$APP_MIB status=none | sha256sum | cut -d' ' -f1) p26-tail"
@@ -153,6 +167,9 @@ mk_fox() {	# mk_fox ROOT
 	rm -rf "$1"; cp -a "$FOXROOT" "$1"
 	mkdir -p "$1/usr/bin" "$1/external_sd" "$1/data" "$1/sdcard" "$1/system_root" "$1/tmp"
 	cp /usr/bin/qemu-aarch64-static "$1/usr/bin/"
+	# armv7 programs from the zip (busybox, milux-bootlogo) run natively on the tablet; here through binfmt_misc,
+	# whose qemu-arm interpreter must exist inside the chroot
+	cp /usr/bin/qemu-arm-static "$1/usr/bin/"
 	for f in $(find "$1/system/bin" "$1/sbin" -type f ! -name 'linker*'); do
 		if head -c 4 "$f" | grep -q ELF; then mv "$f" "$f.aarch64"; cp "$T/qwrap" "$f"; fi
 	done
@@ -187,14 +204,16 @@ mk_bb() {	# mk_bb ROOT minimal|full
 }
 
 # ---- one case
-# run_case NAME PROFILE EXPECT(ok|fail) PATTERN [options: props=FILE fw=0 zip=NAME tos=stock battery=CAP:ONLINE busy=1 layout=bad]
+# run_case NAME PROFILE EXPECT(ok|fail) PATTERN [options: props=FILE fw=0 zip=NAME tos=stock battery=CAP:ONLINE busy=1 layout=bad
+#   logo=stock|milux|unknown|badbct optout=1 logopat=PATTERN]
 run_case() {
 	name=$1 prof=$2 expect=$3 pat=$4; shift 4
 	props="ro.product.device=mocha
-ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=good; zipwhere=sd
+ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=good; zipwhere=sd; logo=""; optout=0; logopat=""
 	for o in "$@"; do case $o in
 		props=*) props=${o#props=} ;; fw=*) fw=${o#fw=} ;; zip=*) zipn=${o#zip=} ;; tos=*) tos=${o#tos=} ;;
 		battery=*) bat=${o#battery=} ;; busy=*) busy=${o#busy=} ;; layout=*) layout=${o#layout=} ;; zipwhere=*) zipwhere=${o#zipwhere=} ;;
+		logo=*) logo=${o#logo=} ;; optout=*) optout=${o#optout=} ;; logopat=*) logopat=${o#logopat=} ;;
 	esac; done
 	C=$T/case-$name; rm -rf "$C"; mkdir -p "$C"
 	cp --sparse=always "$PR" "$C/emmc.img"
@@ -207,6 +226,23 @@ ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=
 	elif [ "$tos" = notlk ]; then	# no TLK at all: an unknown state the zip must not overwrite
 		head -c 4194304 /dev/zero | dd of="${L}p6" conv=notrunc status=none
 	fi
+	# eMMC boot0 (its own loop device) and the stock bootloader for the logo cases
+	cp "$B0PR" "$C/boot0.img"
+	case $logo in
+		stock|unknown|badbct)
+			dd if="$LOGO_ORIG/EBT.img" of="${L}p3" bs=1M conv=notrunc status=none
+			dd if="$LOGO_ORIG/RBL.img" of="${L}p4" bs=1M conv=notrunc status=none
+			cp "$LOGO_ORIG/boot0.img" "$C/boot0.img" ;;
+		milux)
+			dd if="$LOGO_ORIG/EBT.img" of="${L}p3" bs=1M conv=notrunc status=none
+			dd if="$T/rbl-milux.img" of="${L}p4" bs=1M conv=notrunc status=none
+			cp "$T/boot0-milux.img" "$C/boot0.img" ;;
+	esac
+	[ "$logo" = unknown ] && printf '\001' | dd of="${L}p4" bs=1 seek=$((0x600000)) conv=notrunc status=none
+	[ "$logo" = badbct ] && printf '\377' | dd of="$C/boot0.img" bs=1 seek=$((0x4000 * 6 + 0x310)) conv=notrunc status=none
+	LB0=$(losetup --show -f "$C/boot0.img")
+	b0mm=$(stat -c '%t %T' "$LB0"); B0MAJ=$((0x${b0mm% *})); B0MIN=$((0x${b0mm#* }))
+	if [ "$optout" = 1 ]; then m=$(mktemp -d); mount -o loop "$SD" "$m"; : > "$m/milux-keep-mi-logo"; umount "$m"; rmdir "$m"; fi
 	if [ "$zipwhere" = internal ]; then	# the zip on Android's internal storage (/data/media/0 = /sdcard)
 		m=$(mktemp -d); mount "${L}p29" "$m"; cp "$ZIP" "$m/media/0/$zipn"; umount "$m"; rmdir "$m"
 	fi
@@ -222,6 +258,7 @@ ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=
 				mm=$(stat -c '%t %T' "${L}p$a"); mknod "$R/dev/block/${n}p$a" b $((0x${mm% *})) $((0x${mm#* }))
 				ln -s "../../../${n}p$a" "$R/dev/block/platform/sdhci-tegra.3/by-name/$d"
 			done <<< "$(tr '|' '\n' <<< "$GPT")"
+			mknod "$R/dev/block/${n}boot0" b $B0MAJ $B0MIN
 			DATADEV=/dev/block/${n}p29; SYSDEV=/dev/block/${n}p26; SYSMP=/system_root ;;
 		*)
 			mkdir -p "$R/dev/block/platform/sdhci-tegra.3/by-name"
@@ -237,6 +274,13 @@ set -u
 mount -t proc proc "$R/proc"
 mount --bind /sys "$R/sys"
 mount -t tmpfs tmpfs "$R/sys/class/power_supply"
+# the MMC view of the fake eMMC: device type, boot0 (force_ro 1, as after every boot), boot1
+mount -t tmpfs tmpfs "$R/sys/block"
+mkdir -p "$R/sys/block/$n/device" "$R/sys/block/${n}boot0" "$R/sys/block/${n}boot1"
+echo MMC > "$R/sys/block/$n/device/type"
+printf 'MAJOR=%s\nMINOR=%s\nDEVNAME=%s\nDEVTYPE=disk\n' $B0MAJ $B0MIN ${n}boot0 > "$R/sys/block/${n}boot0/uevent"
+echo 8192 > "$R/sys/block/${n}boot0/size"; echo 8192 > "$R/sys/block/${n}boot1/size"
+echo 1 > "$R/sys/block/${n}boot0/force_ro"; echo 0 > "$R/sys/block/${n}boot0/ro_lock_until_next_power_on"
 if [ -n "$bat" ]; then
 	mkdir -p "$R/sys/class/power_supply/battery" "$R/sys/class/power_supply/ac"
 	echo Battery > "$R/sys/class/power_supply/battery/type"; echo "${bat%:*}" > "$R/sys/class/power_supply/battery/capacity"
@@ -253,10 +297,12 @@ if [ "$busy" = 1 ]; then ( cd "$R/data/local/tmp" && exec sleep 600 ) & BUSYPID=
 unzip -p "$R/external_sd/$zipn" META-INF/com/google/android/update-binary > "$R/tmp/updater"; chmod 755 "$R/tmp/updater"
 ZP=/external_sd/$zipn; [ "$zipwhere" = internal ] && ZP=/sdcard/$zipn
 start=\$(date +%s)
-chroot "$R" /tmp/updater 3 47 "\$ZP" 47>"$C/outfd.txt" >"$C/stdout.txt" 2>"$C/stderr.txt"
+# a hung case (qemu) fails with rc 124 instead of stopping the whole run
+timeout -k 30 1800 chroot "$R" /tmp/updater 3 47 "\$ZP" 47>"$C/outfd.txt" >"$C/stdout.txt" 2>"$C/stderr.txt"
 echo \$? > "$C/rc"
 echo \$(( \$(date +%s) - start )) > "$C/seconds"
 cp "$R/tmp/milux-install.log" "$C/install.log" 2>/dev/null
+cat "$R/sys/block/${n}boot0/force_ro" > "$C/force_ro.after"
 [ "$busy" = 1 ] && kill \$BUSYPID
 grep -E " $R/" /proc/mounts | awk '{print \$2}' | sort -r | while read m; do umount "\$m" 2>/dev/null; done
 exit 0
@@ -275,18 +321,23 @@ EOF
 		[ "$rc" = 0 ] || { verdict=FAIL; why="$why rc=$rc;"; }
 		grep -q "$pat" "$C/stdout.txt" || { verdict=FAIL; why="$why message '$pat' missing;"; }
 		snap "$L" "$C/after.txt"
+		skip='^$'                       # snapshot lines this case may change
 		if [ "$tos" = stock ]; then	# TOS must be exactly the tested TLK now, everything else untouched
+			skip=' p6$'
 			[ "$(sha256sum < "${L}p6" | cut -d' ' -f1)" = "$(sha256sum < "$TOSIMG" | cut -d' ' -f1)" ] &&
 				why="$why TOS = tested TLK;" || { verdict=FAIL; why="$why TOS != tested TLK;"; }
 			grep -q "trusted OS written and verified" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS confirmation;"; }
 			grep -q "backup of the old one" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS backup message;"; }
-			for f in before after; do grep -v ' p6$' "$C/$f.txt" > "$C/$f.not6"; done
-			head -n $(wc -l < "$C/after.not6") "$C/before.not6" | cmp -s - "$C/after.not6" ||
-				{ verdict=FAIL; why="$why UNTOUCHABLE AREA CHANGED (besides TOS);"; }
-		else
-		head -n $(wc -l < "$C/after.txt") "$C/before.txt" | cmp -s - "$C/after.txt" ||
-			{ verdict=FAIL; why="$why UNTOUCHABLE AREA CHANGED: $(diff <(head -n $(wc -l < "$C/after.txt") "$C/before.txt") "$C/after.txt" | grep '^>' | awk '{print $3}' | tr '\n' ' ');"; }
 		fi
+		if [ "$logo" = stock ] && [ "$optout" = 0 ]; then	# RBL and boot0 = the tested MiLux images, EBT stock, backups on the card
+			skip=' (p4|boot0)$'
+			check_logo "$L" "$C" && why="$why $(cat "$C/logocheck");" || { verdict=FAIL; why="$why logo: $(cat "$C/logocheck");"; }
+		fi
+		for f in before after; do grep -Ev "$skip" "$C/$f.txt" > "$C/$f.keep"; done
+		head -n $(wc -l < "$C/after.keep") "$C/before.keep" | cmp -s - "$C/after.keep" ||
+			{ verdict=FAIL; why="$why UNTOUCHABLE AREA CHANGED: $(diff <(head -n $(wc -l < "$C/after.keep") "$C/before.keep") "$C/after.keep" | grep '^>' | awk '{print $3}' | tr '\n' ' ');"; }
+		[ -n "$logopat" ] && { grep -q "$logopat" "$C/stdout.txt" && why="$why '$logopat';" || { verdict=FAIL; why="$why message '$logopat' missing;"; }; }
+		[ "$(cat "$C/force_ro.after")" = 1 ] || { verdict=FAIL; why="$why boot0 force_ro left at $(cat "$C/force_ro.after");"; }
 		cmp -s "${L}p22" "$LNXIMG" || { verdict=FAIL; why="$why LNX != payload;"; }
 		cmp -s -n $((UDA_MIB * 1048576)) "${L}p29" "$UDAIMG" || { verdict=FAIL; why="$why UDA != payload;"; }
 		if [ "$fw" = 0 ]; then
@@ -300,7 +351,10 @@ EOF
 	fi
 	fb=$(grep -o "Using the zip's busybox for:.*" "$C/stdout.txt" | head -n 1)
 	say "$verdict  $name ($prof, ${secs}s, rc=$rc)${fb:+ [$fb]} $why"
-	losetup -d "$L"
+	losetup -d "$L"; losetup -d "$LB0"
+	if [ "$optout" = 1 ] || [ "$logo" = stock ]; then	# the card is shared by all cases: take the logo files off again
+		m=$(mktemp -d); mount -o loop "$SD" "$m"; rm -f "$m/milux-keep-mi-logo" "$m"/milux-rbl-backup-* "$m"/milux-boot0-backup-*; umount "$m"; rmdir "$m"
+	fi
 	[ "$verdict" = PASS ] && [ "${KEEP:-0}" = 0 ] && rm -rf "$C/emmc.img" "$R"
 	return 0
 }
@@ -321,6 +375,21 @@ check_fw() {	# APP: the payload's files + milux-stock-firmware.tar.gz with exact
 	fi
 	umount "$a" "$b"; rmdir "$a" "$b"; rm -rf "$x"
 	E2 e2fsck -fn "${L}p26" >/dev/null 2>&1 || { echo "APP fsck errors" >> "$C/fwcheck"; r=1; }
+	return $r
+}
+
+check_logo() {	# after logo-stock: RBL/boot0 = the tested MiLux images, EBT stock, both backups next to the zip
+	L=$1 C=$2; r=0; msg=""
+	h=$(sha256sum < "${L}p4" | cut -d' ' -f1); [ "$h" = $MILUX_RBL ] && msg="RBL = MiLux RBL" || { msg="RBL $h"; r=1; }
+	h=$(sha256sum < "${L}p3" | cut -d' ' -f1); [ "$h" = $STOCK_RBL ] && msg="$msg, EBT stock" || { msg="$msg, EBT CHANGED $h"; r=1; }
+	h=$(sha256sum < "$C/boot0.img" | cut -d' ' -f1); [ "$h" = $MILUX_B0 ] && msg="$msg, boot0 = tested BCT" || { msg="$msg, boot0 $h"; r=1; }
+	grep -q "boot logo: MiLux (written and verified)" "$C/stdout.txt" || { msg="$msg, no logo confirmation"; r=1; }
+	m=$(mktemp -d); mount -o loop,ro "$SD" "$m"
+	a=$(sha256sum < "$m/milux-rbl-backup-${STOCK_RBL:0:12}.img" 2>/dev/null | cut -d' ' -f1)
+	b=$(sha256sum < "$m/milux-boot0-backup-${STOCK_B0:0:12}.img" 2>/dev/null | cut -d' ' -f1)
+	umount "$m"; rmdir "$m"
+	[ "$a" = $STOCK_RBL ] && [ "$b" = $STOCK_B0 ] && msg="$msg, backups on the card verified" || { msg="$msg, backups wrong ($a $b)"; r=1; }
+	echo "$msg" > "$C/logocheck"
 	return $r
 }
 
@@ -351,6 +420,20 @@ gcc -O2 -static -o "$T/qwrap" "$HERE/qwrap.c"
 [ -f "$PR" ] || mk_pristine
 TOSHASH=$(L=$(losetup -P --show -f "$PR"); sleep 1; sha256sum < "${L}p6" | cut -d' ' -f1; losetup -d "$L")
 [ -f "$SD" ] && [ "$SD" -nt "$ZIP" ] || mk_sd
+B0PR=$T/boot0-pristine.img
+[ -f "$B0PR" ] || head -c 4194304 /dev/urandom > "$B0PR"
+LOGO=0
+if [ -f "$LOGO_ORIG/RBL.img" ] && [ -f "$LOGO_ORIG/EBT.img" ] && [ -f "$LOGO_ORIG/boot0.img" ] &&
+	[ "$(sha256sum < "$LOGO_ORIG/RBL.img" | cut -d' ' -f1)" = $STOCK_RBL ] && [ "$(sha256sum < "$LOGO_ORIG/boot0.img" | cut -d' ' -f1)" = $STOCK_B0 ]; then
+	# the already-patched state for logo-milux, made with the native build of the zip's tool
+	sh "$HERE/../bootlogo/build-helper.sh" "$T/milux-bootlogo-native" native >/dev/null &&
+		gunzip -c "$HERE/../bootlogo/bootlogo.bin.gz" > "$T/bootlogo.bin" &&
+		"$T/milux-bootlogo-native" patch-rbl "$LOGO_ORIG/RBL.img" "$T/rbl-milux.img" "$T/bootlogo.bin" >/dev/null &&
+		"$T/milux-bootlogo-native" patch-bct "$LOGO_ORIG/boot0.img" "$T/boot0-milux.img" "$T/rbl-milux.img" >/dev/null &&
+		[ "$(sha256sum < "$T/rbl-milux.img" | cut -d' ' -f1)" = $MILUX_RBL ] && [ "$(sha256sum < "$T/boot0-milux.img" | cut -d' ' -f1)" = $MILUX_B0 ] &&
+		LOGO=1
+fi
+[ $LOGO = 1 ] || say "SKIP  logo-* cases: no stock bootloader dumps in LOGO_ORIG=$LOGO_ORIG (private; RBL.img EBT.img boot0.img)"
 say "zip: $ZIP ($(stat -c %s "$ZIP") bytes)"
 say "payload: $(cd "$OUT" && sha256sum "$(basename "$LNXIMG")" "$(basename "$APPIMG")" "$(basename "$UDAIMG")" | tr '\n' ' ')"
 for c in $CASES; do
@@ -366,6 +449,13 @@ for c in $CASES; do
 		battery)      run_case battery fox fail "charge the battery first" battery=20:0 ;;
 		busy)         run_case busy twrp3 fail "busy" busy=1 ;;
 		layout)       run_case layout twrp3 fail "unexpected partition table" layout=bad ;;
+		logo-*)       [ $LOGO = 1 ] || continue ;;&
+		logo-stock)   run_case logo-stock fox ok "MiLux .* is installed" zip=MiLux-tosknown.zip logo=stock ;;
+		logo-stock-bb) run_case logo-stock-bb twrp3 ok "MiLux .* is installed" zip=MiLux-tosknown.zip fw=0 logo=stock ;;
+		logo-milux)   run_case logo-milux twrp3 ok "MiLux .* is installed" zip=MiLux-tosknown.zip fw=0 logo=milux "logopat=boot logo: MiLux (already)" ;;
+		logo-unknown) run_case logo-unknown twrp3 ok "MiLux .* is installed" zip=MiLux-tosknown.zip fw=0 logo=unknown "logopat=not the one MiLux was tested with" ;;
+		logo-badbct)  run_case logo-badbct minimal ok "MiLux .* is installed" zip=MiLux-tosknown.zip logo=badbct "logopat=not the one MiLux was tested with" ;;
+		logo-optout)  run_case logo-optout twrp3 ok "MiLux .* is installed" zip=MiLux-tosknown.zip fw=0 logo=stock optout=1 "logopat=milux-keep-mi-logo" ;;
 	esac
 done
 chown -R "$U" "$T" 2>/dev/null
