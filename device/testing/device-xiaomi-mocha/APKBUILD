@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=130
+pkgrel=131
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -138,6 +138,12 @@ package() {
 	install -Dm755 "$srcdir"/milux-led.sh "$pkgdir"/usr/bin/milux-led
 	install -Dm644 "$srcdir"/90-mocha-led.rules -t "$pkgdir"/usr/lib/udev/rules.d/
 	install -Dm644 "$srcdir"/90-milux-led.tmpfiles "$pkgdir"/usr/lib/tmpfiles.d/90-milux-led.conf
+	# no modem on the Mi Pad 1: Sxmo's visual voicemail (vvmd) and MMS (mmsd-tng) daemons only cost ~20 MB, so their
+	# user services and XDG autostart entries are masked for every user
+	install -d "$pkgdir"/etc/systemd/user
+	for u in vvmd.service mmsd-tng.service app-vvmd@autostart.service app-mmsd@autostart.service; do
+		ln -s /dev/null "$pkgdir"/etc/systemd/user/$u
+	done
 	# tunables, stock defaults (local overrides: /etc/mocha/power.conf.d/*.conf)
 	install -Dm644 "$srcdir"/power.conf "$pkgdir"/etc/mocha/power.conf
 	# Bluetooth: the unit's address from the BKB partition (the patchram is not shipped, see below)
