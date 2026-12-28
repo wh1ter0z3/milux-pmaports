@@ -6,6 +6,11 @@
 #  - launch boost (like Android's): a line "boost" written to /run/mocha-powercap.fifo (milux-home does on an app tap)
 #    gives the CPU the whole budget for BOOST_S seconds and pins its minimum to that clock (no ramp from 204 MHz):
 #    an app starts ~30 % faster at 2.1 GHz than at 1.2 GHz. The budget and the droop/thermal limits still apply.
+#  - UI hint: a line "ui" (milux-home, when the quick panel or Recents opens) gives the GPU the budget for UI_S
+#    seconds (gpu priority, the CPU keeps at least C_FLOOR_KHZ) and pins CPU, GPU and memory clocks to those ceilings,
+#    so the slide's first frames are composited at full speed. Without it an idle desktop is in cpu priority (the
+#    suspended GPU is not busy), which leaves the GPU 252 MHz on battery, and the switch to gpu priority comes 1-4 s
+#    later (polling + hold): the whole 0.3 s slide ran at the idle ceiling. An app "boost" wins over it.
 #  - video playback hint: a line "video" in the same FIFO (a player sends it every few seconds while it plays
 #    hardware-decoded video that needs little CPU/GPU) caps the CPU at VIDEO_CPU_KHZ and the GPU at VIDEO_GPU_HZ for
 #    VIDEO_S seconds. ondemand and simple_ondemand jump to the ceiling on every short burst (decode, a frame), and
@@ -68,6 +73,7 @@ OCV_SOC=(0 5 10 20 50 80 100); OCV_MV=(3400 3585 3739 3829 3959 4169 4350)   # t
 # the loop sleeps in read -t (no fork) on a FIFO: power-supply uevents (udevadm writes them in) and boost requests
 UDEV="udevadm monitor --kernel --subsystem-match=power_supply"
 FIFO=/run/mocha-powercap.fifo; BOOST_S=${BOOST_S:-6}; boost_until=0; bmin=0
+UI_S=${UI_S:-3}; ui_until=0; gmin=0; GMIN=$(cat $GPU/min_freq 2>/dev/null || echo 72000000)
 VIDEO_S=${VIDEO_S:-8}; VIDEO_CPU=${VIDEO_CPU_KHZ:-1020000}; VIDEO_GPU=${VIDEO_GPU_HZ:-396000000}; video_until=0
 rm -f $FIFO; mkfifo -m 0622 $FIFO                  # anyone may ask for a boost: it stays within the budget
 exec {T}<> $FIFO                                   # read-write: no EOF when a writer closes
@@ -159,6 +165,7 @@ while :; do
     if read -t $t -u $T line; then
         case $line in
             boost*) (( EPOCHSECONDS >= boost_until )) && log "boost ${BOOST_S} s"; boost_until=$((EPOCHSECONDS + BOOST_S)) ;;
+            ui*) ui_until=$((EPOCHSECONDS + UI_S)) ;;
             video*) (( EPOCHSECONDS >= video_until )) && log "video playback: CPU <= $((VIDEO_CPU/1000)) MHz, GPU <= $((VIDEO_GPU/1000000)) MHz"
                     video_until=$((EPOCHSECONDS + VIDEO_S)) ;;
             *) ev=1 ;;                                # a power-supply uevent (charger in or out): act now
@@ -166,6 +173,7 @@ while :; do
     elif (( $? <= 128 )); then exec {T}<&-; exec {T}<> <(:); log "uevent monitor gone: polling only"
     else tick=$((tick + step)); fi
     boosting=0; (( EPOCHSECONDS < boost_until )) && boosting=1
+    uiing=0; (( EPOCHSECONDS < ui_until && !boosting )) && uiing=1
     pc=0
     if due 10 || [ -z "$online" ] || (( ev )); then             # a bq24190 register read: once a second, or now
         o0=$online; read -r online < $CHG; ev=0
@@ -217,23 +225,27 @@ while :; do
     fi
     if due 100 || (( prev == 0 )); then read -r bc < $BAT/capacity 2>/dev/null || bc=100; fi
     due 100 && RR=$(rres)                                         # every 10 s
-    busy; (( boosting )) && mode=cpu; budget                  # boost: the CPU gets the budget
+    busy; (( boosting )) && mode=cpu; (( uiing )) && mode=gpu; budget   # boost: the CPU gets the budget; ui: the GPU
     c=${LCPU[$lvl]}; g=${LGPU[$lvl]}                              # reactive capping on droop
     (( c > bcap_c )) && c=$bcap_c; (( g > bcap_g )) && g=$bcap_g
     (( c > PC )) && c=$PC; (( g > PG )) && g=$PG
     # video playback hint (a boost, e.g. an app launched over the video, wins)
-    if (( EPOCHSECONDS < video_until && !boosting )); then (( c > VIDEO_CPU )) && c=$VIDEO_CPU; (( g > VIDEO_GPU )) && g=$VIDEO_GPU; fi
+    if (( EPOCHSECONDS < video_until && !boosting && !uiing )); then (( c > VIDEO_CPU )) && c=$VIDEO_CPU; (( g > VIDEO_GPU )) && g=$VIDEO_GPU; fi
     # mocha-charge-gate holds a nearly empty battery at a low CPU clock until the desktop may start
     [ -r /run/mocha-charge-gate ] && { read -r gc < /run/mocha-charge-gate; (( c > gc )) && c=$gc; }
     if [ "$c $g" != "$cur" ]; then
         (( c < bmin )) && { echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; echo $EMC_MIN > $EMC/min_freq 2>/dev/null; bmin=0; }   # min never above max
+        (( g < gmin )) && { echo $GMIN > $GPU/min_freq 2>/dev/null; gmin=0; }
         echo $c > $CPU/scaling_max_freq 2>/dev/null
         echo $g > $GPU/max_freq 2>/dev/null
         cur="$c $g"
     fi
     # boost: the CPU starts at its ceiling at once (ondemand would ramp from 204 MHz); afterwards back to the minimum
     # and the memory clock with it: actmon would take a while to follow from the screen-off floor
-    if (( boosting )); then (( bmin != c )) && { echo $c > $CPU/scaling_min_freq 2>/dev/null; echo $EMC_BOOST > $EMC/min_freq 2>/dev/null; bmin=$c; }
+    # ui: the GPU too (simple_ondemand would start the slide at whatever clock it last had)
+    if (( uiing )); then (( gmin != g )) && { echo $g > $GPU/min_freq 2>/dev/null; gmin=$g; }
+    elif (( gmin )); then echo $GMIN > $GPU/min_freq 2>/dev/null; gmin=0; fi
+    if (( boosting || uiing )); then (( bmin != c )) && { echo $c > $CPU/scaling_min_freq 2>/dev/null; echo $EMC_BOOST > $EMC/min_freq 2>/dev/null; bmin=$c; }
     elif (( bmin )); then echo $CMIN > $CPU/scaling_min_freq 2>/dev/null; echo $EMC_MIN > $EMC/min_freq 2>/dev/null; bmin=0; fi
     due 600 && health                                     # every minute
     due 3000 && [ $(stat -c %s $LOG 2>/dev/null || echo 0) -gt 1000000 ] && mv $LOG $LOG.1
@@ -242,7 +254,7 @@ while :; do
     elif (( -i >= FAST_MA || util >= FAST_UTIL || v < V_WARN + 100 || lvl < TOP || hold > 0 )); then n=1
     elif (( -i < IDLE_MA && util < IDLE_UTIL )); then n=20
     else n=5; fi
-    (( boosting )) && n=1                               # follow the boost closely (and end it on time)
+    (( boosting || uiing )) && n=1                      # follow the boost closely (and end it on time)
     (( n == 1 && step != 1 )) && { HV=(); HI=(); }
     step=$n
 done
