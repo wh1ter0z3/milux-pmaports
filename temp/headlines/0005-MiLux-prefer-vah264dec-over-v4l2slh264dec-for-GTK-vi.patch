@@ -1,0 +1,41 @@
+From c7e43e229ef0ffff8787957a15b277a1b4b0f9d3 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 28 Dec 2026 12:14:17 +0530
+Subject: [PATCH 5/5] MiLux: prefer vah264dec over v4l2slh264dec for GTK video
+
+---
+ src/main.cpp | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/src/main.cpp b/src/main.cpp
+index c636572..097794b 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1,7 +1,27 @@
+ #include "Application.h"
++#include <glib.h>
++#include <string>
+ 
+ int main(int argc, char **argv)
+ {
++    // MiLux (Tegra K1): the Tegra VDE H.264 decoder is reachable two ways.
++    // v4l2slh264dec (rank primary+1) outputs NVIDIA block-linear NB12 frames
++    // that GTK's video sink cannot take, so playback stops with
++    // "not-negotiated"; vah264dec (VA-API, libva-v4l2-request) outputs linear
++    // NV12. milux-vaapi sets this in the login profile; repeat it here so
++    // Headlines also plays video when started without that environment
++    // (D-Bus/systemd activation).
++    g_setenv("GST_VA_ALL_DRIVERS", "1", FALSE);
++    {
++        const char* ranks = g_getenv("GST_PLUGIN_FEATURE_RANK");
++        std::string r = ranks ? ranks : "";
++        if (r.find("vah264dec") == std::string::npos)
++        {
++            r = "vah264dec:258" + (r.empty() ? std::string() : "," + r);
++            g_setenv("GST_PLUGIN_FEATURE_RANK", r.c_str(), TRUE);
++        }
++    }
++
+     try
+     {
+         Application::Run(argc, argv);

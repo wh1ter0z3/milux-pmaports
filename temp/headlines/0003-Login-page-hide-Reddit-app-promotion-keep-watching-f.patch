@@ -1,0 +1,142 @@
+From e221945e7fb862cfb2243f4750b56d7cd9ce8130 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 28 Dec 2026 12:13:51 +0530
+Subject: [PATCH 3/5] Login page: hide Reddit app promotion, keep watching for
+ the session cookie
+
+---
+ src/UI/LoginWindow.cpp | 72 +++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 60 insertions(+), 12 deletions(-)
+
+diff --git a/src/UI/LoginWindow.cpp b/src/UI/LoginWindow.cpp
+index 455947b..0433205 100644
+--- a/src/UI/LoginWindow.cpp
++++ b/src/UI/LoginWindow.cpp
+@@ -2,6 +2,7 @@
+ #include "Application.h"
+ #include "API/RedditAPI.h"
+ #include <string>
++#include <cstring>
+ 
+ namespace ui
+ {
+@@ -16,10 +17,54 @@ namespace ui
+         gtk_widget_set_vexpand(box, TRUE);
+         gtk_widget_set_hexpand(box, TRUE);
+ 
+-        GtkWidget* webView = webkit_web_view_new();
++        // Reddit's login page pushes its app (bottom "Open in app"/"Get the
++        // app" sheets, reddit.app.link redirects, app-store links). Hide those
++        // elements and refuse navigations that would hand off to the app.
++        WebKitUserContentManager* contentManager = webkit_user_content_manager_new();
++        WebKitUserStyleSheet* noAppPromo = webkit_user_style_sheet_new(
++            "xpromo-app-selector, xpromo-bottom-sheet, xpromo-nsfw-blocking-modal, xpromo-untagged-nsfw-bottom-sheet,"
++            "shreddit-async-loader[bundlename*=\"xpromo\"], [bundlename*=\"xpromo\"], [id*=\"xpromo\"], [class*=\"xpromo\"],"
++            "[slot=\"xpromo\"], [data-testid*=\"xpromo\"], faceplate-tracker[noun*=\"app\"] > a[href*=\"app.link\"],"
++            "a[href*=\"reddit.app.link\"], a[href*=\"play.google.com\"], a[href*=\"apps.apple.com\"],"
++            "a[href*=\"itunes.apple.com\"], a[href^=\"reddit:\"], a[href^=\"intent:\"]"
++            " { display: none !important; }",
++            WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_STYLE_LEVEL_USER, nullptr, nullptr);
++        webkit_user_content_manager_add_style_sheet(contentManager, noAppPromo);
++        webkit_user_style_sheet_unref(noAppPromo);
++
++        GtkWidget* webView = GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", contentManager, nullptr));
++        g_object_unref(contentManager);
+         gtk_widget_set_vexpand(webView, TRUE);
+         gtk_box_append(GTK_BOX(box), webView);
+ 
++        g_signal_connect(webView, "decide-policy", G_CALLBACK(+[](WebKitWebView*, WebKitPolicyDecision* decision,
++                                                                 WebKitPolicyDecisionType type, gpointer) -> gboolean
++        {
++            if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION)
++            {
++                return FALSE;
++            }
++
++            WebKitNavigationAction* action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
++            const char* uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
++            if (!uri)
++            {
++                return FALSE;
++            }
++
++            const bool isWeb = g_str_has_prefix(uri, "https://") || g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "about:");
++            const bool isAppLink = strstr(uri, "reddit.app.link") || strstr(uri, "app.link/") || strstr(uri, "play.google.com/store")
++                                   || strstr(uri, "apps.apple.com") || strstr(uri, "itunes.apple.com");
++            if (!isWeb || isAppLink)
++            {
++                g_message("LoginPage - blocked app hand-off to %s", uri);
++                webkit_policy_decision_ignore(decision);
++                return TRUE;
++            }
++
++            return FALSE;
++        }), nullptr);
++
+         m_cookies_handle = g_signal_connect(webView, "notify::uri", G_CALLBACK(CheckLoginState), this);
+ 
+         webkit_web_view_load_uri(WEBKIT_WEB_VIEW(webView), "https://www.reddit.com/login");
+@@ -53,7 +98,7 @@ namespace ui
+         };
+     }
+ 
+-    void OnCookiesRetrieved(GObject* source_object, GAsyncResult* res, gpointer)
++    void OnCookiesRetrieved(GObject* source_object, GAsyncResult* res, gpointer user_data)
+     {
+         GError* error = nullptr;
+         GList* cookies = webkit_cookie_manager_get_cookies_finish(WEBKIT_COOKIE_MANAGER(source_object), res, &error);
+@@ -61,6 +106,7 @@ namespace ui
+         if (error)
+         {
+             g_error_free(error);
++            g_object_unref(user_data);
+             return;
+         }
+ 
+@@ -78,14 +124,21 @@ namespace ui
+ 
+         g_list_free_full(cookies, reinterpret_cast<GDestroyNotify>(soup_cookie_free));
+ 
+-        if (!sessionCookie.empty())
++        auto* webView = WEBKIT_WEB_VIEW(user_data);
++        if (!sessionCookie.empty() && !g_object_get_data(G_OBJECT(webView), "headlines-logged-in"))
+         {
++            g_object_set_data(G_OBJECT(webView), "headlines-logged-in", GINT_TO_POINTER(1));
++            g_signal_handlers_disconnect_matched(webView, G_SIGNAL_MATCH_FUNC, 0, 0, nullptr, (gpointer)CheckLoginState, nullptr);
++            // don't render Reddit's (heavy) web front page behind the app
++            webkit_web_view_stop_loading(webView);
++            webkit_web_view_load_uri(webView, "about:blank");
+             api::RedditAPI::Get()->SetSessionCookie(sessionCookie);
+             Application::Get()->NavigateBackwards();
+         }
++        g_object_unref(webView);
+     }
+ 
+-    void CheckLoginState(WebKitWebView* webView, GParamSpec*, gpointer user_data)
++    void CheckLoginState(WebKitWebView* webView, GParamSpec*, gpointer)
+     {
+         const char* uri = webkit_web_view_get_uri(webView);
+         if (uri && g_str_has_prefix(uri, "https://www.reddit.com/") && !g_str_has_prefix(uri, "https://www.reddit.com/login"))
+@@ -93,18 +146,13 @@ namespace ui
+             WebKitNetworkSession* session = webkit_web_view_get_network_session(webView);
+             WebKitCookieManager* cookieManager = webkit_network_session_get_cookie_manager(session);
+ 
++            // keep watching until the session cookie shows up: Reddit may pass
++            // through other www.reddit.com pages (2FA, account checks) first
+             webkit_cookie_manager_get_cookies(cookieManager,
+                                               "https://www.reddit.com",
+                                               nullptr,
+                                               OnCookiesRetrieved,
+-                                              user_data);
+-
+-            auto* login_window = static_cast<LoginPage*>(user_data);
+-            if (login_window->m_cookies_handle != 0)
+-            {
+-                g_signal_handler_disconnect(webView, login_window->m_cookies_handle);
+-                login_window->m_cookies_handle = 0;
+-            }
++                                              g_object_ref(webView));
+         }
+     }
+ }
+\ No newline at end of file

@@ -1,0 +1,75 @@
+# Contributor: Adam Plumb <adamplumb@gmail.com>
+# MiLux: 0.8.0 + upstream master of 2026-12-27 (crash/scrolling/comment fixes;
+# Alpine still has 0.7.2, from before Reddit's 2023 API changes) + patches:
+#  0001 keep the session token in a file when no keyring is usable (gnome-keyring
+#       without a default collection on Sxmo: the WebKit login ran on every start)
+#  0002 say so when Reddit refuses logged-out requests (it blocks them from
+#       many networks, e.g. mobile CGNAT and cloud IPs) instead of an empty feed
+#  0003 login page: hide Reddit's app promotion, block app hand-off links
+#  0004 YouTube links play in mpv (H.264 <= 720p, VDE) instead of WebKit (VP9 in software)
+#  0005 GTK video: prefer vah264dec (linear NV12) over v4l2slh264dec (NB12)
+maintainer="psigod <@psigod:tchncs.de>"
+pkgname=headlines
+pkgver=0.8.0_git20261227
+_commit=96e9f2a54afb67c0927b946a376b8c0e9149562e
+pkgrel=0
+pkgdesc="GTK4 Reddit client written in C++"
+url="https://gitlab.com/caveman250/Headlines"
+arch="all"
+license="GPL-3.0-only"
+depends="
+	ffmpeg
+	mpv
+	gst-plugins-bad
+	gst-plugins-base
+	gst-plugins-good
+	yt-dlp
+	"
+makedepends="
+	boost-dev
+	cmake
+	curl-dev
+	gtkmm4-dev
+	jsoncpp-dev
+	libadwaita-dev
+	libmicrohttpd-dev
+	libsecret-dev
+	openssl-dev>3
+	samurai
+	websocket++
+	webkit2gtk-6.0-dev
+	gstreamer-dev
+	gst-plugins-base-dev
+	libsoup3-dev
+	libxml2-dev
+	"
+source="$pkgname-$_commit.tar.gz::https://gitlab.com/caveman250/Headlines/-/archive/$_commit/Headlines-$_commit.tar.gz
+	0001-Fall-back-to-the-token-file-when-no-keyring-is-usabl.patch
+	0002-Tell-the-user-when-Reddit-refuses-logged-out-request.patch
+	0003-Login-page-hide-Reddit-app-promotion-keep-watching-f.patch
+	0004-Play-YouTube-links-in-mpv-H.264-720p-instead-of-the-.patch
+	0005-MiLux-prefer-vah264dec-over-v4l2slh264dec-for-GTK-vi.patch
+	"
+builddir="$srcdir/Headlines-$_commit"
+options="!check"
+
+build() {
+	cmake -B build -G Ninja \
+		-DDIST_BUILD=ON \
+		-DCMAKE_BUILD_TYPE=MinSizeRel \
+		-DCMAKE_INSTALL_PREFIX=/usr
+	cmake --build build
+}
+
+package() {
+	DESTDIR="$pkgdir" cmake --build build --target install
+}
+
+sha512sums="
+f6f8b010e8659204aec3ead8cacac0f479b958db3992c3b0bdc197859494418660ae1eb18b04559b253577a2d8464796a55ca7a3a461c7e6d2694e89c616ecb8  headlines-96e9f2a54afb67c0927b946a376b8c0e9149562e.tar.gz
+9adad5b7f696c66560915bd0f570663ebb627094bd2dbdd82fb352c241790ab54f00739d5ee76972a56f917c7acda200816ffec9e1c26ea6031a2bc0fa94b64a  0001-Fall-back-to-the-token-file-when-no-keyring-is-usabl.patch
+3f9efb7131c33e3ff596d335031cf810377133ff0b7d7799cb805c6f63f7482a07d00c0c6f16ed7cec939d9b5bd9e4092b5ba358e3d8a3bcf2fa1e2a4c68eb27  0002-Tell-the-user-when-Reddit-refuses-logged-out-request.patch
+e81fa20e54cd37f220f1baf165073ed0b6c9861f06906dc7a20cbada3ac96c37aeaef2a0ca6e1a371c08e8a6668eef6f213483256baf36c243d16cfe88a5c57d  0003-Login-page-hide-Reddit-app-promotion-keep-watching-f.patch
+24ea23a6c416eeabca09682abea9cdbec05530404768b220c15ec8f71493939f682a24fe19e9b5d00f03ca5cfdb2852dac5d2058ce9cf65edf47c6626fb85d03  0004-Play-YouTube-links-in-mpv-H.264-720p-instead-of-the-.patch
+16bc355ec9f6e6376eb25514e8ff09878bf4e113c64ce9d2396f2fca605e37334487b01da0872e568f7a62a5470246b56baa43c0d1e49f0584ca8e6b724289eb  0005-MiLux-prefer-vah264dec-over-v4l2slh264dec-for-GTK-vi.patch
+"

@@ -1,0 +1,110 @@
+From 887afd201dfb9107f27efb7d9898a7322576222d Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 28 Dec 2026 12:14:17 +0530
+Subject: [PATCH 4/5] Play YouTube links in mpv (H.264, <=720p) instead of the
+ WebKit iframe
+
+---
+ src/UI/Widgets/VideoPlayer.cpp | 68 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/src/UI/Widgets/VideoPlayer.cpp b/src/UI/Widgets/VideoPlayer.cpp
+index 4c5a6ee..9e08d2a 100644
+--- a/src/UI/Widgets/VideoPlayer.cpp
++++ b/src/UI/Widgets/VideoPlayer.cpp
+@@ -17,6 +17,7 @@ struct _HeadlinesVideoPlayer
+     std::string* m_url;
+     bool m_is_youtube;
+     bool m_is_unloaded;
++    bool m_external_launched;
+ 
+     GtkWidget* m_video;
+     GtkMediaFile* m_media_file;
+@@ -642,6 +643,67 @@ static void video_player_setup_for_dash(HeadlinesVideoPlayer* self, const std::s
+     });
+ }
+ 
++// The YouTube iframe player in WebKitGTK decodes VP9/AV1 in software, which
++// keeps weak ARM CPUs at full load (and hot). If mpv is installed, play
++// YouTube there instead: H.264 at most 720p, which hardware decoders handle.
++// HEADLINES_YOUTUBE_WEBVIEW=1 keeps the embedded player.
++static bool video_player_play_youtube_externally(HeadlinesVideoPlayer* self, const std::string& url)
++{
++    if (g_getenv("HEADLINES_YOUTUBE_WEBVIEW"))
++    {
++        return false;
++    }
++
++    gchar* mpv = g_find_program_in_path("mpv");
++    if (!mpv)
++    {
++        return false;
++    }
++
++    self->m_is_youtube = true;
++    if (self->m_spinner)
++    {
++        gtk_spinner_stop(GTK_SPINNER(self->m_spinner));
++        gtk_widget_set_visible(self->m_spinner, FALSE);
++    }
++    if (self->m_controls_revealer)
++    {
++        gtk_widget_set_visible(self->m_controls_revealer, FALSE);
++    }
++
++    if (self->m_external_launched)
++    {
++        // the page was shown again (reload), mpv is already playing it
++        g_free(mpv);
++        return true;
++    }
++
++    const char* argv[] = {
++        mpv,
++        "--force-window=immediate",
++        "--ytdl-format=bv*[vcodec^=avc1][height<=720]+ba/b[vcodec^=avc1][height<=720]/b[height<=720]/b",
++        "--",
++        url.c_str(),
++        nullptr
++    };
++    GError* error = nullptr;
++    gboolean ok = g_spawn_async(nullptr, const_cast<char**>(argv), nullptr,
++                                static_cast<GSpawnFlags>(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
++                                nullptr, nullptr, nullptr, &error);
++    g_free(mpv);
++    if (!ok)
++    {
++        g_warning("VideoPlayer - could not start mpv: %s", error ? error->message : "?");
++        g_clear_error(&error);
++        self->m_is_youtube = false;
++        return false;
++    }
++
++    self->m_external_launched = true;
++    Application::Get()->ShowNotification("Playing in mpv");
++    return true;
++}
++
+ static void video_player_load_internal(HeadlinesVideoPlayer* self)
+ {
+     self->m_is_unloaded = false;
+@@ -649,7 +711,10 @@ static void video_player_load_internal(HeadlinesVideoPlayer* self)
+ 
+     if (sanitizedUrl.find("youtube") != std::string::npos || sanitizedUrl.find("youtu.be") != std::string::npos)
+     {
+-        video_player_setup_for_youtube_webview(self, sanitizedUrl);
++        if (!video_player_play_youtube_externally(self, sanitizedUrl))
++        {
++            video_player_setup_for_youtube_webview(self, sanitizedUrl);
++        }
+     }
+     else if (sanitizedUrl.find(".mp4") != std::string::npos || sanitizedUrl.find(".MP4") != std::string::npos)
+     {
+@@ -936,6 +1001,7 @@ static void headlines_video_player_init(HeadlinesVideoPlayer* self)
+     self->m_url = new std::string();
+     self->m_is_youtube = false;
+     self->m_is_unloaded = false;
++    self->m_external_launched = false;
+ 
+     self->m_video = nullptr;
+     self->m_media_file = nullptr;

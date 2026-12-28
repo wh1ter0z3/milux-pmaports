@@ -1,0 +1,80 @@
+From fcfabd4a4accd331143d446a0f282bdf880c82fe Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 28 Dec 2026 12:13:07 +0530
+Subject: [PATCH 1/5] Fall back to the token file when no keyring is usable
+
+---
+ src/API/RedditAPI.cpp | 24 ++++++++++++++++++++----
+ src/API/RedditAPI.h   |  2 ++
+ 2 files changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/src/API/RedditAPI.cpp b/src/API/RedditAPI.cpp
+index c773e6a..9a9a215 100644
+--- a/src/API/RedditAPI.cpp
++++ b/src/API/RedditAPI.cpp
+@@ -1,6 +1,8 @@
+ #include <sstream>
+ #include <future>
+ #include <algorithm>
++#include <sys/stat.h>
++#include <glib/gstdio.h>
+ #include <AppSettings.h>
+ #include "RedditAPI.h"
+ #include "util/Helpers.h"
+@@ -316,14 +318,20 @@ namespace api
+ 
+     void api::RedditAPI::SaveToken()
+     {
+-        if (AppSettings::Get()->UseLibSecret())
++        if (m_UseSecret)
+         {
+             util::PasswordManager::SaveToken(m_SessionCookie);
+         }
+         else
+         {
++            const std::string tokenPath = util::Helpers::FormatString("%s/headlines/token.json", g_get_user_cache_dir());
++            g_mkdir_with_parents(util::Helpers::FormatString("%s/headlines", g_get_user_cache_dir()).c_str(), 0700);
++            // the session cookie is a login credential: keep the file private
++            const mode_t oldMask = umask(077);
+             std::ofstream ofstream;
+-            ofstream.open(util::Helpers::FormatString("%s/headlines/token.json", g_get_user_cache_dir()));
++            ofstream.open(tokenPath);
++            umask(oldMask);
++            g_chmod(tokenPath.c_str(), 0600);
+ 
+             Json::Value saveData;
+             saveData["session_cookie"] = m_SessionCookie;
+@@ -337,10 +345,18 @@ namespace api
+ 
+     void api::RedditAPI::LoadToken()
+     {
+-        if (AppSettings::Get()->UseLibSecret())
++        // Without a default keyring (e.g. gnome-keyring running but never
++        // unlocked by PAM, as on sway/Sxmo) storing the token fails and the
++        // login web page had to be opened on every start. Fall back to the
++        // token file then.
++        m_UseSecret = AppSettings::Get()->UseLibSecret() && util::PasswordManager::EnsureCollectionUnlocked();
++        if (AppSettings::Get()->UseLibSecret() && !m_UseSecret)
+         {
+-            util::PasswordManager::EnsureCollectionUnlocked();
++            g_message("RedditAPI - no usable keyring, keeping the session token in the cache dir");
++        }
+ 
++        if (m_UseSecret)
++        {
+             m_SessionCookie = util::PasswordManager::LoadToken();
+             if (!m_SessionCookie.empty())
+             {
+diff --git a/src/API/RedditAPI.h b/src/API/RedditAPI.h
+index 1add03d..80074e8 100644
+--- a/src/API/RedditAPI.h
++++ b/src/API/RedditAPI.h
+@@ -135,6 +135,8 @@ namespace api
+         std::atomic<bool> m_FetchingUser;
+ 
+         std::string m_SessionCookie;
++        // false when no Secret Service keyring is usable: the token goes to a file
++        bool m_UseSecret = false;
+         std::string m_Modhash; // Needed for POST actions (voting, submitting)
+     };
+ }

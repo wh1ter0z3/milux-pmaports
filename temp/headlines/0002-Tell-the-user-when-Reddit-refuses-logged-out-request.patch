@@ -1,0 +1,52 @@
+From 8364fdc60a8c982e38e3af3b7003cf17088e84e8 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Mon, 28 Dec 2026 12:13:07 +0530
+Subject: [PATCH 2/5] Tell the user when Reddit refuses logged-out requests
+
+---
+ src/API/RedditAPI.cpp | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/API/RedditAPI.cpp b/src/API/RedditAPI.cpp
+index 9a9a215..d4d64bb 100644
+--- a/src/API/RedditAPI.cpp
++++ b/src/API/RedditAPI.cpp
+@@ -1,4 +1,5 @@
+ #include <sstream>
++#include <atomic>
+ #include <future>
+ #include <algorithm>
+ #include <sys/stat.h>
+@@ -203,12 +204,31 @@ namespace api
+ 
+         guint status_code = 0;
+         std::string response = client.Get(urlStream.str(), headers, status_code);
+-        if (status_code == 200)
++        const size_t firstChar = response.find_first_not_of(" \t\r\n");
++        const bool isJson = firstChar != std::string::npos && (response[firstChar] == '{' || response[firstChar] == '[');
++        if (status_code == 200 && isJson)
+         {
+             return util::Helpers::GetJsonValueFromString(response);
+         }
+         else
+         {
++            // Reddit answers logged-out requests from many networks with a
++            // "blocked by network security" page (403) or a redirect to its
++            // login page (HTML with status 200). Say so once instead of
++            // showing an empty feed.
++            static std::atomic<bool> s_Warned = false;
++            if ((status_code == 403 || (status_code == 200 && !isJson)) && !s_Warned.exchange(true))
++            {
++                g_warning("RedditAPI::ApiGet - Reddit refused %s (HTTP %u, %s)", urlStream.str().c_str(), status_code,
++                          m_SessionCookie.empty() ? "not logged in" : "logged in");
++                const bool loggedOut = m_SessionCookie.empty();
++                Application::Get()->run_on_ui_thread([loggedOut]()
++                {
++                    Application::Get()->ShowNotification(loggedOut
++                        ? "Reddit blocks logged-out access from this network. Log in to browse."
++                        : "Reddit refused the request. Try logging in again.");
++                });
++            }
+             return Json::Value();
+         }
+     }
