@@ -91,6 +91,14 @@ k=$($S find "$R/root" "$R/home" -maxdepth 3 \( -name '.git-credentials' -o -name
 
 # --- release defaults
 [ -e "$R/etc/milux/usbnet" ] && fail "USB networking on (/etc/milux/usbnet)" || ok "USB networking off"
+# milux-security (milux-mocha r5): firewall set for Remote access, key-only sshd, USB networking service
+[ -e "$R/etc/nftables.d/05_milux.nft" ] && [ -e "$R/etc/ssh/sshd_config.d/40-milux.conf" ] &&
+	[ -x "$R/usr/libexec/milux/milux-security" ] && ok "milux-security installed (firewall rules, key-only sshd)" ||
+	fail "milux-security missing: no MiLux firewall rules / key-only sshd config"
+k=$($S grep -h -E '^[[:space:]]*PasswordAuthentication' "$R/etc/ssh/sshd_config.d/40-milux.conf" 2>/dev/null | head -n 1)
+case $k in *no) ok "sshd: PasswordAuthentication no" ;; *) fail "sshd 40-milux.conf: PasswordAuthentication is '$k'" ;; esac
+[ -e "$R/etc/systemd/system/multi-user.target.wants/milux-usbnet.service" ] && ok "milux-usbnet.service enabled" ||
+	warn "milux-usbnet.service not enabled (USB gadget networking is not switched off at boot)"
 k=$(ls "$R"/etc/systemd/system/*.wants/sshd.service "$R"/etc/systemd/system/*.wants/sshd.socket 2>/dev/null)
 [ -z "$k" ] && ok "SSH server not enabled" || fail "SSH server enabled: $k"
 [ -e "$R/etc/systemd/system/milux-firmware-firstboot.service" ] && ok "milux-firmware-firstboot.service present" ||
