@@ -14,6 +14,9 @@
 #   BOOT_MIB    size of the /boot filesystem in the zip (default 512: fits the stock 640 MiB APP too)
 #   ALLOW_AUDIT_FAIL=1  build even if audit-rootfs.sh fails (test images only; never for a release)
 #   TOS_SHA256  extra accepted TOS partition hashes (space separated) besides the tested PSCI 0.2 TLK
+#   TOS_IMAGE   the tested TOS partition image (4 MiB, the PSCI 0.2 TLK): the installer writes it when the tablet
+#               holds another NVIDIA TLK (stock MIUI's 2015 build has no PSCI 0.2). Must hash to the tested value.
+#               Reference: Artem Bambalov (arttttt), TosForPSCI-0.2 (redistribution terms: VERIFY, docs/RECOVERY-ZIP.md)
 #
 # What it does to the images (file contents are not changed): /boot is shrunk to BOOT_MIB, the root filesystem to
 # its minimum rounded up to 128 MiB (the tablet's initramfs grows it to the whole UDA partition at the first boot),
@@ -41,7 +44,12 @@ ZIPNAME=MiLux-$VERSION-mocha-recovery.zip
 # the eMMC GPT of the Mi Pad 1 (p1..p29), checked by the installer before it writes anything
 LAYOUT="NVC RMB EBT RBL DFI TOS EKS FB WB0 MSC USP MDM MLO MRO BKB PST MDA LOG MRW BKC BKD LNX LN1 SOS BKE APP AP1 CAC UDA"
 # TOS partition (4 MiB) holding the Feb 2017 PSCI 0.2 TLK the MiLux kernel is tested with (dev tablet, 2026-12-28)
-TOS_KNOWN="a43f82678f9d8897a27f577b99545c2e9a325c2979cc074ff7df7d6758c7aed4 ${TOS_SHA256:-}"
+TOS_TESTED=a43f82678f9d8897a27f577b99545c2e9a325c2979cc074ff7df7d6758c7aed4
+TOS_KNOWN="$TOS_TESTED ${TOS_SHA256:-}"
+TOS_IMAGE=${TOS_IMAGE:-$HOME/milux-recovery-zip/tos/tos-psci-0.2.bin}
+[ -f "$TOS_IMAGE" ] || { echo "make-recovery-zip: TOS_IMAGE $TOS_IMAGE missing" >&2; exit 1; }
+[ "$(stat -c %s "$TOS_IMAGE")" = 4194304 ] && [ "$(sha256sum "$TOS_IMAGE" | cut -d ' ' -f 1)" = "$TOS_TESTED" ] ||
+	{ echo "make-recovery-zip: TOS_IMAGE is not the tested 4 MiB PSCI 0.2 TLK" >&2; exit 1; }
 
 for f in "$BOOT" "$ROOT" "$UBOOT"; do [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }; done
 BOOT=$(readlink -f "$BOOT"); ROOT=$(readlink -f "$ROOT"); UBOOT=$(readlink -f "$UBOOT")
@@ -136,6 +144,8 @@ mkslices() {	# mkslices PART IMAGE PREFIX
 mkslices UDA "$WORK/uda.img" uda
 mkslices APP "$WORK/app.img" app
 mkslices LNX "$WORK/lnx.img" lnx
+# the trusted OS image (written by the installer only over another NVIDIA TLK, last of all)
+gzip -9 -n -c "$TOS_IMAGE" > "$Z/milux/payload/tos.img.gz"
 
 {
 	echo "format 1"
@@ -143,6 +153,7 @@ mkslices LNX "$WORK/lnx.img" lnx
 	echo "device mocha"
 	echo "layout $LAYOUT"
 	for h in $TOS_KNOWN; do echo "tos-sha256 $h"; done
+	echo "tos-image $TOS_TESTED $(sha256sum "$Z/milux/payload/tos.img.gz" | cut -d ' ' -f 1) tos.img.gz"
 	echo "part LNX 22 $(( $(stat -c %s "$WORK/lnx.img") / 512 ))"
 	echo "part APP 26 $(( $(stat -c %s "$WORK/app.img") / 512 ))"
 	echo "part UDA 29 $(( $(stat -c %s "$WORK/uda.img") / 512 ))"

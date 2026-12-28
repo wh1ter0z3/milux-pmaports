@@ -403,3 +403,24 @@ Per recovery (official TWRP 3.4.0, Artem's TWRP, Artem's OrangeFox R12.0):
 5. 64 GB model: same GPT names? (The zip accepts a bigger UDA, but not other names.)
 6. Should the zip also save a copy of LNX/TOS hashes or a mini-backup (e.g. LNX, 20 MiB) to the card before
    writing? Cheap insurance; currently the guide relies on the recovery backup.
+
+
+## Update 2026-12-28 (evening): TOS is written; two recoveries checked
+
+- **TOS write approved by the user** and implemented (installer step 4 + the last write): the tested 4 MiB PSCI 0.2 TLK
+  (`a43f8267…`, the dev tablet's TOS; Reference: Artem Bambalov (arttttt), TosForPSCI-0.2) ships as
+  `milux/payload/tos.img.gz` (manifest `tos-image RAW GZ FILE`). Kept when TOS already matches; written over any other
+  NVIDIA TLK ("Welcome to TLK": stock MIUI's 2015 TLK or another PSCI build) after a verified backup
+  (`milux-tos-backup-<hash>.bin`) next to the zip (the zip must be on the microSD/USB card); written **last**, after
+  every other part read back correctly; read back after drop_caches, 3 attempts, then a loud "DO NOT REBOOT" with the
+  restore command. A TOS without a TLK is an unknown state: refused, nothing written. Tests: `tos-stock` (installs,
+  TOS = tested TLK, backup message, nothing else outside the targets changed) and `tos-notlk` (refused, unchanged).
+  Redistribution terms of this TLK build: still **VERIFY** before 1.0.
+- **Official TWRP 3.4.0-0** (dl.twrp.me/mocha, sha256 `d9c7d18e…`, matches the published value): BusyBox 1.22.1 with
+  every tool the installer uses (sha256sum, unzip, gunzip/gzip, tar, blockdev, stat, getprop, e2fsck, resize2fs,
+  losetup, make_ext4fs); `/sbin/sh -> /sbin/busybox`; fstab names boot/system/userdata/recovery/cache under
+  `/dev/block/platform/sdhci-tegra.3/by-name`. Whether it boots on a PSCI-TOS tablet: still VERIFY on the device.
+- **Artem's OrangeFox R12.0 Unofficial (mocha)**, the user's copy from Telegram (sha256 `91645ce7…`, 18 MB):
+  LZMA ramdisk, cmdline `vpr_resize androidboot.selinux=permissive loglevel=4`; `sh` (mksh), toybox, toolbox, ziptool
+  `unzip`, sha256sum, gzip/gunzip, tar, blockdev, stat, dd, e2fsck, resize2fs, getprop; no busybox (the zip's
+  busybox covers anything missing). Matches the `fox-ok` test profile.

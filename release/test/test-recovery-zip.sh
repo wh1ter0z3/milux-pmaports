@@ -38,7 +38,8 @@ TOOLS=${TOOLS:-$BASE/work/tools}            # armv7 busybox/musl/e2fsprogs from 
 SRCROOT=${SRCROOT:-}                        # the build's original root image, for the file-tree comparison
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$BASE/test
-CASES=${CASES:-"fox-ok twrp3-ok minimal-ok wrong-device zip-internal corrupt tos-stock battery busy layout"}
+CASES=${CASES:-"fox-ok twrp3-ok minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout"}
+TOSIMG=${TOSIMG:-$HOME/milux-recovery-zip/tos/tos-psci-0.2.bin}   # the tested TLK the zip writes over another TLK
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo -E)" >&2; exit 1; }
 [ -f "$ZIP" ] || { echo "no zip" >&2; exit 1; }
 mkdir -p "$T"
@@ -203,6 +204,8 @@ ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=
 	if [ "$fw" = 0 ]; then head -c 16777216 /dev/urandom | dd of="${L}p26" conv=notrunc status=none; fi
 	if [ "$tos" = stock ]; then
 		{ printf 'Welcome to TLK\0built: 2015\0'; head -c 2000000 /dev/zero | tr '\0' 'x'; } | dd of="${L}p6" conv=notrunc status=none
+	elif [ "$tos" = notlk ]; then	# no TLK at all: an unknown state the zip must not overwrite
+		head -c 4194304 /dev/zero | dd of="${L}p6" conv=notrunc status=none
 	fi
 	if [ "$zipwhere" = internal ]; then	# the zip on Android's internal storage (/data/media/0 = /sdcard)
 		m=$(mktemp -d); mount "${L}p29" "$m"; cp "$ZIP" "$m/media/0/$zipn"; umount "$m"; rmdir "$m"
@@ -272,8 +275,18 @@ EOF
 		[ "$rc" = 0 ] || { verdict=FAIL; why="$why rc=$rc;"; }
 		grep -q "$pat" "$C/stdout.txt" || { verdict=FAIL; why="$why message '$pat' missing;"; }
 		snap "$L" "$C/after.txt"
+		if [ "$tos" = stock ]; then	# TOS must be exactly the tested TLK now, everything else untouched
+			[ "$(sha256sum < "${L}p6" | cut -d' ' -f1)" = "$(sha256sum < "$TOSIMG" | cut -d' ' -f1)" ] &&
+				why="$why TOS = tested TLK;" || { verdict=FAIL; why="$why TOS != tested TLK;"; }
+			grep -q "trusted OS written and verified" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS confirmation;"; }
+			grep -q "backup of the old one" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS backup message;"; }
+			for f in before after; do grep -v ' p6$' "$C/$f.txt" > "$C/$f.not6"; done
+			head -n $(wc -l < "$C/after.not6") "$C/before.not6" | cmp -s - "$C/after.not6" ||
+				{ verdict=FAIL; why="$why UNTOUCHABLE AREA CHANGED (besides TOS);"; }
+		else
 		head -n $(wc -l < "$C/after.txt") "$C/before.txt" | cmp -s - "$C/after.txt" ||
 			{ verdict=FAIL; why="$why UNTOUCHABLE AREA CHANGED: $(diff <(head -n $(wc -l < "$C/after.txt") "$C/before.txt") "$C/after.txt" | grep '^>' | awk '{print $3}' | tr '\n' ' ');"; }
+		fi
 		cmp -s "${L}p22" "$LNXIMG" || { verdict=FAIL; why="$why LNX != payload;"; }
 		cmp -s -n $((UDA_MIB * 1048576)) "${L}p29" "$UDAIMG" || { verdict=FAIL; why="$why UDA != payload;"; }
 		if [ "$fw" = 0 ]; then
@@ -343,12 +356,13 @@ say "payload: $(cd "$OUT" && sha256sum "$(basename "$LNXIMG")" "$(basename "$APP
 for c in $CASES; do
 	case $c in
 		fox-ok)       run_case fox-ok fox ok "MiLux .* is installed" battery=80:1 zip=MiLux-tosknown.zip ;;
-		twrp3-ok)     run_case twrp3-ok twrp3 ok "MiLux .* is installed" fw=0 ;;
-		minimal-ok)   run_case minimal-ok minimal ok "MiLux .* is installed" ;;
+		twrp3-ok)     run_case twrp3-ok twrp3 ok "MiLux .* is installed" fw=0 zip=MiLux-tosknown.zip ;;
+		minimal-ok)   run_case minimal-ok minimal ok "MiLux .* is installed" zip=MiLux-tosknown.zip ;;
 		wrong-device) run_case wrong-device fox fail "this is not a Mi Pad 1" "props=ro.product.device=hammerhead" ;;
 		zip-internal) run_case zip-internal twrp3 fail "on internal storage" zipwhere=internal ;;
 		corrupt)      run_case corrupt fox fail "checksum mismatch in the zip" zip=MiLux-corrupt.zip ;;
-		tos-stock)    run_case tos-stock twrp3 fail "has no PSCI support" tos=stock ;;
+		tos-stock)    run_case tos-stock twrp3 ok "MiLux .* is installed" tos=stock ;;
+		tos-notlk)    run_case tos-notlk twrp3 fail "holds no NVIDIA TLK" tos=notlk ;;
 		battery)      run_case battery fox fail "charge the battery first" battery=20:0 ;;
 		busy)         run_case busy twrp3 fail "busy" busy=1 ;;
 		layout)       run_case layout twrp3 fail "unexpected partition table" layout=bad ;;
