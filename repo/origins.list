@@ -21,6 +21,7 @@ milux-venc
 milux-vaapi
 mocha-radio
 smedio
+headlines
 # upstream packages with MiLux patches
 mesa
 wlroots0.20
