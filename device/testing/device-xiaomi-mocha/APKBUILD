@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=116
+pkgrel=120
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -51,6 +51,8 @@ source="
 	tuned-performance-battery.conf
 	tuned-powersave.conf
 	mocha-powercap.sh
+	milux-led.sh
+	90-mocha-led.rules
 	mocha-powercap.service
 	mocha-wifi-watchdog.sh
 	mocha-wifi-watchdog.service
@@ -122,6 +124,8 @@ package() {
 	install -Dm644 "$srcdir"/mocha-power.service -t "$pkgdir"/usr/lib/systemd/system/
 	# CPU/GPU ceilings: power profile, battery droop (reactive capping), CPU heat
 	install -Dm755 "$srcdir"/mocha-powercap.sh "$pkgdir"/usr/sbin/mocha-powercap
+	install -Dm755 "$srcdir"/milux-led.sh "$pkgdir"/usr/bin/milux-led
+	install -Dm644 "$srcdir"/90-mocha-led.rules -t "$pkgdir"/usr/lib/udev/rules.d/
 	# tunables, stock defaults (local overrides: /etc/mocha/power.conf.d/*.conf)
 	install -Dm644 "$srcdir"/power.conf "$pkgdir"/etc/mocha/power.conf
 	# Bluetooth: the unit's address from the BKB partition (the patchram is not shipped, see below)
@@ -230,7 +234,7 @@ package() {
 
 sha512sums="
 1c8bebf23c2b16d11b805ac4d3af4221e301e696b106b965ae5ccf5c2bf170e8ada0a8c630f8896eae34b6976430b7d8a26c9f3d4b179ee2b7ed9350d51ed1c2  deviceinfo
-7cefcb3bfcfcba21cca6cb14aa016ca794502475405e7c7c5a4a2c6e900087396211d2f85740e8a98f1045bc456a61342e9f5b2cd844c0085e32c611b10c524d  mocha-power.sh
+a7dec88308dcf6522cf604bd8bf539f5e7211adf04b54f4b2669721e5645d949f2c30ebed95d66dea246a6a34812bae9e9ed2a3aabc9ad40b1664d2d6b6208c2  mocha-power.sh
 be3e97326e8cba197b6840d85a03f9d3b7631cf00a1e9335fbb29897aa3119f3e3b462e0dfdb1b1a52d22eccfded038563c2309ffcd0b131c01f72d1f05f240d  mocha-power.service
 1e3c451bb94d63ea4b6492a56c39e8d2f9d4da458746e80e9899117ee1c6ca47f2403363a5630e348b1e6662a8798b3e59538453fb07ec70bc8e77ef22c6bdb8  90-device-xiaomi-mocha.preset
 592ec2fee4abab18039691a59970d131efd5e120b4730b052b30f6a62df82b3be56645e666e1b0a5ed68c808379fcfd84a968443721c2d60f1479a6f05863433  phoc.ini
@@ -249,6 +253,8 @@ d475d84eb5f6d894f17196df9068728d44b3a7382e342dab1947687b93246679500965e3903d4f6a
 f84e00a948864851160abe5242fec7b6add629c93faba2f98993f2a52f1599514c04c3d289d94bf793f9b9d903c19beae1e09d8b2f91a411cac5cabccfe4b2dd  tuned-performance-battery.conf
 55bc7fae3d688398e08ba536d1b0dd5c402174f4a330ffd3fc3118bc16193f182fbd4c5ad4a5f198a0a5c4387d3ff4d4678b146daac385113af20de0ede83997  tuned-powersave.conf
 2ebd04cf1bb1960aa15b5c7504d1fa0dbbd52b7a52544afe76dd82b4d88cdd80a93be430105b3c08e5f4d85983a8b794032732cf56fb1a875ef611f4b46f5434  mocha-powercap.sh
+ac393bc676c783768c3a39a865437a2d41f4ab32fc2da0daf1c599fbf1192aa36ed81ab92a45d48b8e0f54143acace2b3255bd0a1e6cffd4c626b80ea62774a8  milux-led.sh
+0050801b212ed75a7ddac467d0d149ec6080d97b8053d2d0788d603afd549f88afa124a7ff798ebe86862c9bc5a448f7ad3de3e641b1b570cc78e8475201bf2f  90-mocha-led.rules
 03de9d6a6106b66ab8ebdc4f65900185c3b0266f8b9e72b3568488f6529efffe459f6af88d0bc7c794d90dd37abe3a19e2c0cb6dafd162e855d1df558f5abacd  mocha-powercap.service
 65e23102f868087711ec62583f4bb62b8b42837f4e97726d652d0f2f3a61ef541627428658ce810e75f12ecbbf7add6e1e3602199c0380e80e5283476a3c8382  mocha-wifi-watchdog.sh
 724f22bf83a39ae98c9e1cac62a1ad78edc5e38b0c2287303993e8d3f8f20c9e4f387d9007d920053cfc20e8803a96cd6f25e1a9ef221100fe217e1e7162b9f4  mocha-wifi-watchdog.service

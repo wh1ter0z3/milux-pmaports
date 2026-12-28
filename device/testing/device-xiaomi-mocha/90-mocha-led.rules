@@ -1,0 +1,5 @@
+# The status LED belongs to milux-led: its program engines and the LED triggers, writable by the video group.
+# For the status LEDs this replaces feedbackd's action (72-feedbackd.rules): that switches them to the "pattern"
+# trigger on every uevent, and the kernel sends one on every trigger change, so it took back each one milux-led set.
+SUBSYSTEM=="i2c", DRIVER=="lp5521", RUN+="/bin/sh -c 'cd /sys%p && chgrp video engine1_mode engine1_load engine2_mode engine2_load engine3_mode engine3_load run_engine && chmod g+w engine1_mode engine1_load engine2_mode engine2_load engine3_mode engine3_load run_engine'"
+SUBSYSTEM=="leds", KERNEL=="*:status", RUN="/bin/sh -c 'cd /sys%p && chgrp video trigger brightness && chmod g+w trigger brightness'"

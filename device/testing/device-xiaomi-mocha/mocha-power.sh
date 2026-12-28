@@ -119,11 +119,11 @@ limits() {
     for i in $(seq 60); do [ -w $GPU/min_freq ] && { echo ${GPU_MIN_MHZ:-72}000000 > $GPU/min_freq; break; }; sleep 1; done
 }
 case "$1" in
-start) limits; echo "$(date '+%F %T') boot: limits applied ($(cat $BAT/voltage_now 2>/dev/null) uV, $(cat $BAT/capacity 2>/dev/null)%, battery $T_BAT dC, charge $([ "$T_OFF" = 1 ] && echo off || echo on))" >> $LOG ;;
+start) limits; milux-led init & echo "$(date '+%F %T') boot: limits applied ($(cat $BAT/voltage_now 2>/dev/null) uV, $(cat $BAT/capacity 2>/dev/null)%, battery $T_BAT dC, charge $([ "$T_OFF" = 1 ] && echo off || echo on))" >> $LOG ;;
 suspend)   # system-sleep hook: nobody watches the cell temperature while asleep, so charge gently
     [ "$(cat $CHG/online 2>/dev/null)" = 1 ] && { T_LIMIT=1; cell; } ;;
 run)
-    low=0; last=""; target; echo $IN_MA > /run/mocha-input-ma
+    low=0; last=""; lb=""; target; echo $IN_MA > /run/mocha-input-ma
     while sleep 10; do
         v=$(cat $BAT/voltage_now 2>/dev/null || echo 4000000); i=$(cat $BAT/current_now 2>/dev/null || echo 0)
         # input limits: the source (PC port or charger) and the battery voltage decide them; the chip falls back to its
@@ -149,6 +149,9 @@ run)
         [ "$o_toff$o_tlim" != "$T_OFF$T_LIMIT" ] && echo "$(date '+%F %T') battery $T_BAT dC: temp stop $T_OFF, limited current $T_LIMIT" >> $LOG
         echo "$(date '+%F %T') V=$v I=$i $c% chg=$st cpu=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq) gpu=$(cat $GPU/cur_freq 2>/dev/null) T=$tc" >> $LOG
         [ $(stat -c %s $LOG) -gt 2000000 ] && mv $LOG $LOG.1
+        # status LED: a red blip while the battery is low and no charger is in (milux-led; the chip runs it)
+        o_lb=$lb; lb=off; [ "$(cat $CHG/online 2>/dev/null)" != 1 ] && [ "$c" -le "${LED_LOW_PCT:-15}" ] && lb=on
+        [ "$lb" != "$o_lb" ] && milux-led lowbat $lb
         if [ "$v" -lt "$LOW_UV" ] && [ "$st" != "Charging" ] && [ "$(cat $CHG/online 2>/dev/null)" != 1 -o "$(cat $BAT/current_now 2>/dev/null || echo 0)" -lt -300000 ]; then low=$((low + 1)); else low=0; fi
         if [ $low -ge 3 ]; then echo "$(date '+%F %T') LOW BATTERY ($v uV): clean shutdown" >> $LOG; sync; systemctl poweroff; fi
     done ;;
