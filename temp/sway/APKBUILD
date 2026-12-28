@@ -4,14 +4,14 @@ maintainer="Michał Polański <michal@polanski.me>"
 pkgname=sway
 pkgver=1.12
 _pkgver=${pkgver/_/-}
-pkgrel=53
+pkgrel=54
 pkgdesc="i3-compatible window manager for Wayland"
 url="https://swaywm.org/"
 license="MIT"
 arch="all"
 # MiLux: rebuilt against temp/wlroots0.20 (patched struct wlr_output_state); LTO off (the qemu LTO
 # build was broken, see temp/wlroots0.20)
-depends="wlroots0.20=0.20.3-r53"
+depends="wlroots0.20=0.20.3-r54"
 makedepends="
 	basu-dev
 	cairo-dev
@@ -30,7 +30,7 @@ makedepends="
 	scdoc
 	wayland-dev
 	wayland-protocols
-	wlroots0.20-dev=0.20.3-r53
+	wlroots0.20-dev=0.20.3-r54
 	"
 subpackages="
 	$pkgname-dbg

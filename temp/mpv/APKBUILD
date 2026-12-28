@@ -8,7 +8,7 @@
 # Maintainer: Alex McGrath <amk@amk.ie>
 pkgname=mpv
 pkgver=0.42.0
-pkgrel=51
+pkgrel=52
 pkgdesc="Video player based on MPlayer/mplayer2"
 url="https://mpv.io/"
 license="GPL-2.0-or-later"
