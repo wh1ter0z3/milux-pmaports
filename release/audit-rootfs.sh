@@ -97,7 +97,7 @@ k=$($S find "$R/root" "$R/home" -maxdepth 3 \( -name '.git-credentials' -o -name
 	fail "milux-security missing: no MiLux firewall rules / key-only sshd config"
 k=$($S grep -h -E '^[[:space:]]*PasswordAuthentication' "$R/etc/ssh/sshd_config.d/40-milux.conf" 2>/dev/null | head -n 1)
 case $k in *no) ok "sshd: PasswordAuthentication no" ;; *) fail "sshd 40-milux.conf: PasswordAuthentication is '$k'" ;; esac
-[ -e "$R/etc/systemd/system/multi-user.target.wants/milux-usbnet.service" ] && ok "milux-usbnet.service enabled" ||
+[ -L "$R/etc/systemd/system/multi-user.target.wants/milux-usbnet.service" ] && ok "milux-usbnet.service enabled" ||
 	warn "milux-usbnet.service not enabled (USB gadget networking is not switched off at boot)"
 k=$(ls "$R"/etc/systemd/system/*.wants/sshd.service "$R"/etc/systemd/system/*.wants/sshd.socket 2>/dev/null)
 [ -z "$k" ] && ok "SSH server not enabled" || fail "SSH server enabled: $k"
