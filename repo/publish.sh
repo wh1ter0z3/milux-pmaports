@@ -18,7 +18,7 @@ BUILD_HOST=${BUILD_HOST:-oci}
 WORK=${WORK:-$HOME/milux-repo-publish}
 REMOTE=${REMOTE:-https://github.com/wh1ter0z3/milux-repo.git}
 mkdir -p "$WORK"
-rsync -a --delete --exclude .git "$BUILD_HOST:milux-repo/site/" "$WORK/"
+rsync -a --delete --exclude .git --exclude "*.old" "$BUILD_HOST:milux-repo/site/" "$WORK/"   # not the previous tree build-repo.sh keeps
 cd "$WORK"
 if find . -path ./.git -prune -o -type f -print | xargs grep -l "PRIVATE KEY" 2>/dev/null | grep -q .; then
 	echo "publish: a private key is in the tree, refusing" >&2
