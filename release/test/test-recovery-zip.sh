@@ -417,6 +417,13 @@ first_boot() {	# what the initramfs does at the first boot (init_functions_2nd.s
 
 # ---- main
 gcc -O2 -static -o "$T/qwrap" "$HERE/qwrap.c"
+# armv7 programs in the chroots (busybox, milux-bootlogo) run through binfmt_misc qemu-arm. `pmbootstrap shutdown`
+# unregisters it, and then every twrp3/minimal case and the logo step fail at once (rc 127, "not executable")
+if [ ! -e /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+	update-binfmts --enable qemu-arm 2>/dev/null || update-binfmts --import qemu-arm 2>/dev/null
+	[ -e /proc/sys/fs/binfmt_misc/qemu-arm ] || { echo "binfmt_misc has no qemu-arm handler (update-binfmts --enable qemu-arm)" >&2; exit 1; }
+	say "NOTE  qemu-arm binfmt handler was missing; enabled it again"
+fi
 [ -f "$PR" ] || mk_pristine
 TOSHASH=$(L=$(losetup -P --show -f "$PR"); sleep 1; sha256sum < "${L}p6" | cut -d' ' -f1; losetup -d "$L")
 [ -f "$SD" ] && [ "$SD" -nt "$ZIP" ] || mk_sd
