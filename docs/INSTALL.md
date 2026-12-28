@@ -3,8 +3,8 @@
 MiLux replaces Android on the **Xiaomi Mi Pad 1** (A0101, `mocha`, NVIDIA Tegra K1, 2 GB RAM). It is a postmarketOS
 (Alpine Linux) system with mainline Linux 7.3, a touch shell on Sxmo/sway and its own small apps.
 
-**This is a beta.** It erases Android and everything on the tablet. Take the backup in step 1 and keep it: it is
-also where the speaker and sensor firmware comes from (step 5).
+**This is a beta.** It erases Android and everything on the tablet. Take the backup first and keep it: you need it to go
+back to Android, and it is a second source for the speaker and sensor firmware ([Firmware](#firmware-if-the-installer-didnt-add-it)).
 
 ## What works
 
@@ -21,7 +21,52 @@ corners a little pink under warm light); the display can stay dark after togglin
 at all; Firefox decodes video in software unless started with `MOZ_DISABLE_RDD_SANDBOX=1` (that runs its media
 decoders unsandboxed). Details: [HARDWARE.md](HARDWARE.md).
 
-## You need
+## Install with the recovery zip
+
+The release is one file, `MiLux-<version>-mocha-recovery.zip`, installed once from the recovery like a custom ROM.
+It works in the official TWRP 3.4.0, Artem's TWRP and Artem's OrangeFox R12.
+
+### You need
+
+- The Mi Pad 1 with its stock bootloader and **Android (MIUI or LineageOS) still installed**: the installer copies
+  the tablet's own speaker, Bluetooth and camera files from Android's system partition. Charged above 50 % (or
+  25 % with the charger in).
+- One of the recoveries above, flashed or booted from RAM (`fastboot boot twrp.img`).
+- A **microSD card or USB stick** for the zip. The installer saves its backups next to the zip, so the card must
+  be writable. (`adb sideload` works too, but it refuses a tablet that still has the MIUI trusted OS, and the boot
+  logo stays Mi.)
+  Internal storage is refused: the install erases it.
+
+### Steps
+
+1. **Back up.** In the recovery, Backup every partition it offers to the card, and copy the backup to a computer.
+   You need it to go back to Android.
+2. **Check the download** on the computer: `sha256sum -c MiLux-<version>-mocha-recovery.zip.sha256`. Copy the zip
+   to the card.
+3. **Install** → choose the zip → swipe. It checks the device, the partition table, the trusted OS, the battery
+   and every checksum first; if anything fails it stops with "Nothing was written". Then it writes MiLux
+   (`LNX` = U-Boot, `APP` = `/boot`, `UDA` = the system), reads every part back, and adds your firmware.
+   - If the tablet has the stock MIUI trusted OS (TOS), the installer replaces it with the PSCI 0.2 TLK that MiLux
+     needs (Reference: Artem Bambalov (arttttt), TosForPSCI-0.2). The old one goes next to the zip as
+     `milux-tos-backup-<hash>.bin`.
+   - Last, on the stock bootloader only, it puts the **MiLux logo** into the bootloader in place of the Mi logo
+     (one of the two bootloader copies; the other stays stock as a fallback). Backups go next to the zip:
+     `milux-rbl-backup-<hash>.img` and `milux-boot0-backup-<hash>.img`. **Keep all backup files.** To keep the Mi
+     logo, put an empty file named `milux-keep-mi-logo` next to the zip before installing.
+4. **Before you reboot:** decline "Install TWRP app"; in OrangeFox leave the dm-verity / forced-encryption
+   options off (they would patch U-Boot). The recovery may say "no OS installed" afterwards: that is expected,
+   it can't read MiLux's filesystem. Never use Format Data or Factory reset in the recovery from now on: that
+   erases MiLux.
+5. Reboot → System. Continue with [First start](#first-start).
+
+The installer's log is `milux-install.log` next to the zip. Details of every check and write:
+[RECOVERY-ZIP.md](RECOVERY-ZIP.md).
+
+## Developer route: fastboot and flash.sh
+
+Instead of the zip, the separate image files can be flashed from a computer.
+
+### You need
 
 - The Mi Pad 1 with its stock bootloader and **Android (MIUI) still installed**: the speaker, Bluetooth and
   camera files are copied from it. Charged above 50 %.
@@ -30,19 +75,19 @@ decoders unsandboxed). Details: [HARDWARE.md](HARDWARE.md).
 - The release files: `u-boot-mocha-upstream.img`, `milux-boot-<date>.simg`, `milux-root-<date>.simg`,
   `SHA256SUMS`, and [`flash.sh`](../image/flash.sh).
 
-## 1. Back up the tablet
+### Back up the tablet
 
-Get a TWRP image for the Mi Pad 1 (`flash.sh` needs it in step 3), boot it **from RAM** (`fastboot boot twrp.img`,
+Get a TWRP image for the Mi Pad 1 (`flash.sh` needs it below), boot it **from RAM** (`fastboot boot twrp.img`,
 don't flash it) and make a full backup of every partition. Copy the backup to your computer: you need it if you ever
 want Android back.
 
-## 2. Check the download
+### Check the download
 
 ```sh
 sha256sum -c SHA256SUMS
 ```
 
-## 3. Flash
+### Flash
 
 Hold **Volume Down + Power** with the tablet off until the fastboot screen shows, connect USB, then:
 
@@ -59,13 +104,13 @@ Hold **Volume Down + Power** with the tablet off until the fastboot screen shows
    (`milux-firmware-import`), deletes the copy and restarts once by itself. No cable, network or password needed.
 
 It needs `debugfs` (e2fsprogs) and `simg2img`/`img2simg` (android-sdk-libsparse-utils or android-tools) on your
-computer. If the files weren't installed, see section 5 (or `./flash.sh --import ./mocha-stock-firmware` over SSH,
+computer. If the files weren't installed, see *Firmware* below (or `./flash.sh --import ./mocha-stock-firmware` over SSH,
 once Remote access is on and your computer's key is added, see below).
 
-## 4. First start
+## First start
 
 The first boot takes about a minute (Mi logo, MiLux logo, a short vibration, then text, then the desktop; with the
-firmware from step 3 it restarts once first). The **setup** opens by itself: Wi-Fi, your PIN, light or dark look
+firmware it restarts once first). The **setup** opens by itself: Wi-Fi, your PIN, light or dark look
 and a wallpaper.
 
 - **There is no default PIN.** The setup asks you to choose one (4 to 8 digits) before it goes on; until then the
@@ -81,9 +126,9 @@ and a wallpaper.
   times first) → USB networking; the tablet is then at 172.16.42.1 over the cable.
 - 64 GB model: grow the root filesystem once: `sudo resize2fs /dev/mmcblk0p29` (in the Console/Foot terminal).
 
-## 5. Firmware (if flash.sh didn't install it)
+## Firmware (if the installer didn't add it)
 
-MiLux can't ship Xiaomi's firmware; `flash.sh` installs your tablet's own copy (step 3). Without it the speakers
+MiLux can't ship Xiaomi's firmware; the zip installer and `flash.sh` add your tablet's own copy. Without it the speakers
 stay **silent** (the amplifiers only play through their DSP), Bluetooth uses the chip's built-in firmware and the
 cameras have no colour calibration. To install it by hand from a TWRP backup instead, copy the System part of the
 backup (`system.ext4.win`, or a `system.img`) to the tablet and run, then reboot:
@@ -110,7 +155,10 @@ the files and what each is for.
 
 ## Going back to Android
 
-Flash your TWRP backup back (boot TWRP from RAM, restore all partitions), or flash a stock MIUI fastboot ROM.
+Restore your recovery backup (all partitions), or flash a stock MIUI fastboot ROM. The recovery backup does not
+include the trusted OS or the bootloader: if the installer replaced them, put them back from the recovery's
+terminal with the backup files from the card (exact commands: [RECOVERY-ZIP.md](RECOVERY-ZIP.md#boot-logo-rbl--boot0);
+the trusted OS: `dd if=milux-tos-backup-<hash>.bin of=/dev/block/mmcblk0p6`).
 
 ## Help
 
