@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=120
+pkgrel=126
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -81,8 +81,11 @@ source="
 	milux-firmware-import
 	milux-isp-extract
 	90-mocha-pulse.conf
-	charger-theme/mocha-charge.plymouth
-	charger-theme/mocha-charge.script
+	charger-theme/milux.plymouth
+	charger-theme/milux.script
+	charger-theme/assets/logo.png
+	charger-theme/assets/spinner.png
+	charger-theme/assets/bootlogo.xr24
 	charger-theme/assets/battery.png
 	charger-theme/assets/bolt.png
 	charger-theme/assets/bar-green.png
@@ -90,6 +93,13 @@ source="
 	charger-theme/assets/bar-red.png
 	charger-theme/assets/bar-pulse.png
 	charger-theme/assets/splash.bmp
+	milux-init
+	90-milux-bootlogo.files
+	milux-splash
+	milux-splash-tinydm.conf
+	milux-splash-plymouth-quit.conf
+	milux-splash-plymouth-quit-wait.conf
+	milux-bootlogo.service
 	90-mocha-usb-moded-notify.conf
 	90-mocha-cellbroadcastd.conf
 	90-mocha-fbd-alert-slider.conf
@@ -185,16 +195,30 @@ package() {
 	install -Dm644 "$srcdir"/mocha-charger.service -t "$pkgdir"/usr/lib/systemd/system/
 	# a charger must not wake the switched-off tablet (that boot stalls on a black screen)
 	install -Dm755 "$srcdir"/mocha-novbuswake.sh "$pkgdir"/usr/lib/systemd/system-shutdown/mocha-novbuswake
-	install -Dm644 "$srcdir"/mocha-charge.plymouth "$srcdir"/mocha-charge.script "$srcdir"/battery.png \
-		"$srcdir"/bolt.png "$srcdir"/bar-green.png "$srcdir"/bar-orange.png "$srcdir"/bar-red.png \
-		"$srcdir"/bar-pulse.png -t "$pkgdir"/usr/share/plymouth/themes/mocha-charge/
-	# the boot view is pmos-spin's logo animation: its images, shared with that theme
-	local img
-	for img in right top left error; do
-		ln -s ../pmos-spin/$img.png "$pkgdir"/usr/share/plymouth/themes/mocha-charge/$img.png
-	done
-	# U-Boot shows it from the boot partition (APP) before loading the kernel: Tux (Linux kernel logo, Larry Ewing)
+	# MiLux boot splash: the 128x120 boot logo of the (patched) stock bootloader, drawn at the same size and place
+	# by every later stage (charger-theme/make-boot-splash.py makes the files from assets/logo.png):
+	# U-Boot shows splash.bmp from the boot partition (APP) before loading the kernel
 	install -Dm644 "$srcdir"/splash.bmp "$pkgdir"/boot/splash.bmp
+	# the initramfs (rdinit=/milux-init) redraws it as soon as the kernel's console framebuffer is up
+	install -Dm755 "$srcdir"/milux-init "$pkgdir"/usr/share/milux/milux-init
+	install -Dm644 "$srcdir"/bootlogo.xr24 "$pkgdir"/usr/share/milux/bootlogo.xr24
+	install -Dm644 "$srcdir"/90-milux-bootlogo.files -t "$pkgdir"/usr/share/mkinitfs/files/
+	# Plymouth (initramfs to sway): logo + spinner, and mocha-charger's charging screen
+	install -Dm644 "$srcdir"/milux.plymouth "$srcdir"/milux.script "$srcdir"/logo.png "$srcdir"/spinner.png \
+		"$srcdir"/battery.png "$srcdir"/bolt.png "$srcdir"/bar-green.png "$srcdir"/bar-orange.png \
+		"$srcdir"/bar-red.png "$srcdir"/bar-pulse.png -t "$pkgdir"/usr/share/plymouth/themes/milux/
+	# Plymouth to sway without a black or text frame (milux-splash)
+	install -Dm755 "$srcdir"/milux-splash "$pkgdir"/usr/libexec/milux-splash
+	install -Dm644 "$srcdir"/milux-splash-tinydm.conf \
+		"$pkgdir"/usr/lib/systemd/system/tinydm.service.d/90-milux-splash.conf
+	install -Dm644 "$srcdir"/milux-splash-plymouth-quit.conf \
+		"$pkgdir"/usr/lib/systemd/system/plymouth-quit.service.d/90-milux-splash.conf
+	install -Dm644 "$srcdir"/milux-splash-plymouth-quit-wait.conf \
+		"$pkgdir"/usr/lib/systemd/system/plymouth-quit-wait.service.d/90-milux-splash.conf
+	# ... and the root filesystem once more after the console setup, under Plymouth's first frame
+	install -Dm644 "$srcdir"/milux-bootlogo.service -t "$pkgdir"/usr/lib/systemd/system/
+	install -d "$pkgdir"/usr/lib/systemd/system/sysinit.target.wants
+	ln -s ../milux-bootlogo.service "$pkgdir"/usr/lib/systemd/system/sysinit.target.wants/milux-bootlogo.service
 	install -Dm644 "$srcdir"/90-device-xiaomi-mocha.preset -t "$pkgdir"/usr/lib/systemd/system-preset/
 	# 1536x2048 panel: Phosh at 2x
 	install -Dm644 "$srcdir"/phoc.ini "$pkgdir"/etc/phosh/phoc.ini
@@ -233,7 +257,7 @@ package() {
 }
 
 sha512sums="
-1c8bebf23c2b16d11b805ac4d3af4221e301e696b106b965ae5ccf5c2bf170e8ada0a8c630f8896eae34b6976430b7d8a26c9f3d4b179ee2b7ed9350d51ed1c2  deviceinfo
+8266539baa9f733f631d053ea8a93c0e1a8d61d586d3f26f6df97a3b0bf6a9f211bb74c0269b80442349bcfa433a358b4339b0981c3f945a303e9bceac48cc80  deviceinfo
 a7dec88308dcf6522cf604bd8bf539f5e7211adf04b54f4b2669721e5645d949f2c30ebed95d66dea246a6a34812bae9e9ed2a3aabc9ad40b1664d2d6b6208c2  mocha-power.sh
 be3e97326e8cba197b6840d85a03f9d3b7631cf00a1e9335fbb29897aa3119f3e3b462e0dfdb1b1a52d22eccfded038563c2309ffcd0b131c01f72d1f05f240d  mocha-power.service
 1e3c451bb94d63ea4b6492a56c39e8d2f9d4da458746e80e9899117ee1c6ca47f2403363a5630e348b1e6662a8798b3e59538453fb07ec70bc8e77ef22c6bdb8  90-device-xiaomi-mocha.preset
@@ -258,7 +282,7 @@ ac393bc676c783768c3a39a865437a2d41f4ab32fc2da0daf1c599fbf1192aa36ed81ab92a45d48b
 03de9d6a6106b66ab8ebdc4f65900185c3b0266f8b9e72b3568488f6529efffe459f6af88d0bc7c794d90dd37abe3a19e2c0cb6dafd162e855d1df558f5abacd  mocha-powercap.service
 65e23102f868087711ec62583f4bb62b8b42837f4e97726d652d0f2f3a61ef541627428658ce810e75f12ecbbf7add6e1e3602199c0380e80e5283476a3c8382  mocha-wifi-watchdog.sh
 724f22bf83a39ae98c9e1cac62a1ad78edc5e38b0c2287303993e8d3f8f20c9e4f387d9007d920053cfc20e8803a96cd6f25e1a9ef221100fe217e1e7162b9f4  mocha-wifi-watchdog.service
-3fa5ed981ff2e281b32ec389f9762f18173097e1b7466c5a08063d2f439fa90b6d7d5054a6aa3aabca7b1e261cec41ac09fb43e3a549c46fddce0cb0cd4d5f40  mocha-charger.py
+f36e7dde8ccdf39276e75b2f4056cc218f6fc5e79d53283a9040078fb4566c8a4de8e04da5fb478330f480cb51a8859205f2fb5e1f48c970247ab50ce660a5db  mocha-charger.py
 4ab638ff0967a42140bb55b3adb3b76116d8746f32d0588855ce40f7130589251dad9a627b20f8e63b5f8a2c80cf0092b50c35c4b2941ce6a5ca9a6c7aa41350  mocha-charger.service
 f4cff74f75294bca4073d70f52494c06240e96426c981f4aea017c53adea50c434de4dffad8c0dd3701ff76feea946bfd141cb14812d8f1d538c01b005bb19bd  mocha-novbuswake.sh
 a5fd0144053b916df739aa62e1041a10aef2d8850610d2e3550273814e8d8bfca7ab9a1f30e8f83895e5d8bf9c7bbec18b380c96bb39ce204ca60a1aaa9f4da9  power.conf
@@ -283,15 +307,25 @@ b3a96260f486267cd9fa7f8727b08d7c1dec967148416831aeaf700a56eb0f1d602bb3276c35361a
 88fd4231c2298ca556646de9f86c80a1c9aa60707048f1eebf0739fc78197103e7324d1c265ed168ac04c4c02b4c49144877a175266c2c10dc7006e70b7e2670  milux-firmware-import
 fc2871122f648ec3e6f58a3e3a89e4a479d19d9bee80c390fac9744d1eb2827dd90601bb64a7efb0de7c723ca2e2f7fa09314f2cbee091ffe2d0f1d4baf5e41d  milux-isp-extract
 77af24199cb19f287f625f6704d9bb5e4ff890874b9048454254d1312b2f48d2b2e84cf282d46fc7ac100b97fa133ab6359e02a900a98b609378b7e6fe471fd8  90-mocha-pulse.conf
-7a2a7df99bbefc2b5524d610abaa77990c1c872723b1c18bbec1a0300e9f5dcfbd9330e7fca049916133f3eaeee137e5b04c7c0bc718cfd6cbeaeb81c30261d7  mocha-charge.plymouth
-e88b857367cd1011f77dc65c999f15120b79aaa94f81902c55fb275ce466433886475ec5645b8a453af9d66a7c459f806e51fc02c878050a39848a426464a03b  mocha-charge.script
+4983530edc0ebe766a890f09ce83cae112892a4e2e311a02dd6e68667e26d2352a311e9a599e2868d18e3de602b7b42f78c019496dc8c78e6bf5e883c82dbe56  milux.plymouth
+c971732b474a475ae905fa81f4573602a300292a2bcb0bbc6c2c75c82943686b6f5e5bf099f85542289c2ccdeca510f136756bd7b9dce41e07f09d9ada056942  milux.script
+35a392df16804e24c57e3a7df7f7eb0dad814380fb9cdcf2b5e4de64b520698cfc3805951413e8eeb08642ac369cea98d9b58ed2027f4e906aa78768de19ad05  logo.png
+b706709e4ff015eda5c09fbdc028def9fe93c773e164ed4c2755a63559030e3ddcf9bb1ef7bb88ecabff878f319497dfa365db41d43720c537077380fe5c9091  spinner.png
+2725a62d040650be12b768f2feaaa76b9ed34b73c3e7704931d4e514f1d78929e43c70ba05032234a5619eab517f367a044c2192d53377b45a1fdcf6fda140f9  bootlogo.xr24
 eec26106fe9ed5100a2c1b22fc80505111788c2a748cbf9a941884408b9f2dd5fc592e2a3e343678437b6223ed4e873cb9fffb7a14d39bec750282a4500a13a7  battery.png
 0f9dead02565779b3c2dab81dadc717b09ff93078f464321db199670608cbaf95ad72e2bc33158f262712d96431fce6430de05c171d4aad892324dd632d5b82b  bolt.png
 3218b01185362f8fd294a12b7c63aade251c3e6171eaf7d53a81ebeb7d16a2448a62df070e4af590e4bf9a2c75357241090cfc29f2e819cf00bf66d60b21206f  bar-green.png
 cc87247be111a44c5d60fcc45693249a8713754cff6c5fea11a74d164d68f5c056af5cc404b64057a73a54943d3928ce2f88c6ae1771a84181b049584ca96af0  bar-orange.png
 7ff2048d32b4ec3fdcb3cf5e2b2b84ce58650a6c662bd441ff45b6e4056d6965611134c3f7a1bdde4f213b52e6ee3d5940e77125ae680ec10a6887384718a4af  bar-red.png
 ebf2e78896722cc803521b2d1e0d9f6064db1200918527a1abb4c08ec048287c9bef101883fa3eda93e804e5425586a8d441834cc148e01a8a3444699723776f  bar-pulse.png
-19de9a780c09a7e6131c1eaf524a98e2939bcfb721986cc2af15c5a00f667e686ce422d8de9758a2a4133281a99e9def3f2ab6f977c8a83a3f0bf9fc052ee2cb  splash.bmp
+99dbdf84290ab744855ede65defa572387fb51e4f6afa5631f750049ed6b505eba42c2adf383528b89a66caaf9b096efe79c12b0fb8766909b01d0d3ce545791  splash.bmp
+3bdc414bc0473734d0cea1da0c1d5d53a9fbc9a20b95ddff1edbef3f3426eb6beacd3214117f314056c032903eaee005d7973508a5c8c7ddcb9f3573e16119ec  milux-init
+c58b5c331f0c3ae9339e3b71d3f2f1219638c0d9ba2c177cbf9c84d1d34a9edfda382b8a55b51d0b9f1bc9e720736fb88cdd658ec3618cc9f9f04ec465edf9f3  90-milux-bootlogo.files
+2427bcf4a90f41e9518489c80661af5ca9b315e49b8bccd9bc83ad3c144a443b5bab2fac4225110f781ee577415c33dd5db4ffcc9a43a79a47025f108ec8763b  milux-splash
+e10cb7946279ab5ca63e4cc656bdf2a57697ab9366339bde6cf820dbe094d53bbd46005bacefea05422c7cb2f0f1bfc26f56fbeb5197732a131d40ba4b71e22c  milux-splash-tinydm.conf
+5af21c89d3b4fa9556479e57de6885d9edc593847beb45dc6a30ea950011729291249c4c5bcb5b6f1b44b8a3df234319361ecc0480601b3a375a9e2b9e864b4c  milux-splash-plymouth-quit.conf
+9572fd345905e7bab724450dc5aedb906e8904ff841acb5fda22a99ebb6397a50213e52c083764f4fc466c8228b40ed65e550f7f177bc59def67b905f3cdb1c2  milux-splash-plymouth-quit-wait.conf
+a8126560b73878f1a5655fbaac8867b242eec3db10bb03528b3757e7a1b762d143002cf67452699378060d03a5d30e0ba4301276199087c6a4e295c4bcc1a682  milux-bootlogo.service
 3ec8e3d8f63fdfbf673caa63724cb5c7b0701e6b527dc4b2be3d13417b3206e21eff744ff2226505912c84e49e55eff8b944862b685fa7c1d02b78c3e77336e0  90-mocha-usb-moded-notify.conf
 92d08cd06a704c1269381710bd0aa7f4ffe4d88d3d64d37f6468575e18ae2517afe39b9fee77c40e844776860a71679d03c15cf6987cd9472145713265d9ce6d  90-mocha-cellbroadcastd.conf
 9a9b80f11bcfb5f99bd058f1a9fb2a6b98edd0851cc7dc72bc8c3d4d99c28edb2a4a511eb4ffd367493ddc6d70ce84fece521a49cfb97c4521edf381d5a05c15  90-mocha-fbd-alert-slider.conf

@@ -1,0 +1,3 @@
+# MiLux boot logo in the initramfs: milux-init (rdinit= on the kernel command line) and its picture
+/usr/share/milux/milux-init:/milux-init
+/usr/share/milux/bootlogo.xr24

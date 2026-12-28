@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# milux-splash logo|handover|quit: the MiLux boot logo from the initramfs to the session, without a black or text frame.
+#  logo     (milux-bootlogo.service, right after the console setup): draw the boot logo into the console framebuffer
+#           again, as milux-init did, in case the console was repainted; Plymouth starts on top of the same picture
+#  handover (tinydm, before the session starts): spinner off, Plymouth lets go of the display but keeps its last
+#           frame (the logo) on screen
+#  quit     (plymouth-quit.service): once sway shows its own frame, end Plymouth without clearing the screen;
+#           after 40 s without sway, end it the normal way (back to the text console). Then the console log level
+#           goes back to the default ("quiet loglevel=3" keep the boot free of text; the ramoops console logs at it)
+fb=/sys/class/graphics/fb0
+case "$1" in
+logo)
+	[ "$(cat $fb/virtual_size)" = "1536,2048" ] && [ "$(cat $fb/stride)" = "6144" ] &&
+		[ "$(cat $fb/bits_per_pixel)" = "32" ] || exit 0
+	exec dd if=/usr/share/milux/bootlogo.xr24 of=/dev/fb0 bs=6144 seek=964 status=none
+	;;
+handover)
+	plymouth --ping 2>/dev/null || exit 0
+	plymouth update --status=handover
+	sleep 0.1
+	plymouth deactivate
+	;;
+quit)
+	if plymouth --ping 2>/dev/null; then
+		fbs=/sys/kernel/debug/dri/0/framebuffer
+		retain=
+		i=0
+		while [ $i -lt 400 ]; do
+			if grep -q "allocated by = sway" "$fbs" 2>/dev/null; then
+				sleep 0.5
+				retain=--retain-splash
+				break
+			fi
+			plymouth --ping 2>/dev/null || break
+			sleep 0.1
+			i=$((i + 1))
+		done
+		if [ -n "$retain" ]; then
+			echo "sway drew after ~$((i / 10)).$((i % 10)) s: plymouth quit --retain-splash"
+		else
+			echo "no sway frame: plymouth quit"
+		fi
+		plymouth quit $retain
+	fi
+	dmesg -n 7
+	;;
+esac
+exit 0

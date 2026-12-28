@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=MiLux
+Description=MiLux boot logo with a loading spinner, and the charging screen for mocha-charger
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/milux
+ScriptFile=/usr/share/plymouth/themes/milux/milux.script

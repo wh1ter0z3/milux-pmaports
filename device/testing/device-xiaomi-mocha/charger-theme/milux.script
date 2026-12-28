@@ -1,0 +1,290 @@
+# MiLux boot splash for the Mi Pad (mocha): the boot logo at the size and place where the stock bootloader,
+# U-Boot (/boot/splash.bmp) and milux-init draw it (native pixels, panel centre, black), a small loading
+# spinner under it, and the charger view for mocha-charger. Needs DeviceScale=1 (plymouthd.conf), or Plymouth
+# draws everything at 2x on this 326 dpi panel.
+
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+logo_image = Image("logo.png");
+global.logo_x = Window.GetX() + Math.Int((Window.GetWidth() - logo_image.GetWidth()) / 2);
+global.logo_y = Window.GetY() + Math.Int((Window.GetHeight() - logo_image.GetHeight()) / 2);
+logo_sprite = Sprite(logo_image);
+logo_sprite.SetPosition(logo_x, logo_y, 1);
+
+# spinner: one arc image, pre-rotated into spin_n frames; one frame per two refreshes (50 Hz) = 1.2 s a turn
+spin_image = Image("spinner.png");
+global.spin_n = 30;
+# (top-level variables are global: a top-level "i" would be shared with the functions' loop counters)
+for (spin_k = 0; spin_k < spin_n; spin_k++)
+{
+    spin_frames[spin_k] = spin_image.Rotate(2 * Math.Pi * spin_k / spin_n);
+}
+global.spin_x = Window.GetX() + Math.Int((Window.GetWidth() - spin_image.GetWidth()) / 2);
+global.spin_y = logo_y + logo_image.GetHeight() + 64;
+spin_sprite = Sprite(spin_frames[0]);
+spin_sprite.SetPosition(spin_x, spin_y, 2);
+spin_sprite.SetOpacity(0);
+global.spin_tick = 0;
+global.spin_alpha = 0;
+# "handover" (milux-splash, before the session takes the display): spinner off, logo only
+global.handover = 0;
+
+# warnings and errors (fsck, failed mounts) under the spinner; plain progress messages are not shown
+global.message_font = "Sans " + Math.Int(Window.GetWidth() / 48);
+global.status = "normal";
+
+#========================================
+# Mi Pad charger view (mocha-charger): "plymouth update --status=charger:<percent>:<1 charging|0>" shows a
+# battery with the charge level, a pulsing segment while charging and the percentage; "--status=boot" goes back
+# to the logo.
+#========================================
+
+global.charger_mode = 0;
+global.charger_pct = -1;
+global.charger_on = 0;
+global.charger_t = 0;
+
+battery_image = Image("battery.png");
+global.bk = (Window.GetWidth() * 0.5) / battery_image.GetWidth();
+battery_image = battery_image.Scale(battery_image.GetWidth() * bk, battery_image.GetHeight() * bk);
+global.batt_x = Window.GetX() + Window.GetWidth() / 2 - battery_image.GetWidth() / 2;
+global.batt_y = Window.GetY() + Window.GetHeight() * 0.42 - battery_image.GetHeight() / 2;
+battery_sprite = Sprite(battery_image);
+battery_sprite.SetPosition(batt_x, batt_y, 20);
+battery_sprite.SetOpacity(0);
+
+global.fill_x = batt_x + 30 * bk;
+global.fill_y = batt_y + 30 * bk;
+global.fill_w = 580 * bk;
+global.fill_h = 240 * bk;
+
+bar_green = Image("bar-green.png");
+bar_orange = Image("bar-orange.png");
+bar_red = Image("bar-red.png");
+bar_pulse = Image("bar-pulse.png");
+fill_sprite = Sprite();
+fill_sprite.SetPosition(fill_x, fill_y, 21);
+pulse_sprite = Sprite();
+pulse_sprite.SetPosition(fill_x, fill_y, 22);
+pulse_sprite.SetOpacity(0);
+
+bolt_image = Image("bolt.png");
+bolt_image = bolt_image.Scale(bolt_image.GetWidth() * fill_h * 0.8 / bolt_image.GetHeight(), fill_h * 0.8);
+bolt_sprite = Sprite(bolt_image);
+bolt_sprite.SetPosition(fill_x + fill_w / 2 - bolt_image.GetWidth() / 2, fill_y + fill_h / 2 - bolt_image.GetHeight() / 2, 23);
+bolt_sprite.SetOpacity(0);
+
+pct_sprite = Sprite();
+pct_sprite.SetPosition(0, 0, 24);
+global.pct_font = "Sans Bold " + Math.Int(Window.GetWidth() / 11);
+global.charger_msg_font = "Sans " + Math.Int(Window.GetWidth() / 34);
+global.pct_bottom = 0;
+
+# "0".."9" -> 0..9, anything else -> -1
+global.digits = "0123456789";
+fun digit(c)
+{
+    for (i = 0; i < 10; i++)
+        if (c == digits.CharAt(i))
+            return i;
+    return -1;
+}
+
+fun set_charger(pct, on)
+{
+    if (pct != charger_pct)
+    {
+        if (pct <= 10)
+            bar = bar_red;
+        else if (pct <= 20)
+            bar = bar_orange;
+        else
+            bar = bar_green;
+        w = Math.Max(1, fill_w * pct / 100);
+        fill_sprite.SetImage(bar.Scale(w, fill_h));
+        text = Image.Text(pct + "%", 1, 1, 1, 1, pct_font, "center");
+        pct_sprite.SetImage(text);
+        pct_sprite.SetPosition(Window.GetX() + Window.GetWidth() / 2 - text.GetWidth() / 2,
+                               batt_y + battery_image.GetHeight() + fill_h * 0.5, 24);
+        global.pct_bottom = batt_y + battery_image.GetHeight() + fill_h * 0.5 + text.GetHeight();
+        global.charger_pct = pct;
+    }
+    global.charger_on = on;
+}
+
+fun show_charger(visible)
+{
+    battery_sprite.SetOpacity(visible);
+    fill_sprite.SetOpacity(visible);
+    pct_sprite.SetOpacity(visible);
+    if (!visible)
+    {
+        pulse_sprite.SetOpacity(0);
+        bolt_sprite.SetOpacity(0);
+    }
+    # the logo stays, moved under the battery and the percentage; no spinner in the charger view
+    if (visible)
+    {
+        logo_sprite.SetY(Window.GetY() + Window.GetHeight() - logo_image.GetHeight() - 240);
+        spin_sprite.SetOpacity(0);
+    }
+    else
+    {
+        logo_sprite.SetY(logo_y);
+        if (!handover)
+            spin_sprite.SetOpacity(spin_alpha);
+    }
+}
+
+# called from the refresh callback while in charger mode: a glowing segment ahead of the charge level and a
+# breathing bolt, like a phone's charging screen
+fun charger_animate()
+{
+    global.charger_t += 0.02;
+    if (!charger_on || charger_pct >= 100)
+    {
+        pulse_sprite.SetOpacity(0);
+        bolt_sprite.SetOpacity(charger_on * 0.9);
+        return;
+    }
+    level_w = fill_w * charger_pct / 100;
+    seg = Math.Min(fill_w * 0.08, fill_w - level_w);
+    if (seg >= 1)
+    {
+        pulse_sprite.SetImage(bar_pulse.Scale(seg, fill_h));
+        pulse_sprite.SetX(fill_x + level_w);
+        pulse_sprite.SetOpacity(0.15 + 0.45 * (1 + Math.Sin(charger_t * 3)) / 2);
+    }
+    bolt_sprite.SetOpacity(0.65 + 0.35 * (1 + Math.Sin(charger_t * 3)) / 2);
+}
+
+# charger:<percent>:<on>
+fun charger_status(s)
+{
+    pct = 0;
+    i = 8;
+    d = digit(s.CharAt(i));
+    while (d >= 0 && i < 11)
+    {
+        pct = pct * 10 + d;
+        i++;
+        d = digit(s.CharAt(i));
+    }
+    on = 0;
+    if (s.CharAt(i + 1) == "1")
+        on = 1;
+    set_charger(Math.Min(pct, 100), on);
+    if (!charger_mode)
+    {
+        global.charger_mode = 1;
+        show_charger(1);
+    }
+}
+
+#========================================
+# Main loop
+#========================================
+
+fun refresh_callback()
+{
+    if (charger_mode)
+    {
+        charger_animate();
+        return;
+    }
+    if (handover)
+        return;
+    if (spin_alpha < 1)
+    {
+        global.spin_alpha = Math.Min(1, spin_alpha + 0.08);
+        spin_sprite.SetOpacity(spin_alpha);
+    }
+    global.spin_tick = spin_tick + 1;
+    if (spin_tick >= 2 * spin_n)
+        global.spin_tick = 0;
+    spin_sprite.SetImage(spin_frames[Math.Int(spin_tick / 2)]);
+}
+
+Plymouth.SetRefreshFunction(refresh_callback);
+
+#========================================
+# Messages
+#========================================
+
+message_sprite = Sprite();
+message_sprite.SetPosition(0, 0, 10000);
+
+fun display_message_callback(text)
+{
+    if (charger_mode)
+    {
+        # the charger view's hint, under the percentage
+        text_image = Image.Text(text, 0.8, 0.8, 0.8, 1, charger_msg_font, "center");
+        message_sprite.SetImage(text_image);
+        message_sprite.SetPosition(Window.GetX() + Window.GetWidth() / 2 - text_image.GetWidth() / 2,
+                                   pct_bottom + fill_h * 0.4, 10000);
+        message_sprite.SetOpacity(1);
+        return;
+    }
+    if (status == "error")
+        text_image = Image.Text(text, 1, 0.35, 0.3, 1, message_font, "center");
+    else if (status == "warning")
+        text_image = Image.Text(text, 1, 0.85, 0.3, 1, message_font, "center");
+    else
+    {
+        message_sprite.SetOpacity(0);
+        return;
+    }
+    message_sprite.SetImage(text_image);
+    message_sprite.SetPosition(Window.GetX() + Window.GetWidth() / 2 - text_image.GetWidth() / 2,
+                               spin_y + spin_image.GetHeight() + 64, 10000);
+    message_sprite.SetOpacity(1);
+}
+
+fun hide_message_callback(text)
+{
+    message_sprite.SetOpacity(0);
+}
+
+Plymouth.SetDisplayMessageFunction(display_message_callback);
+Plymouth.SetHideMessageFunction(hide_message_callback);
+
+#========================================
+# Status
+#========================================
+
+fun update_status_callback(new_status)
+{
+    if (new_status.SubString(0, 8) == "charger:")
+    {
+        charger_status(new_status);
+        return;
+    }
+    if (new_status == "handover")
+    {
+        global.handover = 1;
+        spin_sprite.SetOpacity(0);
+        return;
+    }
+    if (new_status == "boot" && charger_mode)
+    {
+        global.charger_mode = 0;
+        global.charger_pct = -1;
+        show_charger(0);
+    }
+    if (new_status == "warning" || new_status == "error")
+        global.status = new_status;
+    else
+        global.status = "normal";
+}
+
+Plymouth.SetUpdateStatusFunction(update_status_callback);
+
+fun quit_callback()
+{
+    # the frame Plymouth leaves on screen (quit --retain-splash): the logo alone
+    spin_sprite.SetOpacity(0);
+}
+
+Plymouth.SetQuitFunction(quit_callback);

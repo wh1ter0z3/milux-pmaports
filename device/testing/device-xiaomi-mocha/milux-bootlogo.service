@@ -1,0 +1,14 @@
+[Unit]
+Description=MiLux boot logo on the console framebuffer
+Documentation=file:///usr/libexec/milux-splash
+DefaultDependencies=no
+ConditionKernelCommandLine=splash
+ConditionPathExists=/dev/fb0
+After=systemd-vconsole-setup.service
+Before=plymouth-start.service sysinit.target
+
+[Service]
+Type=oneshot
+# once per boot (sysinit.target is pulled in again later, which would repeat a finished oneshot)
+RemainAfterExit=yes
+ExecStart=-/usr/libexec/milux-splash logo

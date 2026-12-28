@@ -9,7 +9,7 @@
 #    charger powers the tablet off.
 #  - switched on with the power key below MIN_PCT: the worn cell cannot carry the desktop's load spike (it browned
 #    out ~30 s into each boot), so charge first and start the desktop at START_PCT; without a charger, power off.
-# The screen is drawn by the mocha-charge Plymouth theme ("plymouth update --status=charger:<pct>:<on>").
+# The screen is drawn by the milux Plymouth theme ("plymouth update --status=charger:<pct>:<on>").
 # While it runs, the CPU is held at 612 MHz (mocha-powercap honours /run/mocha-charge-gate).
 import fcntl, glob, os, select, struct, subprocess, sys, time
 

@@ -22,6 +22,14 @@ deviceinfo_drm="true"
 deviceinfo_screen_width="1536"
 deviceinfo_screen_height="2048"
 # mem=1612M: stay below the bootloader-reserved VPR carveout (0xe4c00000)
-# plain text boot: kernel + systemd messages on the console; Plymouth off (initramfs starts it only with "splash",
-# plymouth.enable=0 skips the systemd plymouth units; mocha-charger then prints its status on tty1)
-deviceinfo_kernel_cmdline="hw_protection=reboot clk_ignore_unused console=tty0 panic=30 plymouth.enable=0 fbcon=font:TER16x32 \${mocha_bootargs}"
+# MiLux boot splash, no text: the boot logo stays where the bootloader drew it (rdinit=/milux-init redraws it as
+# soon as the console framebuffer exists, milux-bootlogo.service after the console setup), then Plymouth ("splash",
+# theme milux, started by systemd) adds a spinner under it until sway draws. quiet/loglevel=3 only for the boot:
+# milux-splash puts the console log level back once sway is up. Text boot for debugging: replace
+# "quiet loglevel=3 splash" with "plymouth.enable=0" in extlinux.conf.
+deviceinfo_kernel_cmdline="hw_protection=reboot clk_ignore_unused console=tty0 panic=30 fbcon=font:TER16x32 quiet loglevel=3 splash vt.global_cursor_default=0 logo.nologo systemd.show_status=false rd.udev.log_level=3 rdinit=/milux-init \${mocha_bootargs}"
+
+# no Plymouth in the initramfs (this only sets nosplash there): it would hold the boot ~3.5 s (fontconfig waits for
+# the kernel's entropy pool to create its font .uuid, then one xkb keymap per input device); milux-init's logo covers
+# that time and systemd starts Plymouth from the root filesystem
+deviceinfo_no_framebuffer="true"

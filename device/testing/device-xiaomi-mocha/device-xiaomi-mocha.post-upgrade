@@ -1,12 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
-# Plymouth: the mocha-charge theme (postmarketOS logo + charging screen), unless the administrator chose another
+# Plymouth: the milux theme (boot logo + spinner, charging screen), unless the administrator chose another theme.
+# DeviceScale=1: the logo at its native 128x120 pixels, like the bootloader (Plymouth would pick 2x at 326 dpi)
 conf=/etc/plymouth/plymouthd.conf
-if ! grep -q '^Theme=' "$conf" 2>/dev/null || grep -q '^Theme=pmos-spin' "$conf" 2>/dev/null; then
+if ! grep -q '^Theme=' "$conf" 2>/dev/null || grep -q -e '^Theme=pmos-spin' -e '^Theme=mocha-charge' "$conf" 2>/dev/null; then
 	mkdir -p /etc/plymouth
-	printf '%s\n' '# device-xiaomi-mocha: postmarketOS logo + charging screen (mocha-charger)' '[Daemon]' \
-		'Theme=mocha-charge' > "$conf"
+	printf '%s\n' '# device-xiaomi-mocha: MiLux boot logo + spinner, charging screen (mocha-charger)' '[Daemon]' \
+		'Theme=milux' 'DeviceScale=1' 'ShowDelay=0' > "$conf"
 fi
 # the charge gate became mocha-charger
 systemctl disable mocha-charge-gate.service >/dev/null 2>&1

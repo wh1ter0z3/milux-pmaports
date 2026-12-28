@@ -1,0 +1,25 @@
+#!/bin/busybox ash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# MiLux, first program in the initramfs (rdinit=/milux-init): draw the boot logo into the console framebuffer the
+# moment it exists, at the place where the stock bootloader and U-Boot drew it, then run the postmarketOS init.
+# The kernel's display driver resets the panel on its way up; this puts the logo back ~1 s before Plymouth starts.
+# It must never stop the boot: every step may fail, and /init always runs. No "2>/dev/null": the initramfs has
+# no /dev/null before /init, and an open file on the devtmpfs would keep it from unmounting (stderr is closed).
+b=/bin/busybox
+fb=/sys/class/graphics/fb0
+$b mount -t sysfs sysfs /sys 2>&- && s=1
+$b mount -t devtmpfs devtmpfs /dev 2>&- && d=1
+i=0
+while [ ! -c /dev/fb0 ] && [ $i -lt 10 ]; do $b sleep 0.05; i=$((i + 1)); done
+if [ -c /dev/fb0 ] && [ "$($b cat $fb/virtual_size 2>&-)" = "1536,2048" ] &&
+	[ "$($b cat $fb/stride 2>&-)" = "6144" ] && [ "$($b cat $fb/bits_per_pixel 2>&-)" = "32" ]; then
+	# what postmarketOS's set_framebuffer_mode does later (it skips it once a mode is set); a mode set after
+	# the logo would clear it
+	[ -z "$($b cat $fb/mode 2>&-)" ] && $b head -n 1 $fb/modes > $fb/mode 2>&-
+	# rows 964..1083: the 128x120 logo centred on the 1536x2048 panel
+	$b dd if=/usr/share/milux/bootlogo.xr24 of=/dev/fb0 bs=6144 seek=964 2>&-
+fi
+[ -n "$d" ] && $b umount /dev 2>&-
+[ -n "$s" ] && $b umount /sys 2>&-
+exec /init "$@"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
-# make-assets.py THEME_SRC OUTDIR: U-Boot splash (splash.bmp, Tux) and the mocha Plymouth charger theme's images.
+# make-assets.py THEME_SRC OUTDIR: the images of the Plymouth theme's charger view.
 # THEME_SRC: pmos-spin theme directory (top/left/right.png, the postmarketOS logo in three layers).
 import sys, os, subprocess
 from PIL import Image, ImageDraw
@@ -9,28 +9,7 @@ from PIL import Image, ImageDraw
 src, out = sys.argv[1], sys.argv[2]
 os.makedirs(out, exist_ok=True)
 
-# --- U-Boot splash: the MiLux logo (bootlogo/milux-logo-src.png, the user's penguin face) on a white badge, with
-# the name below, 480x480 on black; U-Boot centres splash.bmp on the panel.
-from PIL import ImageOps, ImageDraw, ImageFont
-size = (480, 480)
-src = Image.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../bootlogo/milux-logo-src.png")).convert("L")
-logo = src.crop(ImageOps.invert(src).getbbox())
-k = 280 / max(logo.size)
-logo = logo.resize((int(logo.width * k), int(logo.height * k)), Image.LANCZOS)
-spl = Image.new("RGB", size, "black")
-badge = Image.new("L", size, 0)
-ImageDraw.Draw(badge).ellipse((240 - 190, 200 - 190, 240 + 190, 200 + 190), fill=255)
-spl.paste(Image.new("RGB", size, "white"), (0, 0), badge)
-spl.paste(logo.convert("RGB"), (240 - logo.width // 2, 200 - logo.height // 2))
-d = ImageDraw.Draw(spl)
-font = ImageFont.load_default()
-for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-          "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"):
-    if os.path.exists(p):
-        font = ImageFont.truetype(p, 52)
-        break
-d.text((240 - d.textlength("MiLux", font=font) // 2, 405), "MiLux", fill="white", font=font)
-spl.save(os.path.join(out, "splash.bmp"))
+# U-Boot splash.bmp: make-boot-splash.py (the 128x120 boot logo, same as the bootloader)
 
 # --- charger theme (drawn at 4x and downsampled for smooth edges)
 S = 4
