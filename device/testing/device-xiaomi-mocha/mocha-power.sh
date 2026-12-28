@@ -149,16 +149,16 @@ run)
         [ "$o_toff$o_tlim" != "$T_OFF$T_LIMIT" ] && echo "$(date '+%F %T') battery $T_BAT dC: temp stop $T_OFF, limited current $T_LIMIT" >> $LOG
         echo "$(date '+%F %T') V=$v I=$i $c% chg=$st cpu=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq) gpu=$(cat $GPU/cur_freq 2>/dev/null) T=$tc" >> $LOG
         [ $(stat -c %s $LOG) -gt 2000000 ] && mv $LOG $LOG.1
-        # status LED (milux-led; the chip runs the patterns). Plugged in: the charge level as a colour, red below
-        # LED_RED_PCT (30), yellow below LED_GREEN_PCT (80), green, and slow green breathing when full or held full
-        # by the charge limit. Unplugged: dark, except a red blip at LED_LOW_PCT (15) or less.
+        # status LED (milux-led). Plugged in: the charge level as a steady colour, red below LED_RED_PCT (30), yellow
+        # below LED_GREEN_PCT (80), dark green, bright green when full or held full by the charge limit. On battery:
+        # dark (notifications light it blue, milux-shell); LED_LOW_PCT > 0 adds a red low-battery blip.
         o_lb=$lb; o_cl=$cl; lb=off; cl=off
         if [ "$(cat $CHG/online 2>/dev/null)" = 1 ]; then
             if [ "$st" = Full ] || { [ "$st" != Charging ] && [ "$c" -ge "$HOLD_LO" ]; }; then cl=full
             elif [ "$c" -lt "${LED_RED_PCT:-30}" ]; then cl=red
             elif [ "$c" -lt "${LED_GREEN_PCT:-80}" ]; then cl=yellow
             else cl=green; fi
-        elif [ "$c" -le "${LED_LOW_PCT:-15}" ]; then lb=on; fi
+        elif [ "$c" -le "${LED_LOW_PCT:-0}" ]; then lb=on; fi       # on battery: dark (LED_LOW_PCT=15 for a blip)
         [ "$lb" != "$o_lb" ] && milux-led lowbat $lb
         [ "$cl" != "$o_cl" ] && milux-led charge $cl
         if [ "$v" -lt "$LOW_UV" ] && [ "$st" != "Charging" ] && [ "$(cat $CHG/online 2>/dev/null)" != 1 -o "$(cat $BAT/current_now 2>/dev/null || echo 0)" -lt -300000 ]; then low=$((low + 1)); else low=0; fi

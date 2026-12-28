@@ -1,0 +1,3 @@
+# milux-led state shared by the root power daemon (charge colour) and the user session (notifications)
+f /run/milux-led-charge 0666 root root - off
+f /run/milux-led-notify 0666 root root - 0
