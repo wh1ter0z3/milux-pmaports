@@ -52,8 +52,8 @@ TOS_TESTED=a43f82678f9d8897a27f577b99545c2e9a325c2979cc074ff7df7d6758c7aed4
 TOS_KNOWN="$TOS_TESTED ${TOS_SHA256:-}"
 TOS_IMAGE=${TOS_IMAGE:-$HOME/milux-recovery-zip/tos/tos-psci-0.2.bin}
 BOOTLOGO=${BOOTLOGO:-1}
-BL_MILUX_RBL=5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891   # stock RBL + MiLux pictures
-BL_DATA_RAW=47af6b773ae1c293f4b47e4b62809e7bac82c2f0ad80689e34866ddb64d94e07    # bootlogo.bin
+BL_MILUX_RBL=1362bf4b010e9a22ce87dd372470565871a6c1f6893eb128a35ddef63798220b   # stock RBL + the penguin pictures
+BL_DATA_RAW=ac0ad42a5cbb1cbc0b9e71cf11ff9c3465bc461f69efd250092bc6f7decf18dd    # bootlogo.bin
 [ -f "$TOS_IMAGE" ] || { echo "make-recovery-zip: TOS_IMAGE $TOS_IMAGE missing" >&2; exit 1; }
 [ "$(stat -c %s "$TOS_IMAGE")" = 4194304 ] && [ "$(sha256sum "$TOS_IMAGE" | cut -d ' ' -f 1)" = "$TOS_TESTED" ] ||
 	{ echo "make-recovery-zip: TOS_IMAGE is not the tested 4 MiB PSCI 0.2 TLK" >&2; exit 1; }
@@ -175,7 +175,7 @@ if [ "$BOOTLOGO" = 1 ]; then
 		echo "milux-bootlogo: built from release/bootlogo/milux-bootlogo.c (GPL-3.0-or-later, MiLux),"
 		echo "  linked statically with musl ($(cat "$WORK/milux-bootlogo.musl"), MIT, https://musl.libc.org)"
 		echo "bootlogo.sh: release/recovery/bootlogo.sh (GPL-3.0-or-later)"
-		echo "bootlogo.bin.gz: MiLux's boot logo (128x120) and fastboot picture (506x656) as raw B G R 0 pixels,"
+		echo "bootlogo.bin.gz: the MiLux penguin boot logo (128x120) and fastboot picture (506x656) as raw B G R 0 pixels,"
 		echo "  = release/bootlogo/*.png. No Xiaomi code or data is in this zip: the tool patches the tablet's own"
 		echo "  bootloader copy (RBL) and re-signs the tablet's own BCT."
 	} > "$Z/milux/bootlogo/SOURCES.txt"

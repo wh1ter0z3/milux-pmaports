@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
 # test-bootlogo.sh: offline tests of the recovery zip's boot logo step. No root, no tablet, no loop devices.
-#  A. milux-bootlogo on the stock dumps: it must reproduce exactly the images that work on the dev tablet
-#     (RBL-milux.img 5e661c6c..., boot0-bct-rbl-only.img 8070a67a..., made by the Python reference
-#     make-boot-logo.py), an independent check with Python's cryptography (every BCT copy's CMAC, which bytes
-#     changed), and "check" on stock, patched and damaged inputs.
+#  A. milux-bootlogo on the stock dumps: it must reproduce exactly the penguin images (RBL 1362bf4b..., boot0
+#     5396d9f8..., computed by an independent Python reference), upgrade the first MiLux pictures (v1, on the dev
+#     tablet since 2026-12-28: 5e661c6c... / 8070a67a...) to the same bytes, pass an independent check with Python's
+#     cryptography (every BCT copy's CMAC, which bytes changed), and say the right "check" on stock, v1, patched
+#     and damaged inputs.
 #  B. release/recovery/bootlogo.sh, sourced the way update-binary does, on fake block devices (regular files) and a
 #     fake /sys/block/<boot0> (force_ro emulated: writes to boot0 fail while it is 1), under dash, busybox ash and
 #     bash --posix, with write faults injected.
@@ -21,8 +22,11 @@ LOGO_ORIG=${LOGO_ORIG:-$HOME/Projects/mipad-mocha/linux/bootlogo/orig}
 T=${BLTEST:-$HOME/.cache/milux-bootlogo-test}
 STOCK_RBL=a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0
 STOCK_B0=1f6cb0edb78e7ccec29080d5d6a573b17319b20ce9ba0a6507bce33b5b52bfa7
-MILUX_RBL=5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891
-MILUX_B0=8070a67ab93c1b1547e65288a0ab4f1344663a1ace8e2ed20fe5b2f3dab2f6d6
+# the penguin pictures (2026-12-30); V1_*: the first MiLux pictures (2026-12-28, on the dev tablet), upgraded like stock
+MILUX_RBL=1362bf4b010e9a22ce87dd372470565871a6c1f6893eb128a35ddef63798220b
+MILUX_B0=5396d9f82b243fe320d965dddad16c3cc9046ddb4a5ac50571531561a9ded949
+V1_RBL=5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891
+V1_B0=8070a67ab93c1b1547e65288a0ab4f1344663a1ace8e2ed20fe5b2f3dab2f6d6
 NPASS=0; NFAIL=0
 res() {	# res PASS|FAIL NAME DETAILS
 	echo "$1  $2${3:+  $3}"
@@ -62,10 +66,25 @@ $MB patch-rbl "$O/RBL.img" "$T/rbl.new" "$T/bootlogo.bin" >/dev/null 2>"$T/err" 
 	$MB patch-bct "$O/boot0.img" "$T/boot0.new" "$T/rbl.new" >/dev/null 2>>"$T/err"
 h1=$(sha "$T/rbl.new" 2>/dev/null); h2=$(sha "$T/boot0.new" 2>/dev/null)
 [ "$h1" = $MILUX_RBL ] && [ "$h2" = $MILUX_B0 ] &&
-	res PASS reproduce "RBL $h1 = RBL-milux.img, boot0 $h2 = boot0-bct-rbl-only.img (Python reference, dev tablet)" ||
+	res PASS reproduce "RBL $h1, boot0 $h2 = the Python reference (penguin pictures)" ||
 	res FAIL reproduce "RBL $h1 boot0 $h2 $(cat "$T/err")"
 s=$($MB check "$T/rbl.new" "$O/EBT.img" "$T/boot0.new" 2>/dev/null)
 [ "$s" = milux ] && res PASS check-milux || res FAIL check-milux "got '$s'"
+# the first MiLux pictures (v1; private dumps RBL-milux-v1.img boot0-milux-v1.img next to the stock ones)
+V1=0
+if [ -f "$LOGO_ORIG/RBL-milux-v1.img" ] && [ -f "$LOGO_ORIG/boot0-milux-v1.img" ] &&
+	[ "$(sha "$LOGO_ORIG/RBL-milux-v1.img")" = $V1_RBL ] && [ "$(sha "$LOGO_ORIG/boot0-milux-v1.img")" = $V1_B0 ]; then
+	V1=1; cp "$LOGO_ORIG/RBL-milux-v1.img" "$O/RBL-v1.img"; cp "$LOGO_ORIG/boot0-milux-v1.img" "$O/boot0-v1.img"
+	s=$($MB check "$O/RBL-v1.img" "$O/EBT.img" "$O/boot0-v1.img" 2>/dev/null)
+	[ "$s" = milux-v1 ] && res PASS check-milux-v1 || res FAIL check-milux-v1 "got '$s'"
+	$MB patch-rbl "$O/RBL-v1.img" "$T/rbl.v1new" "$T/bootlogo.bin" >/dev/null 2>"$T/err" &&
+		$MB patch-bct "$O/boot0-v1.img" "$T/boot0.v1new" "$T/rbl.v1new" >/dev/null 2>>"$T/err"
+	cmp -s "$T/rbl.v1new" "$T/rbl.new" && cmp -s "$T/boot0.v1new" "$T/boot0.new" &&
+		res PASS upgrade-v1 "v1 -> the same RBL and boot0 as stock -> penguin" || res FAIL upgrade-v1 "$(cat "$T/err")"
+	rm -f "$T/rbl.v1new" "$T/boot0.v1new"
+else
+	echo "NOTE  no v1 dumps (RBL-milux-v1.img, boot0-milux-v1.img) in $LOGO_ORIG: v1 cases skipped"
+fi
 
 if python3 -c 'import cryptography' 2>/dev/null; then
 	out=$(python3 - "$O/RBL.img" "$T/rbl.new" "$O/boot0.img" "$T/boot0.new" "$T/bootlogo.bin" <<'PY'
@@ -190,6 +209,7 @@ run_step() {
 	echo 1 > "$C/sys/force_ro"; echo 0 > "$C/sys/ro_lock_until_next_power_on"
 	case $setup in
 		milux) cp "$T/rbl.new" "$C/dev/RBL"; cp "$T/boot0.new" "$C/dev/boot0" ;;
+		v1) cp "$O/RBL-v1.img" "$C/dev/RBL"; cp "$O/boot0-v1.img" "$C/dev/boot0" ;;
 		unknown) pyflip "$C/dev/RBL" 0x600000 1 ;;
 		badbct) pyflip "$C/dev/boot0" $((0x4000 * 6 + 0x310)) 1 ;;
 		optout) : > "$C/sd/milux-keep-mi-logo" ;;
@@ -232,6 +252,7 @@ for s in $SHELLS; do
 		*) command -v $s >/dev/null || { echo "NOTE  no $s: skipped"; continue; } ;; esac
 	run_step $s logo-stock stock none 0 $MILUX_RBL $MILUX_B0 "boot logo: MiLux (written and verified)" 1
 	run_step $s logo-milux milux none 0 same same "boot logo: MiLux (already)" 0
+	[ $V1 = 1 ] && run_step $s logo-v1-upgrade v1 none 0 $MILUX_RBL $MILUX_B0 "boot logo: MiLux (written and verified)" 1
 	run_step $s logo-unknown unknown none 0 same same "not the one MiLux was tested with" 0
 	run_step $s logo-badbct badbct none 0 same same "not the one MiLux was tested with" 0
 	run_step $s logo-optout optout none 0 same same "milux-keep-mi-logo" 0

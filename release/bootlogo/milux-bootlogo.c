@@ -10,8 +10,9 @@
 // else is "unknown" and the installer leaves the boot logo alone.
 //
 //   milux-bootlogo selftest                  AES-128 (FIPS-197), AES-CMAC (RFC 4493), SHA-256 known answers
-//   milux-bootlogo check RBL EBT BOOT0       prints stock | milux | unknown (the reason goes to stderr)
-//   milux-bootlogo patch-rbl IN OUT DATA     OUT = IN with the two pictures from DATA; IN must be the stock RBL
+//   milux-bootlogo check RBL EBT BOOT0       prints stock | milux | milux-v1 | unknown (the reason to stderr);
+//                                            milux-v1: the first MiLux pictures (2026-12-28), upgraded like stock
+//   milux-bootlogo patch-rbl IN OUT DATA     OUT = IN with the two pictures from DATA; IN: the stock or the v1 RBL
 //   milux-bootlogo patch-bct IN OUT NEWRBL   OUT = boot0 IN with BCT entry 2 (RBL) = CMAC(NEWRBL[0:4 MiB]),
 //                                            every BCT copy re-signed; nothing else changes
 //   milux-bootlogo slots                     the 8 KiB slots of boot0 that hold a BCT copy (for the writer)
@@ -49,14 +50,17 @@
 #define NCOPIES 64
 #define LOAD_ADDR 0x80108000u
 
-/* sha256 of the whole 8 MiB stock EBT/RBL partition, and of the RBL after patch-rbl */
+/* sha256 of the whole 8 MiB stock EBT/RBL partition, of the RBL after patch-rbl (the penguin pictures), and of the
+ * first MiLux pictures (v1, 2026-12-28; differs from stock only in the pixels too) */
 static const char STOCK_RBL_SHA[] = "a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0";
-static const char MILUX_RBL_SHA[] = "5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891";
+static const char MILUX_RBL_SHA[] = "1362bf4b010e9a22ce87dd372470565871a6c1f6893eb128a35ddef63798220b";
+static const char V1_RBL_SHA[] = "5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891";
 /* zero-key AES-CMAC of the first 4 MiB of each, as the BCT stores it */
 static const char STOCK_CMAC[] = "d554334cc0a238828511bcd8949ab352";
-static const char MILUX_CMAC[] = "d9425ee4fa0fbec8efad2a997f5ff70f";
-/* sha256 of bootlogo.bin (the two MiLux pixel arrays, logo then fastboot picture) */
-static const char DATA_SHA[] = "47af6b773ae1c293f4b47e4b62809e7bac82c2f0ad80689e34866ddb64d94e07";
+static const char MILUX_CMAC[] = "fcfcd68df118c10dff281fff4fbd0bfe";
+static const char V1_CMAC[] = "d9425ee4fa0fbec8efad2a997f5ff70f";
+/* sha256 of bootlogo.bin (the two MiLux pixel arrays, the penguin logo then the fastboot picture) */
+static const char DATA_SHA[] = "ac0ad42a5cbb1cbc0b9e71cf11ff9c3465bc461f69efd250092bc6f7decf18dd";
 
 struct pic { uint32_t rec, w, h; };
 static const struct pic PICS[2] = { { 0x831d0, 128, 120 }, { 0x921f8, 506, 656 } };
@@ -358,6 +362,7 @@ static int cmd_check(const char *rblp, const char *ebtp, const char *b0p)
 	if (memcmp(mac, e2, 16) != 0) { fprintf(stderr, "BCT entry 2 does not match RBL\n"); goto out; }
 	if (sha_is(rbl, RBL_SIZE, STOCK_RBL_SHA) && mac_is(mac, STOCK_CMAC)) state = "stock";
 	else if (sha_is(rbl, RBL_SIZE, MILUX_RBL_SHA) && mac_is(mac, MILUX_CMAC)) state = "milux";
+	else if (sha_is(rbl, RBL_SIZE, V1_RBL_SHA) && mac_is(mac, V1_CMAC)) state = "milux-v1";
 	else fprintf(stderr, "RBL is neither the stock nor the MiLux bootloader\n");
 out:
 	printf("%s\n", state);
@@ -370,7 +375,10 @@ static int cmd_patch_rbl(const char *inp, const char *outp, const char *datap)
 	int rc = 1;
 	uint8_t *in = load(inp, RBL_SIZE), *data = load(datap, DATA_SIZE), *out = NULL;
 	if (!in || !data) goto done;
-	if (!sha_is(in, RBL_SIZE, STOCK_RBL_SHA)) { fprintf(stderr, "%s is not the stock RBL\n", inp); goto done; }
+	if (!sha_is(in, RBL_SIZE, STOCK_RBL_SHA) && !sha_is(in, RBL_SIZE, V1_RBL_SHA)) {
+		fprintf(stderr, "%s is neither the stock nor the v1 RBL\n", inp);
+		goto done;
+	}
 	if (!sha_is(data, DATA_SIZE, DATA_SHA)) { fprintf(stderr, "%s is not the MiLux picture data\n", datap); goto done; }
 	out = malloc(RBL_SIZE);
 	if (!out) goto done;
@@ -415,8 +423,10 @@ static int cmd_patch_bct(const char *inp, const char *outp, const char *newrblp)
 	if (!mac_is(nm, MILUX_CMAC)) goto done;
 	/* the input: a valid stock BCT (also proves the zero key and the offsets are right for this unit) */
 	if (bct_valid(in, e2, e3) != 0) goto done;
-	if (memcmp(e2, sm, 16) != 0 || memcmp(e3, sm, 16) != 0) {
-		fprintf(stderr, "the BCT does not hash the stock bootloader in entries 2 and 3\n");
+	uint8_t v1[16];
+	unhex(V1_CMAC, v1, 16);
+	if ((memcmp(e2, sm, 16) != 0 && memcmp(e2, v1, 16) != 0) || memcmp(e3, sm, 16) != 0) {
+		fprintf(stderr, "the BCT does not hash the stock (or v1) bootloader in entry 2 and the stock one in entry 3\n");
 		goto done;
 	}
 	out = malloc(BOOT0_SIZE); undo = malloc(BOOT0_SIZE);

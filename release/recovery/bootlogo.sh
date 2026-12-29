@@ -8,7 +8,7 @@
 #
 # Plain POSIX sh (mksh, busybox ash, dash). No Xiaomi bytes come from the zip: milux-bootlogo patches this tablet's
 # own RBL with MiLux's pixels and signs this tablet's own BCT; it only accepts the stock bootloader MiLux was
-# tested with. The offline tests source this file with fake block files (release/test/test-bootlogo.sh).
+# tested with (or the first MiLux pictures of 2026-12-28, which it updates). The offline tests source this file with fake block files (release/test/test-bootlogo.sh).
 #
 # Input (set by the caller): BL_HELPER (milux-bootlogo), BL_DATA (bootlogo.bin, checked), BL_MILUX_SHA (sha256 of
 # the patched RBL), RBL_DEV, EBT_DEV, BOOT0_DEV (block devices), BOOT0_SYS (/sys/block/<boot0>: force_ro),
@@ -92,6 +92,7 @@ bootlogo_step() {
 	case $BL_STATE in
 		milux) rm -f "$W"/bl-*; ui "  boot logo: MiLux (already)"; return 0 ;;
 		stock) ;;
+		milux-v1) ui "  boot logo: updating the first MiLux pictures to the penguin" ;;
 		*) rm -f "$W"/bl-*; bl_skip "this tablet's bootloader is not the one MiLux was tested with"; return 0 ;;
 	esac
 	BL_RBL_SHA=$(bl_sha "$W/bl-rbl.img")
