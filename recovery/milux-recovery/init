@@ -18,8 +18,11 @@ echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null
 echo schedutil > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null
 i=0; while [ ! -e /dev/fb0 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 /bin/milux-recovery-ui splash 2>/dev/null
+/bin/milux-recovery-ui charger 2>/dev/null
 i=0; while ! ls /dev/input/event* >/dev/null 2>&1 && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 dmesg -n 1
+# the charger input as for a PC's USB port, kept (the chip returns to its defaults after an input re-detection)
+( while true; do /bin/milux-recovery-ui charger 2>/dev/null; sleep 10; done ) &
 while true; do
 	sh /etc/milux-recovery/main.sh > /tmp/main.log 2>&1
 	sleep 1

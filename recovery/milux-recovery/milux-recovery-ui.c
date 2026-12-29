@@ -14,10 +14,14 @@
 //   ui usbwait TITLE TEXT            the penguin plugging in its USB cable (animated) and TEXT, until OK
 //   ui pin TITLE                     number pad; prints the digits
 //   ui reboot [ARG] | poweroff
+//   ui charger                       the charger input for a PC's USB port: 500 mA, VINDPM 200 mV over the
+//                                    battery (as MiLux's mocha-power.sh; asked for more, the port cuts VBUS and
+//                                    USB drops out about once a second)
 
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/i2c-dev.h>
 #include <linux/input.h>
 #include <linux/reboot.h>
 #include <math.h>
@@ -558,9 +562,36 @@ static void pin(const char *title)
 	}
 }
 
+static long read_long(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	long v = -1;
+	if (f) { if (fscanf(f, "%ld", &v) != 1) v = -1; fclose(f); }
+	return v;
+}
+
+/* bq24192 REG00: VINDPM (3880..5080 mV, 80 mV steps) << 3 | input current index (500 mA = 2) */
+static int charger(void)
+{
+	FILE *f = fopen("/sys/class/power_supply/bq24190-charger/input_current_limit", "w");
+	if (f) { fputs("500000\n", f); fclose(f); }
+	long vb = read_long("/sys/class/power_supply/bq27520g4-0/voltage_now");
+	int vd = vb > 0 ? (int)(vb / 1000) + 200 : 4280;
+	if (vd < 4280) vd = 4280;
+	if (vd > 5080) vd = 5080;
+	int reg = ((vd - 3880) / 80) << 3 | 2;
+	int fd = open("/dev/i2c-1", O_RDWR);
+	if (fd < 0 || ioctl(fd, I2C_SLAVE_FORCE, 0x6b) < 0) { if (fd >= 0) close(fd); return 1; }
+	unsigned char w[2] = { 0x00, (unsigned char)reg };
+	int ok = write(fd, w, 2) == 2;
+	close(fd);
+	return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) return 2;
+	if (!strcmp(argv[1], "charger")) return charger();
 	if (!strcmp(argv[1], "reboot") || !strcmp(argv[1], "poweroff")) {
 		sync();
 		if (!strcmp(argv[1], "poweroff")) syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, NULL);
