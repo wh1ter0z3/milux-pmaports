@@ -12,6 +12,9 @@ TARGET_CPU_ABI := armeabi-v7a
 TARGET_CPU_ABI2 := armeabi
 TARGET_CPU_VARIANT := cortex-a15
 
+# the mainline kernel only has the 64-bit binder protocol (CONFIG_ANDROID_BINDER_IPC_32BIT is long gone)
+TARGET_USES_64_BIT_BINDER := true
+
 TARGET_BOARD_PLATFORM := tegra
 TARGET_BOOTLOADER_BOARD_NAME := mocha
 TARGET_NO_BOOTLOADER := true
@@ -37,6 +40,10 @@ BOARD_HAS_LARGE_FILESYSTEM := true
 BOARD_SUPPRESS_SECURE_ERASE := true
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
+# a vendor location, so the ramdisk's /vendor is a directory: TWRP puts its vintf manifest and SELinux
+# contexts there, and a /vendor -> /system/vendor symlink (no vendor image) made the ramdisk step fail
+BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := ext4
+TARGET_COPY_OUT_VENDOR := vendor
 
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery.fstab
 TARGET_RECOVERY_DEVICE_DIRS += $(DEVICE_PATH)
@@ -61,6 +68,10 @@ TW_EXCLUDE_APEX := true
 TW_INCLUDE_FB2PNG := true
 TW_INCLUDE_CRYPTO := false
 TW_EXTRA_LANGUAGES := false
+
+# LZMA ramdisk (gzip: 15.5 MB, too big for SOS with the mainline kernel); Android 12's own switch, the
+# OrangeFox variable alone left it gzip
+BOARD_RAMDISK_USE_LZMA := true
 
 # OrangeFox
 OF_USE_LZMA_COMPRESSION := 1
