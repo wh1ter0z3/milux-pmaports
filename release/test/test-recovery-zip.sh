@@ -50,8 +50,8 @@ CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw minimal-ok wrong-device zip-interna
 LOGO_ORIG=${LOGO_ORIG:-$BASE/bootlogo-orig}
 STOCK_RBL=a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0
 STOCK_B0=1f6cb0edb78e7ccec29080d5d6a573b17319b20ce9ba0a6507bce33b5b52bfa7
-MILUX_RBL=5e661c6c810799eb496f41e6a2bedd2d0c6ae72757d8da0d319432a84cc52891
-MILUX_B0=8070a67ab93c1b1547e65288a0ab4f1344663a1ace8e2ed20fe5b2f3dab2f6d6
+MILUX_RBL=1362bf4b010e9a22ce87dd372470565871a6c1f6893eb128a35ddef63798220b   # the penguin pictures
+MILUX_B0=5396d9f82b243fe320d965dddad16c3cc9046ddb4a5ac50571531561a9ded949
 TOSIMG=${TOSIMG:-$HOME/milux-recovery-zip/tos/tos-psci-0.2.bin}   # the tested TLK the zip writes over another TLK
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo -E)" >&2; exit 1; }
 [ -f "$ZIP" ] || { echo "no zip" >&2; exit 1; }
