@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 psigod
 # make-boot-splash.py [OUTDIR]: the MiLux boot splash files from assets/logo.png, the 128x120 boot logo that the
-# patched stock bootloader shows (boot-logo/logo-milux-128x120.png in the workbench). Every later stage draws the
+# patched stock bootloader shows (release/bootlogo/logo-penguin-128x120.png: the MiLux penguin). Every later stage draws the
 # same pixels at the same place (native size, centred on the 1536x2048 panel, black), so the logo never moves:
 #  - splash.bmp        U-Boot: "bmp display ... m m" (24 bpp, centred by U-Boot)
 #  - bootlogo.xr24     milux-init: rows 964..1083 of the console framebuffer (XRGB8888, 6144 bytes per row)

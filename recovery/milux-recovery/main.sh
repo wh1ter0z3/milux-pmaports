@@ -144,6 +144,42 @@ install_pc() {
 	rm -f $DRIVE
 }
 
+# ---- the MiLux penguin in the bootloader (power-on logo, fastboot picture): the installer's step (bootlogo.sh,
+# milux-bootlogo), on its own. Backups of the old RBL and boot0 go to /boot (MiLux's boot partition) and the card.
+logo_update() {
+	$UI confirm "Update boot logo" "Puts the MiLux penguin into the bootloader: the picture at power-on and the fastboot screen.\n\nOnly on the stock Mi bootloader or the first MiLux pictures; any other bootloader is left alone. The old bootloader copy and boot table are saved first (in /boot and on the card, if one is inserted)." "Update" || return
+	mount_storage
+	: > $LOG
+	( . /etc/milux-recovery/bootlogo.sh
+	  ui() { echo "ui_print $*"; }
+	  LOG=/tmp/bootlogo-detail.log; : > $LOG
+	  log() { echo "$*" >> $LOG; }
+	  W=/tmp/bl; mkdir -p $W
+	  BL_HELPER=/usr/libexec/milux/milux-bootlogo; BL_DATA=$W/bootlogo.bin; BL_OPTOUT=0
+	  BL_MILUX_SHA=1362bf4b010e9a22ce87dd372470565871a6c1f6893eb128a35ddef63798220b
+	  gunzip -c /usr/share/milux/bootlogo.bin.gz > $BL_DATA || { echo "ui_print the logo data does not unpack"; echo "@@DONE 1"; exit 1; }
+	  RBL_DEV=$(part RBL); EBT_DEV=$(part EBT); BOOT0_DEV=/dev/mmcblk0boot0; BOOT0_SYS=/sys/block/mmcblk0boot0
+	  # as in update-binary: EBT p3 at 6 MiB, RBL p4 at 14 MiB, 8 MiB each; boot0 and boot1 4 MiB
+	  if [ "$RBL_DEV" != /dev/mmcblk0p4 ] || [ "$EBT_DEV" != /dev/mmcblk0p3 ] ||
+		[ "$(cat /sys/class/block/mmcblk0p4/start)" != 28672 ] || [ "$(cat /sys/class/block/mmcblk0p4/size)" != 16384 ] ||
+		[ "$(cat /sys/class/block/mmcblk0p3/start)" != 12288 ] || [ "$(cat /sys/class/block/mmcblk0p3/size)" != 16384 ] ||
+		[ "$(cat $BOOT0_SYS/size 2>/dev/null)" != 8192 ] || [ "$(cat /sys/block/mmcblk0boot1/size 2>/dev/null)" != 8192 ]; then
+		echo "ui_print The bootloader partitions are not where MiLux expects them: nothing changed."; echo "@@DONE 1"; exit 1
+	  fi
+	  BL_BAKDIR=""; app=$(part APP); mkdir -p /mnt/boot
+	  if mount -t ext2 "$app" /mnt/boot 2>/dev/null || mount -t ext4 "$app" /mnt/boot 2>/dev/null; then
+		if [ -f /mnt/boot/extlinux/extlinux.conf ]; then mkdir -p /mnt/boot/milux-bootloader-backup && BL_BAKDIR=/mnt/boot/milux-bootloader-backup
+		else umount /mnt/boot; fi
+	  fi
+	  [ -z "$BL_BAKDIR" ] && BL_BAKDIR=$(storage_dir)
+	  bootlogo_step; rc=$?
+	  d=$(storage_dir) && [ "$BL_BAKDIR" != "$d" ] && [ -n "$BL_BAKDIR" ] && cp "$BL_BAKDIR"/milux-*-backup-* "$d"/ 2>/dev/null &&
+		echo "ui_print (a copy of the backups is on $d too)"
+	  sync; grep -q " /mnt/boot " /proc/mounts && umount /mnt/boot
+	  echo "@@DONE $rc" ) >> $LOG 2>&1 &
+	$UI log "Update boot logo" $LOG
+}
+
 backup() {
 	pin_ok || return
 	mount_storage
@@ -180,13 +216,14 @@ erase() {
 	$UI log "Erase MiLux" $LOG
 }
 
-c=$($UI menu "MiLux Recovery" "$(status)" "*Install MiLux from microSD / USB stick" "Install MiLux from PC (USB cable)" "Back up partitions (PIN)" "!Erase MiLux (factory reset)" "Reboot to MiLux" "Reboot to fastboot" "Power off")
+c=$($UI menu "MiLux Recovery" "$(status)" "*Install MiLux from microSD / USB stick" "Install MiLux from PC (USB cable)" "Update boot logo (penguin)" "Back up partitions (PIN)" "!Erase MiLux (factory reset)" "Reboot to MiLux" "Reboot to fastboot" "Power off")
 case $c in
 	0) install_zip ;;
 	1) install_pc ;;
-	2) backup ;;
-	3) erase ;;
-	4) $UI reboot ;;
-	5) $UI reboot bootloader ;;
-	6) $UI poweroff ;;
+	2) logo_update ;;
+	3) backup ;;
+	4) erase ;;
+	5) $UI reboot ;;
+	6) $UI reboot bootloader ;;
+	7) $UI poweroff ;;
 esac

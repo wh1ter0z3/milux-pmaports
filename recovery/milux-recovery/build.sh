@@ -4,6 +4,7 @@
 # build.sh: the MiLux recovery initramfs (armv7) on the build host (OCI): busybox, musl and OpenSSL from the
 # pmbootstrap apk cache, milux-recovery-ui built static against Alpine's musl, packed as an XZ cpio.
 #   APKCACHE  (default ~/.local/var/pmbootstrap/cache_apk_armv7)   OUT (default ~/mocha/milux-recovery)
+#   REL       milux-pmaports release/ (the boot logo tool, script and pixels; default ../../release)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 APK=${APKCACHE:-$HOME/.local/var/pmbootstrap/cache_apk_armv7}
@@ -30,5 +31,11 @@ mkdir -p "$R/etc/milux-recovery" "$R/proc" "$R/sys" "$R/dev" "$R/tmp" "$R/run" "
 install -m 644 "$HERE/main.sh" "$R/etc/milux-recovery/main.sh"
 install -m 644 "$HERE/zip-signing.pub" "$R/etc/milux-recovery/zip-signing.pub"
 install -m 644 "$HERE/default.prop" "$R/default.prop"
+# the boot logo step (the installer's): tool, script, the penguin pixels (milux-pmaports release/)
+REL=${REL:-$HERE/../../release}
+sh "$REL/bootlogo/build-helper.sh" "$OUT/milux-bootlogo" armv7 >/dev/null
+install -D -m 755 "$OUT/milux-bootlogo" "$R/usr/libexec/milux/milux-bootlogo"
+install -D -m 644 "$REL/bootlogo/bootlogo.bin.gz" "$R/usr/share/milux/bootlogo.bin.gz"
+install -m 644 "$REL/recovery/bootlogo.sh" "$R/etc/milux-recovery/bootlogo.sh"
 (cd "$R" && find . | sort | cpio -o -H newc -R 0:0 2>/dev/null) | xz -9 --check=crc32 > "$OUT/initramfs.cpio.xz"
 ls -la "$OUT/initramfs.cpio.xz"; cat "$OUT/APKS"
