@@ -5,7 +5,7 @@
 # An Android boot image v0 whose header field after page_size (header_version in later versions) is the size of
 # a device tree section that follows the ramdisk (old NVIDIA/Xiaomi layout; the bootloader passes that DTB to
 # the kernel). Load addresses as in Artem's OrangeFox R12.0 for mocha (Reference: Artem Bambalov (arttttt)).
-import hashlib, struct, sys
+import hashlib, os, struct, sys
 
 import os
 # Where the stock bootloader puts things (measured in Artem's TWRP: /sys/kernel/debug/memblock/reserved, and
@@ -20,8 +20,8 @@ TEXT, DT_OFF, DT_MAX = 0x8000, 0x03400000, 0x40000
 KOFF = int(os.environ.get("KERNEL_OFFSET", "0x00008000"), 0)   # the bootloader uses 0x8000 / 0x02000000 whatever the
 ROFF = int(os.environ.get("RAMDISK_OFFSET", "0x02000000"), 0)  # header says; kept equal so the header tells the truth
 KERNEL_END = int(os.environ.get("KERNEL_END", "0"), 0)
-CMDLINE = (b"console=tty0 clk_ignore_unused androidboot.hardware=mocha androidboot.selinux=permissive "
-           b"printk.devkmsg=on buildvariant=eng")
+CMDLINE = os.environ.get("RECOVERY_CMDLINE", "console=tty0 clk_ignore_unused androidboot.hardware=mocha "
+                         "androidboot.selinux=permissive printk.devkmsg=on buildvariant=eng").encode()
 LIMIT = 40960 * 512                     # SOS, mmcblk0p24
 
 def pad(b):

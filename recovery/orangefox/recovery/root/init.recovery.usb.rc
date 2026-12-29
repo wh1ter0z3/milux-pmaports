@@ -53,6 +53,18 @@ on property:sys.usb.config=adb && property:sys.usb.ffs.ready=1
 on property:sys.usb.config=mtp,adb
     start adbd
 
+# adb as soon as adbd is ready: MTP comes from the recovery process and may come later or never; waiting for
+# both left the gadget unbound (no adb at all)
+on property:sys.usb.config=mtp,adb && property:sys.usb.ffs.ready=1
+    write /config/usb_gadget/g1/UDC "none"
+    write /config/usb_gadget/g1/idProduct 0x4EE7
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "adb"
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state adb
+
 on property:sys.usb.config=mtp,adb && property:sys.usb.ffs.ready=1 && property:sys.usb.ffs.mtp.ready=1
     write /config/usb_gadget/g1/UDC "none"
     write /config/usb_gadget/g1/idProduct 0x4EE2

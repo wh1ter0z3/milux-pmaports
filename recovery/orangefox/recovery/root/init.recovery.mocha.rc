@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # MiLux OrangeFox on the mainline kernel (androidboot.hardware=mocha)
+on early-init
+    # mainline has no ashmem (removed in 5.18): libcutils uses memfd only with this set; without it the
+    # recovery aborted at its first shared-memory region ("ashmem_create_region failed") and restarted forever
+    setprop sys.use_memfd true
+    # cool until OrangeFox is known to behave: powersave, 1.2 GHz cap
+    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor powersave
+    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 1224000
+
 on init
     # the downstream names (Artem's recoveries, older scripts) for the mainline controllers
     wait /dev/block/platform/700b0600.mmc
     symlink /dev/block/platform/700b0600.mmc /dev/block/platform/sdhci-tegra.3
     symlink /dev/block/platform/700b0400.mmc /dev/block/platform/sdhci-tegra.2
     write /sys/block/mmcblk0/queue/read_ahead_kb 512
-    # all four CPUs (PSCI 0.2 TLK) and a steady clock for the screen and the eMMC
-    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor schedutil
