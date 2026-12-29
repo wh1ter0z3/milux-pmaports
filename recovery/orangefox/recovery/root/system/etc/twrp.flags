@@ -1,0 +1,9 @@
+# TWRP's view of the fstab (display names, backups) and the storage it offers besides it: the card (first
+# partition under the card controller, 700b0400.mmc on mainline) and USB sticks on an OTG adapter.
+/system         ext4    /dev/block/platform/sdhci-tegra.3/by-name/APP    flags=display="System (MiLux /boot)";backup=1
+/data           ext4    /dev/block/platform/sdhci-tegra.3/by-name/UDA    flags=display="Data (MiLux root)";backup=1
+/boot           emmc    /dev/block/platform/sdhci-tegra.3/by-name/LNX    flags=display="Boot (U-Boot)";backup=1;flashimg=1
+/recovery       emmc    /dev/block/platform/sdhci-tegra.3/by-name/SOS    flags=display="Recovery";backup=1;flashimg=1
+/tos            emmc    /dev/block/platform/sdhci-tegra.3/by-name/TOS    flags=display="Trusted OS";backup=1
+/external_sd    vfat    /dev/block/platform/700b0400.mmc/mmcblk1p1 /dev/block/mmcblk1p1    flags=display="MICRO SD";storage;wipeingui;removable
+/usb-otg        vfat    /dev/block/sda1 /dev/block/sda                 flags=display="USB OTG";storage;wipeingui;removable
