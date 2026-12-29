@@ -46,7 +46,7 @@ TOOLS=${TOOLS:-$BASE/work/tools}            # armv7 busybox/musl/e2fsprogs from 
 SRCROOT=${SRCROOT:-}                        # the build's original root image, for the file-tree comparison
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=${TESTDIR:-$BASE/test}
-CASES=${CASES:-"fox-ok twrp3-ok minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
+CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
 LOGO_ORIG=${LOGO_ORIG:-$BASE/bootlogo-orig}
 STOCK_RBL=a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0
 STOCK_B0=1f6cb0edb78e7ccec29080d5d6a573b17319b20ce9ba0a6507bce33b5b52bfa7
@@ -221,6 +221,10 @@ ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=
 	L=$(losetup -P --show -f "$C/emmc.img"); udevadm settle 2>/dev/null; sleep 1
 	n=${L#/dev/}
 	if [ "$fw" = 0 ]; then head -c 16777216 /dev/urandom | dd of="${L}p26" conv=notrunc status=none; fi
+	if [ "$fw" = milux ]; then	# a reinstall: APP = the old MiLux /boot, holding milux-firmware-saved.tar.gz
+		dd if="$APPIMG" of="${L}p26" bs=1M conv=notrunc status=none
+		m=$(mktemp -d); mount "${L}p26" "$m"; tar -czf "$m/milux-firmware-saved.tar.gz" -C "$FWREF" etc vendor; umount "$m"; rmdir "$m"
+	fi
 	if [ "$tos" = stock ]; then
 		{ printf 'Welcome to TLK\0built: 2015\0'; head -c 2000000 /dev/zero | tr '\0' 'x'; } | dd of="${L}p6" conv=notrunc status=none
 	elif [ "$tos" = notlk ]; then	# no TLK at all: an unknown state the zip must not overwrite
@@ -341,8 +345,7 @@ EOF
 		cmp -s "${L}p22" "$LNXIMG" || { verdict=FAIL; why="$why LNX != payload;"; }
 		cmp -s -n $((UDA_MIB * 1048576)) "${L}p29" "$UDAIMG" || { verdict=FAIL; why="$why UDA != payload;"; }
 		if [ "$fw" = 0 ]; then
-			cmp -s -n $((APP_MIB * 1048576)) "${L}p26" "$APPIMG" && why="$why APP bit-identical to payload;" ||
-				{ verdict=FAIL; why="$why APP != payload;"; }
+			check_app "$L" "$C" && why="$why APP = payload + install log;" || { verdict=FAIL; why="$why APP: $(cat "$C/appcheck");"; }
 		else
 			check_fw "$L" "$C" || { verdict=FAIL; why="$why firmware hand-off wrong ($(cat "$C/fwcheck"));"; }
 			why="$why APP = payload + firmware ($(cat "$C/fwcheck"));"
@@ -368,13 +371,27 @@ check_fw() {	# APP: the payload's files + milux-stock-firmware.tar.gz with exact
 	else
 		tar -xzf "$a/milux-stock-firmware.tar.gz" -C "$x"
 		d1=$(diff -r "$x" "$FWREF" 2>&1 | head -n 3)
-		d2=$(diff -r --exclude=milux-stock-firmware.tar.gz "$a" "$b" 2>&1 | head -n 3)
+		d2=$(diff -r --exclude=milux-stock-firmware.tar.gz --exclude=milux-install.log "$a" "$b" 2>&1 | head -n 3)
+		[ -s "$a/milux-install.log" ] || d2="no milux-install.log on /boot $d2"
 		if [ -n "$d1" ]; then echo "tarball differs from the stock files: $d1" > "$C/fwcheck"; r=1
 		elif [ -n "$d2" ]; then echo "files differ from the payload: $d2" > "$C/fwcheck"; r=1
 		else echo "tarball = stock files, $(ls "$x/etc/firmware" | wc -l) firmware files + libnvodm_imager.so; other files = payload" > "$C/fwcheck"; fi
 	fi
 	umount "$a" "$b"; rmdir "$a" "$b"; rm -rf "$x"
 	E2 e2fsck -fn "${L}p26" >/dev/null 2>&1 || { echo "APP fsck errors" >> "$C/fwcheck"; r=1; }
+	return $r
+}
+
+check_app() {	# APP without firmware: the payload's files + milux-install.log (the installer's log), nothing else
+	L=$1 C=$2; r=0
+	a=$(mktemp -d); b=$(mktemp -d)
+	mount -o ro "${L}p26" "$a"; mount -o loop,ro "$APPIMG" "$b"
+	d=$(diff -r --exclude=milux-install.log "$a" "$b" 2>&1 | head -n 3)
+	if [ -n "$d" ]; then echo "files differ from the payload: $d" > "$C/appcheck"; r=1
+	elif ! grep -q "is installed" "$a/milux-install.log" 2>/dev/null; then echo "no complete milux-install.log on /boot" > "$C/appcheck"; r=1
+	fi
+	umount "$a" "$b"; rmdir "$a" "$b"
+	E2 e2fsck -fn "${L}p26" >/dev/null 2>&1 || { echo "APP fsck errors" >> "$C/appcheck"; r=1; }
 	return $r
 }
 
@@ -447,6 +464,7 @@ for c in $CASES; do
 	case $c in
 		fox-ok)       run_case fox-ok fox ok "MiLux .* is installed" battery=80:1 zip=MiLux-tosknown.zip ;;
 		twrp3-ok)     run_case twrp3-ok twrp3 ok "MiLux .* is installed" fw=0 zip=MiLux-tosknown.zip ;;
+		reinstall-fw) run_case reinstall-fw twrp3 ok "kept this tablet's speaker" fw=milux zip=MiLux-tosknown.zip ;;
 		minimal-ok)   run_case minimal-ok minimal ok "MiLux .* is installed" zip=MiLux-tosknown.zip ;;
 		wrong-device) run_case wrong-device fox fail "this is not a Mi Pad 1" "props=ro.product.device=hammerhead" ;;
 		zip-internal) run_case zip-internal twrp3 fail "on internal storage" zipwhere=internal ;;

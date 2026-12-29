@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=133
+pkgrel=134
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -227,7 +227,9 @@ package() {
 	install -Dm644 "$srcdir"/milux-bootlogo.service -t "$pkgdir"/usr/lib/systemd/system/
 	install -d "$pkgdir"/usr/lib/systemd/system/sysinit.target.wants
 	ln -s ../milux-bootlogo.service "$pkgdir"/usr/lib/systemd/system/sysinit.target.wants/milux-bootlogo.service
-	install -Dm644 "$srcdir"/90-device-xiaomi-mocha.preset -t "$pkgdir"/usr/lib/systemd/system-preset/
+	# 80-: systemd takes the first match in file name order, and postmarketos-base's 90-base.preset enables
+	# tuned-ppd.service (whose program MiLux does not install); as 90-device-... the disable never won
+	install -Dm644 "$srcdir"/90-device-xiaomi-mocha.preset "$pkgdir"/usr/lib/systemd/system-preset/80-device-xiaomi-mocha.preset
 	# 1536x2048 panel: Phosh at 2x
 	install -Dm644 "$srcdir"/phoc.ini "$pkgdir"/etc/phosh/phoc.ini
 	install -Dm644 "$srcdir"/90_device-xiaomi-mocha.gschema.override -t "$pkgdir"/usr/share/glib-2.0/schemas/

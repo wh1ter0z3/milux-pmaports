@@ -77,12 +77,14 @@ awk -F: -v u="$U" '$1 == "wheel" { n = split($4, m, ","); for (i = 1; i <= n; i+
 inst 755 /dev/stdin "$R/usr/local/libexec/milux-firmware-firstboot" <<'FW'
 #!/bin/sh
 # MiLux first boot: install the speaker, Bluetooth and camera files that flash.sh copied from this tablet's
-# Android onto the boot partition (milux-firmware-import), delete the copy and restart once.
+# Android onto the boot partition (milux-firmware-import), keep the archive as /boot/milux-firmware-saved.tar.gz
+# (a later reinstall from the recovery zip carries it over: the Android it came from is gone by then) and
+# restart once.
 set -u
 A=/boot/milux-stock-firmware.tar.gz
 T=$(mktemp -d /var/tmp/milux-fw-stage.XXXXXX) || exit 1
 if tar -xzf "$A" -C "$T" && milux-firmware-import "$T"; then
-	rm -rf "$T"; rm -f "$A"; sync
+	rm -rf "$T"; mv -f "$A" /boot/milux-firmware-saved.tar.gz; sync
 	echo "milux-firmware-firstboot: the tablet's firmware is installed; restarting"
 	systemctl --no-block reboot
 else

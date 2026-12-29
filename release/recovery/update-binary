@@ -73,6 +73,14 @@ save_log() {
 	[ -n "$ZIPDIR_WRITABLE" ] && cp "$LOG" "$ZIPDIR_WRITABLE/milux-install.log" 2>/dev/null
 	return 0
 }
+boot_log() {	# after a finished install, also on the new /boot: with the zip in /tmp or sideloaded it is the only copy
+	[ -n "${DEV_APP:-}" ] && mkdir -p "$W/boot" || return 0
+	mount -t ext2 "$DEV_APP" "$W/boot" 2>/dev/null || mount -t ext4 "$DEV_APP" "$W/boot" 2>/dev/null || return 0
+	[ -f "$W/boot/extlinux/extlinux.conf" ] && cp "$LOG" "$W/boot/milux-install.log" 2>/dev/null
+	sync
+	umount "$W/boot" 2>/dev/null
+	return 0
+}
 
 # ---------------------------------------------------------------- tools
 NEED="cat cp cut dd grep gunzip gzip head ls mkdir mknod mount readlink rm sha256sum sleep stat sync tar tr umount unzip wc"
@@ -364,7 +372,7 @@ done < "$W/manifest"
 unmount_targets
 
 # ---- 8. save this tablet's own speaker / Bluetooth / camera files from Android (APP), if they are there
-FW=""
+FW=""; FW_FROM=android
 mkdir -p "$W/stock" "$W/fw/etc" "$W/fw/vendor/lib"
 if mount -o ro -t ext4 "$DEV_APP" "$W/stock" 2>/dev/null || mount -o ro -t f2fs "$DEV_APP" "$W/stock" 2>/dev/null ||
 	mount -o ro "$DEV_APP" "$W/stock" 2>/dev/null; then
@@ -383,16 +391,29 @@ if mount -o ro -t ext4 "$DEV_APP" "$W/stock" 2>/dev/null || mount -o ro -t f2fs 
 			break 2
 		done
 	done
+	# a reinstall over MiLux: Android is long gone, but MiLux keeps the archive it imported at its first start
+	if [ -z "$FW" ] && [ -f "$W/stock/extlinux/extlinux.conf" ]; then
+		for a in milux-firmware-saved.tar.gz milux-stock-firmware.tar.gz; do
+			[ -f "$W/stock/$a" ] || continue
+			if gunzip -c "$W/stock/$a" 2>>"$LOG" | tar -tf - 2>>"$LOG" | grep -q 'etc/firmware/tfa9890_boot.patch' &&
+				cp "$W/stock/$a" "$W/milux-stock-firmware.tar.gz" 2>>"$LOG"; then
+				FW=$W/milux-stock-firmware.tar.gz; FW_FROM=milux
+				log "stock firmware: from the MiLux being replaced ($a)"
+				break
+			fi
+		done
+	fi
 	umount "$W/stock" 2>>"$LOG" || die "cannot unmount the Android system partition"
 	MOUNTED=""
 fi
 rm -rf "$W/fw"
 if [ -n "$FW" ]; then
-	ui "  saved this tablet's speaker, Bluetooth and camera files from Android"
+	if [ "$FW_FROM" = milux ]; then ui "  kept this tablet's speaker, Bluetooth and camera files from the MiLux on it"
+	else ui "  saved this tablet's speaker, Bluetooth and camera files from Android"; fi
 	[ -n "$ZIPDIR_WRITABLE" ] && cp "$FW" "$ZIPDIR_WRITABLE/milux-stock-firmware.tar.gz" 2>/dev/null &&
 		ui "  (a copy is next to the zip: milux-stock-firmware.tar.gz, keep it)"
 else
-	ui "  no Android firmware found on APP (Android already gone?): the speakers stay silent until"
+	ui "  no firmware found on APP (neither Android nor a MiLux that kept it): the speakers stay silent until"
 	ui "  you run milux-firmware-import with a backup of Android's system (see the install guide)"
 fi
 progress 20
@@ -512,6 +533,7 @@ if [ $? = 2 ]; then
 	ui "Log: $LOG"
 	cleanup
 	save_log
+	boot_log
 	exit 1
 fi
 progress 100
@@ -521,6 +543,8 @@ ui "MiLux $VERSION is installed."
 ui "Reboot -> System. Do NOT wipe or format Data now (that is MiLux's root),"
 ui "and do not let the recovery install its app. The first start takes a few"
 ui "minutes: it grows the root filesystem, installs the firmware and restarts once."
+ui "(this log is also saved as /boot/milux-install.log)"
 save_log
+boot_log
 rm -rf "$W"
 exit 0
