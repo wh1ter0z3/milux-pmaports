@@ -1,0 +1,25 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 psigod
+# /init of the MiLux recovery: a plain Linux initramfs on the MiLux mainline recovery kernel. No Android, no
+# USB gadget (USB is off: nobody gets a shell by plugging in a cable). The screens: milux-recovery-ui.
+/bin/busybox mkdir -p /proc /sys /dev /tmp /run /mnt /external_sd /usb-otg
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox mount -t tmpfs tmpfs /tmp
+/bin/busybox mount -t tmpfs tmpfs /run
+/bin/busybox --install -s
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+# the console stays off the screen (fbcon would draw over the UI)
+for v in /sys/class/vtconsole/vtcon*/bind; do echo 0 > "$v" 2>/dev/null; done
+echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null
+# cool and quiet
+echo schedutil > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null
+i=0; while [ ! -e /dev/fb0 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while ! ls /dev/input/event* >/dev/null 2>&1 && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+dmesg -n 1
+while true; do
+	sh /etc/milux-recovery/main.sh > /tmp/main.log 2>&1
+	sleep 1
+done

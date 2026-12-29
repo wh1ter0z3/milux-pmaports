@@ -1,0 +1,4 @@
+# what the MiLux installer (update-binary) reads when there is no getprop
+ro.product.device=mocha
+ro.build.product=mocha
+ro.product.name=milux_recovery_mocha
