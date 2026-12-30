@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 30 Dec 2026 15:30:00 +0000
+Subject: [PATCH 291/291] ARM: tegra: mocha: haptics calibration in the device
+ tree
+
+The DRV2604's auto-calibration result on a Mi Pad 1 (logged by the
+driver): CAL_COMP 0x04, CAL_BACK_EMF 0xa7, BEMF gain 2. With it the
+driver skips the auto-calibration and the motor no longer buzzes at
+every boot.
+---
+--- a/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
++++ b/arch/arm/boot/dts/nvidia/tegra124-xiaomi-mocha.dts
+@@ -1420,6 +1420,8 @@
+ 
+ 			vib-rated-mv = <3200>;
+ 			vib-overdrive-mv = <3400>;
++			/* CAL_COMP, CAL_BACK_EMF, BEMF_GAIN from an auto-calibration on a Mi Pad 1: no buzz at boot */
++			ti,calibration = /bits/ 8 <0x04 0xa7 0x02>;
+ 
+ 			vbat-supply = <&vdd_3v3_sys>;
+ 		};
+-- 
+2.53.0
