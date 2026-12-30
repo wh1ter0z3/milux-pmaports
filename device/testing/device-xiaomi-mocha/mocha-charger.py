@@ -56,11 +56,10 @@ def plymouth(*args):
 
 
 def show(pct, on, msg):
+    # the charging screen is Plymouth's (milux theme); without Plymouth nothing is drawn: no text on the console
     if plymouth("--ping"):
         plymouth("update", "--status=charger:%d:%d" % (pct, on))
         plymouth("display-message", "--text=" + msg)
-    else:
-        wr("/dev/tty1", "\r\033[K%d %%  %s" % (pct, msg))
 
 
 def power_key_devices():
@@ -116,6 +115,10 @@ def main():
     if not charger_boot and pct >= MIN_PCT:
         return 0
     mode = "charger" if charger_boot else "gate"
+    # a normal boot has no Plymouth (milux-plymouth-charger-only.conf): the low-battery screen starts it
+    if mode == "gate" and not plymouth("--ping"):
+        subprocess.run(["plymouthd", "--mode=boot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        plymouth("show-splash")
     log("%s mode at %d%% (%d uV), charger %s" % (mode, pct, uv, "on" if online else "off"))
 
     old_cpu = rd(CPU)
@@ -136,10 +139,10 @@ def main():
         pct, uv, online = battery()
         now = time.monotonic()
         if mode == "charger":
-            msg = "Charging. Hold the power key to start." if online else "Charger removed: powering off."
+            msg = "Hold the power key to start" if online else "Charger removed: powering off"
         else:
-            msg = ("Battery low: charging. Starting at %d %%." % START_PCT if online
-                   else "Battery empty: connect the charger.")
+            msg = ("Battery low: starting at %d %%" % START_PCT if online
+                   else "Battery empty: connect the charger")
         if now - last_show >= 2:
             show(pct, int(online and pct < 100), msg)
             last_show = now
