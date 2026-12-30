@@ -24,18 +24,35 @@ decoders unsandboxed). Details: [HARDWARE.md](HARDWARE.md).
 ## Install with the recovery zip
 
 The release is one file, `MiLux-<version>-mocha-recovery.zip`, installed once from the recovery like a custom ROM.
-It works in the official TWRP 3.4.0, Artem's TWRP and Artem's OrangeFox R12.
+It works in MiLux Recovery, the official TWRP 3.4.0, Artem's TWRP and Artem's OrangeFox R12.
+
+### Before you start: LineageOS 19.1 first
+
+**Install LineageOS 19.1 by Artem (Artemka2008 on XDA) first, then MiLux.** MiLux was developed on a tablet set up
+that way, and it needs two things that LineageOS 19.1's installer gives the tablet:
+
+- **The MIUI V9.2.4.0 bootloader.** MiLux does not start on older bootloaders (the tablet stops after the Mi logo).
+  LineageOS's installer brings the bootloader and nvtboot to V9.2.4.0. The MiLux installer checks this and stops
+  with "Nothing was written" on any other version. Don't flash bootloader files separately.
+- **The merged system partition.** Stock MIUI splits the system space in two (`system` and `system1`); LineageOS
+  19.1 needs them merged into one large partition, and so does MiLux. The installer checks the partition table and
+  refuses any other layout. Merge it as Artem's LineageOS guide describes, then install LineageOS.
+
+Coming straight from stock MIUI: merging the partitions empties the system partition, so MIUI's firmware files are
+gone and the installer has nothing to copy. Take a TWRP backup of MIUI's System **before merging** and keep it: it is
+the source for the firmware if the installer finds none ([Firmware](#firmware-if-the-installer-didnt-add-it)). From
+LineageOS, the installer copies the files from its system partition when they are there (it looks under `etc/firmware`
+and `vendor`) and lists what it found.
 
 ### You need
 
-- The Mi Pad 1 with its stock bootloader and **Android (MIUI or LineageOS) still installed**: the installer copies
-  the tablet's own speaker, Bluetooth and camera files from Android's system partition. Charged above 50 % (or
-  25 % with the charger in).
+- The Mi Pad 1 with **LineageOS 19.1 installed** (see above). The installer copies the tablet's own speaker,
+  Bluetooth and camera files from its system partition. Charged above 50 % (or 25 % with the charger in).
 - One of the recoveries above, flashed or booted from RAM (`fastboot boot twrp.img`).
-- A **microSD card or USB stick** for the zip. The installer saves its backups next to the zip, so the card must
-  be writable. (`adb sideload` works too, but it refuses a tablet that still has the MIUI trusted OS, and the boot
-  logo stays Mi.)
-  Internal storage is refused: the install erases it.
+- The zip on a **microSD card or USB stick**, or sent with **`adb sideload`** from a computer. Internal storage is
+  refused: the install erases it. On a card the installer also saves backups next to the zip (the old trusted OS,
+  the bootloader before the boot logo change); with `adb sideload` there is no place for them, so the boot logo
+  stays Mi, and a trusted OS that has to be replaced is replaced without a backup.
 
 ### Steps
 
@@ -43,14 +60,16 @@ It works in the official TWRP 3.4.0, Artem's TWRP and Artem's OrangeFox R12.
    You need it to go back to Android.
 2. **Check the download** on the computer: `sha256sum -c MiLux-<version>-mocha-recovery.zip.sha256`. Copy the zip
    to the card.
-3. **Install** → choose the zip → swipe. It checks the device, the partition table, the trusted OS, the battery
-   and every checksum first; if anything fails it stops with "Nothing was written". Then it writes MiLux
+3. **Install** → choose the zip → swipe. It checks the device, the partition table, the bootloader and nvtboot
+   (V9.2.4.0), the trusted OS, the battery and every checksum first; if anything fails it stops with "Nothing was written". Then it writes MiLux
    (`LNX` = U-Boot, `APP` = `/boot`, `UDA` = the system), reads every part back, and adds your firmware.
-   - If the tablet has the stock MIUI trusted OS (TOS), the installer replaces it with the PSCI 0.2 TLK that MiLux
-     needs (Reference: Artem Bambalov (arttttt), TosForPSCI-0.2). The old one goes next to the zip as
+   - If the tablet has another NVIDIA trusted OS (TOS), such as stock MIUI's, than the PSCI 0.2 TLK that MiLux
+     needs, the installer replaces it; a TOS partition without an NVIDIA TLK is refused
+     (Reference: Artem Bambalov (arttttt), TosForPSCI-0.2). On a card the old one goes next to the zip as
      `milux-tos-backup-<hash>.bin`.
-   - Last, on the stock bootloader only, it puts the **MiLux logo** into the bootloader in place of the Mi logo
-     (one of the two bootloader copies; the other stays stock as a fallback). Backups go next to the zip:
+   - Last, on the stock V9.2.4.0 bootloader and with the zip on a card, it puts the **MiLux penguin** into the
+     bootloader in place of the Mi logo (one of the two bootloader copies; the other stays stock as a fallback).
+     Backups go next to the zip:
      `milux-rbl-backup-<hash>.img` and `milux-boot0-backup-<hash>.img`. **Keep all backup files.** To keep the Mi
      logo, put an empty file named `milux-keep-mi-logo` next to the zip before installing.
 4. **Before you reboot:** decline "Install TWRP app"; in OrangeFox leave the dm-verity / forced-encryption
@@ -128,9 +147,12 @@ and a wallpaper.
 
 ## Firmware (if the installer didn't add it)
 
-MiLux can't ship Xiaomi's firmware; the zip installer and `flash.sh` add your tablet's own copy. Without it the speakers
-stay **silent** (the amplifiers only play through their DSP), Bluetooth uses the chip's built-in firmware and the
-cameras have no colour calibration. To install it by hand from a TWRP backup instead, copy the System part of the
+MiLux can't ship Xiaomi's firmware; the zip installer and `flash.sh` add your tablet's own copy from Android's system
+partition (and keep it when you reinstall MiLux). Without it the speakers stay **silent** (the amplifiers only play
+through their DSP), Bluetooth uses the chip's built-in firmware, the cameras have no colour calibration, and without
+the sensor hub image the accelerometer, gyroscope and compass are off (no auto-rotate; the hub is held in reset so it
+cannot disturb the backlight and speakers on the same bus). The installer says which files it found; if it found
+none (for example when the system partition is empty or LineageOS did not include them), add them by hand. To install it by hand from a TWRP backup instead, copy the System part of the
 backup (`system.ext4.win`, or a `system.img`) to the tablet and run, then reboot:
 
 ```sh

@@ -254,6 +254,37 @@ done
 [ -e "/sys/class/block/${DISK}p$((i + 1))" ] && die "unexpected partition table: more than $i partitions on $DISK"
 log "layout: $i partitions on $DISK as expected"
 
+# ---- 2b. bootloader: MiLux starts only on MIUI V9.2.4.0's bootloader and nvtboot (what LineageOS 19.1 by Artem
+# installs; MiLux was developed on it). On an older one (e.g. MIUI 6.5.12's) the tablet stops after the Mi logo.
+# RBL/EBT: the first 4 MiB (the bootloader image) is V9.2.4.0's, or V9.2.4.0's with the MiLux boot logo (penguin, or
+# the first MiLux logo); NVC: V9.2.4.0's nvtboot. Only checksums here, no Xiaomi code.
+BL_V9="37cc04f3569899c818875d34b151907980fbda98cd4421e3b272dad16f239fa6"
+BL_V9_PENGUIN="0a4449104999cc27185cf0613192237a85b5184ccd1affe369e97f9b3611156e"
+BL_V9_MILUXV1="717341b69affea75f359fa053f7c5780974fbd81b80a9525c9b33e34a55a9b6a"
+NVTBOOT_V9="685c30ca70490fed74c936871a3c545a575a6c962fdcf05a1bc606006533b6dc"
+BL_HELP="Install LineageOS 19.1 (by Artem) first: it brings the bootloader to MIUI V9.2.4.0 and uses the merged system partition, as MiLux does. Then install this zip."
+bl_read() {	# bl_read NAME BYTES -> sha256 of the first BYTES of partition NAME (dies on a read error)
+	local n dev
+	n=$(part_by_name "$1") || die "partition $1 not found"
+	dev=$(node_for "$n") || die "no device node for $1"
+	dd if="$dev" of="$W/bl.chk" bs="$2" count=1 2>>"$LOG" && [ "$(stat -c %s "$W/bl.chk")" = "$2" ] ||
+		die "cannot read $1 ($dev)"
+	sha256sum "$W/bl.chk" | cut -d ' ' -f 1
+	rm -f "$W/bl.chk"
+}
+for name in RBL EBT; do
+	h=$(bl_read $name 4194304) || exit 1
+	log "$name first 4 MiB: $h"
+	case $h in
+		$BL_V9|$BL_V9_PENGUIN|$BL_V9_MILUXV1) ;;
+		*) die "this tablet's bootloader ($name) is not MIUI V9.2.4.0's, which MiLux needs (it does not start on older ones). $BL_HELP" ;;
+	esac
+done
+h=$(bl_read NVC 100336) || exit 1
+log "NVC nvtboot: $h"
+[ "$h" = "$NVTBOOT_V9" ] || die "this tablet's nvtboot (NVC) is not MIUI V9.2.4.0's, which MiLux needs. $BL_HELP"
+ui "  bootloader: MIUI V9.2.4.0 (as MiLux needs)"
+
 TARGET_RDEVS=""
 for name in LNX APP UDA; do
 	n=$(part_by_name $name) || die "partition $name not found"

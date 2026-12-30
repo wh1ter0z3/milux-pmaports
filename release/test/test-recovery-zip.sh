@@ -33,7 +33,8 @@
 #  minimal busybox ash with only basic applets: no sha256sum/tar/stat, a broken gunzip, no getprop, no prop files:
 #          the installer must fall back to the busybox in the zip
 # Settings: ZIP (default: newest MiLux-*-recovery.zip in OUT), OUT (default ~/milux-recovery-zip/out), BASE,
-# FOXROOT (unpacked fox_12.1 ramdisk), TESTDIR (default BASE/test), CASES (default: all), LOGO_ORIG (dir with the stock RBL.img EBT.img boot0.img).
+# FOXROOT (unpacked fox_12.1 ramdisk), TESTDIR (default BASE/test), CASES (default: all), LOGO_ORIG (dir with the stock RBL.img EBT.img
+# boot0.img, and for every case nvtboot-v9.2.4.0.bin and bootloader-6.5.12.bin: the installer checks the bootloader).
 set -u
 U=${SUDO_USER:-ubuntu}
 H=$(getent passwd "$U" | cut -d: -f6)
@@ -46,7 +47,7 @@ TOOLS=${TOOLS:-$BASE/work/tools}            # armv7 busybox/musl/e2fsprogs from 
 SRCROOT=${SRCROOT:-}                        # the build's original root image, for the file-tree comparison
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=${TESTDIR:-$BASE/test}
-CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw reinstall-oldroot reinstall-merge minimal-ok wrong-device zip-internal corrupt tos-stock tos-stock-sideload tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
+CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw reinstall-oldroot reinstall-merge minimal-ok wrong-device zip-internal corrupt tos-stock tos-stock-sideload tos-notlk bl-old ebt-old nvt-old battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
 LOGO_ORIG=${LOGO_ORIG:-$BASE/bootlogo-orig}
 STOCK_RBL=a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0
 STOCK_B0=1f6cb0edb78e7ccec29080d5d6a573b17319b20ce9ba0a6507bce33b5b52bfa7
@@ -209,11 +210,11 @@ mk_bb() {	# mk_bb ROOT minimal|full
 run_case() {
 	name=$1 prof=$2 expect=$3 pat=$4; shift 4
 	props="ro.product.device=mocha
-ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=good; zipwhere=sd; logo=""; optout=0; logopat=""; FWEXP=""
+ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=good; zipwhere=sd; logo=""; optout=0; logopat=""; FWEXP=""; bl=v9
 	for o in "$@"; do case $o in
 		props=*) props=${o#props=} ;; fw=*) fw=${o#fw=} ;; zip=*) zipn=${o#zip=} ;; tos=*) tos=${o#tos=} ;;
 		battery=*) bat=${o#battery=} ;; busy=*) busy=${o#busy=} ;; layout=*) layout=${o#layout=} ;; zipwhere=*) zipwhere=${o#zipwhere=} ;;
-		logo=*) logo=${o#logo=} ;; optout=*) optout=${o#optout=} ;; logopat=*) logopat=${o#logopat=} ;;
+		logo=*) logo=${o#logo=} ;; optout=*) optout=${o#optout=} ;; logopat=*) logopat=${o#logopat=} ;; bl=*) bl=${o#bl=} ;;
 	esac; done
 	C=$T/case-$name; rm -rf "$C"; mkdir -p "$C"
 	cp --sparse=always "$PR" "$C/emmc.img"
@@ -252,6 +253,18 @@ ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=
 	elif [ "$tos" = notlk ]; then	# no TLK at all: an unknown state the zip must not overwrite
 		head -c 4194304 /dev/zero | dd of="${L}p6" conv=notrunc status=none
 	fi
+	# the bootloader MiLux needs (MIUI V9.2.4.0: RBL/EBT and nvtboot in NVC, from LOGO_ORIG), or an older one (bl=old:
+	# MIUI 6.5.12's bootloader; bl=nvtold: another nvtboot) that the installer must refuse before writing
+	case $bl in
+		v9|nvtold) dd if="$LOGO_ORIG/EBT.img" of="${L}p3" bs=1M conv=notrunc status=none
+			dd if="$LOGO_ORIG/RBL.img" of="${L}p4" bs=1M conv=notrunc status=none ;;
+		old) dd if="$LOGO_ORIG/bootloader-6.5.12.bin" of="${L}p3" bs=1M conv=notrunc status=none
+			dd if="$LOGO_ORIG/bootloader-6.5.12.bin" of="${L}p4" bs=1M conv=notrunc status=none ;;
+		ebtold) dd if="$LOGO_ORIG/bootloader-6.5.12.bin" of="${L}p3" bs=1M conv=notrunc status=none
+			dd if="$LOGO_ORIG/RBL.img" of="${L}p4" bs=1M conv=notrunc status=none ;;
+	esac
+	if [ "$bl" = nvtold ]; then head -c 100336 /dev/urandom | dd of="${L}p1" conv=notrunc status=none
+	else dd if="$LOGO_ORIG/nvtboot-v9.2.4.0.bin" of="${L}p1" conv=notrunc status=none; fi
 	# eMMC boot0 (its own loop device) and the stock bootloader for the logo cases
 	cp "$B0PR" "$C/boot0.img"
 	case $logo in
@@ -359,10 +372,11 @@ EOF
 				why="$why TOS = tested TLK;" || { verdict=FAIL; why="$why TOS != tested TLK;"; }
 			grep -q "trusted OS written and verified" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS confirmation;"; }
 			if [ "$zipwhere" = sideload ]; then	# no place for a backup: none, and the install goes on
-				grep -q "backup of the old one" "$C/stdout.txt" && { verdict=FAIL; why="$why TOS backup claimed on a sideload;"; }
+				grep -q "backup of the old one: milux-tos-backup" "$C/stdout.txt" && { verdict=FAIL; why="$why TOS backup claimed on a sideload;"; }
+				grep -q "no backup of the old one" "$C/stdout.txt" || { verdict=FAIL; why="$why no 'no backup' message;"; }
 				why="$why sideload: no TOS backup;"
 			else
-				grep -q "backup of the old one" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS backup message;"; }
+				grep -q "backup of the old one: milux-tos-backup" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS backup message;"; }
 			fi
 		fi
 		if [ "$logo" = stock ] && [ "$optout" = 0 ]; then	# RBL and boot0 = the tested MiLux images, EBT stock, backups on the card
@@ -476,6 +490,10 @@ fi
 [ -f "$PR" ] || mk_pristine
 TOSHASH=$(L=$(losetup -P --show -f "$PR"); sleep 1; sha256sum < "${L}p6" | cut -d' ' -f1; losetup -d "$L")
 [ -f "$SD" ] && [ "$SD" -nt "$ZIP" ] || mk_sd
+# the installer checks the bootloader: every case needs the V9.2.4.0 dumps (and bl-old/ebt-old MIUI 6.5.12's)
+for f in EBT.img RBL.img nvtboot-v9.2.4.0.bin bootloader-6.5.12.bin; do
+	[ -r "$LOGO_ORIG/$f" ] || { echo "missing $LOGO_ORIG/$f (private bootloader dumps, see the header)" >&2; exit 1; }
+done
 B0PR=$T/boot0-pristine.img
 [ -f "$B0PR" ] || head -c 4194304 /dev/urandom > "$B0PR"
 LOGO=0
@@ -504,6 +522,9 @@ for c in $CASES; do
 		zip-internal) run_case zip-internal twrp3 fail "on internal storage" zipwhere=internal ;;
 		corrupt)      run_case corrupt fox fail "checksum mismatch in the zip" zip=MiLux-corrupt.zip ;;
 		tos-stock)    run_case tos-stock twrp3 ok "MiLux .* is installed" tos=stock ;;
+		bl-old)       run_case bl-old twrp3 fail "bootloader (RBL) is not MIUI V9.2.4.0" bl=old ;;
+		ebt-old)      run_case ebt-old twrp3 fail "bootloader (EBT) is not MIUI V9.2.4.0" bl=ebtold ;;
+		nvt-old)      run_case nvt-old twrp3 fail "nvtboot (NVC) is not MIUI V9.2.4.0" bl=nvtold ;;
 		tos-stock-sideload) run_case tos-stock-sideload twrp3 ok "MiLux .* is installed" tos=stock zipwhere=sideload ;;
 		tos-notlk)    run_case tos-notlk twrp3 fail "holds no NVIDIA TLK" tos=notlk ;;
 		battery)      run_case battery fox fail "charge the battery first" battery=20:0 ;;
