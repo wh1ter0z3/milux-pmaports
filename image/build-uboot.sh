@@ -9,7 +9,9 @@
 #  - chainload settings from the doc (TEXT_BASE 0x80A00000, SKIP_LOWLEVEL_INIT, no OF_BOARD_SETUP, TEGRA_PRAM)
 #  - data cache on (loading ~21 MB of kernel and initramfs with it off took many seconds of black screen); the
 #    CI UDC loses EP0 transfers with it on ("EP0/in FAIL"), so the fallback fastboot turns it off first
-#  - splash: /splash.bmp from APP, centred, before anything else; U-Boot console output to serial only
+#  - no display on a normal boot (uboot-patches/0004: console on serial only): the stock bootloader's boot logo stays
+#    on the panel, no U-Boot text and no panel reset; the Volume Down boot menu and the fastboot fallback switch the
+#    video console on
 #  - stock boot mode forwarded to Linux (uboot-patches/0002): \${mocha_bootargs} = mocha.bootmode=<mode>
 #  - no EFI loader: its disk hook runs out of memory on the 30-entry eMMC GPT, which also drops the partition
 #    devices ("Couldn't find partition mmc 0#APP"); extlinux needs neither
@@ -44,8 +46,7 @@ WDOFF="mw.l 6000510c c45a; mw.l 60005108 2; mw.l 6000512c c45a; mw.l 60005128 2;
 ADDRS="setenv kernel_addr_r 0x81000000; setenv fdt_addr_r 0x83000000; setenv ramdisk_addr_r 0x83200000; setenv scriptaddr 0x90000000; setenv pxefile_addr_r 0x90100000; setenv fdt_high ffffffff; setenv initrd_high ffffffff"
 LINUX="sysboot mmc 0#APP any 0x90100000 $EXTLINUX"
 [ -n "$DIAGARGS" ] && LINUX="load mmc 0#APP \${kernel_addr_r} /vmlinuz; load mmc 0#APP \${fdt_addr_r} /tegra124-xiaomi-mocha.dtb; load mmc 0#APP \${ramdisk_addr_r} /initramfs; setenv bootargs \"$DIAGARGS\"; bootz \${kernel_addr_r} \${ramdisk_addr_r}:\${filesize} \${fdt_addr_r}"
-SPLASH="setenv stdout serial; setenv stderr serial; if load mmc 0#APP 0x90200000 /splash.bmp; then bmp display 0x90200000 m m; fi"
-$C --set-str BOOTCOMMAND "$WDOFF; $ADDRS; $SPLASH; $LINUX; setenv stdout serial,vidconsole; setenv stderr serial,vidconsole; echo Linux boot failed - USB fastboot; dcache off; fastboot usb 0"
+$C --set-str BOOTCOMMAND "$WDOFF; $ADDRS; $LINUX; setenv stdout serial,vidconsole; setenv stderr serial,vidconsole; echo Linux boot failed - USB fastboot; dcache off; fastboot usb 0"
 $C -e ENV_IS_NOWHERE -d ENV_IS_IN_MMC -d CMD_SAVEENV -e CMD_SYSBOOT -e CMD_PXE -e CMD_MEMORY
 make CROSS_COMPILE=$X olddefconfig > /dev/null
 grep -E '^CONFIG_(TEXT_BASE|SKIP_LOWLEVEL_INIT|TEGRA_PRAM|TEGRA_PRAM_SIZE|ENV_IS_NOWHERE|OF_BOARD_SETUP|FASTBOOT|CMD_SYSBOOT|VIDEO|SYS_DCACHE_OFF|CMD_BMP|BMP_24BPP|EFI_LOADER|TEGRA_GPU|USB_KEYBOARD)=' .config

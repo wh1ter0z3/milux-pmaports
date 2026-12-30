@@ -1,0 +1,52 @@
+From 08687fc37f73361c825d4d84435f2703dbb8a4a5 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 30 Dec 2026 08:34:42 +0000
+Subject: [PATCH] board: xiaomi: mocha: probe the display only when it is
+ needed
+
+The stock bootloader leaves its boot logo on the panel. With the video
+console in the default stdout, U-Boot probed the display at every boot:
+the panel was reset (a blink) and the console lines (CPU is in NS mode,
+Net:, Autoboot in 0 seconds) showed on it. Keep the default console on
+serial for the Mi Pad 1, so a normal boot never touches the display and
+the bootloader's picture stays until Linux takes over; the Volume Down
+boot menu switches the video console on first, as the fastboot fallback
+already does.
+---
+ board/xiaomi/mocha/mocha.env        | 2 +-
+ include/configs/tegra-common-post.h | 6 +++++-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/board/xiaomi/mocha/mocha.env b/board/xiaomi/mocha/mocha.env
+index d93e2431..56cb865b 100644
+--- a/board/xiaomi/mocha/mocha.env
++++ b/board/xiaomi/mocha/mocha.env
+@@ -1,7 +1,7 @@
+ #include <env/nvidia/prod_upd.env>
+ 
+ button_cmd_0_name=Volume Down
+-button_cmd_0=bootmenu
++button_cmd_0=setenv stdout serial,vidconsole; setenv stderr serial,vidconsole; bootmenu
+ button_cmd_1_name=Hall sensor (back)
+ button_cmd_1=poweroff
+ button_cmd_1_name=Hall sensor (front)
+diff --git a/include/configs/tegra-common-post.h b/include/configs/tegra-common-post.h
+index a9c0cea4..75204d81 100644
+--- a/include/configs/tegra-common-post.h
++++ b/include/configs/tegra-common-post.h
+@@ -27,7 +27,11 @@
+ #define STDIN_BTN_KBD ""
+ #endif
+ 
+-#ifdef CONFIG_VIDEO
++/*
++ * Mi Pad 1: no video console by default, so a normal boot never probes the display and the stock bootloader's
++ * picture stays on the panel; the boot menu and the fastboot fallback switch it on (board/xiaomi/mocha/mocha.env)
++ */
++#if defined(CONFIG_VIDEO) && !defined(CONFIG_TARGET_MOCHA)
+ #define STDOUT_VIDEO ",vidconsole"
+ #else
+ #define STDOUT_VIDEO ""
+-- 
+2.34.1
+
