@@ -287,14 +287,15 @@ esac
 ui "  zip: $ZREAL"
 
 # ---- 4. trusted OS: the MiLux kernel needs the PSCI 0.2 TLK (CPU start, deep sleep). The tested one is kept; any
-# other NVIDIA TLK (stock MIUI's 2015 build has no PSCI 0.2) is replaced, last of all writes, after a backup of it
-# goes next to the zip. A TOS that is no TLK at all is an unknown state: refused, nothing written.
+# other NVIDIA TLK (stock MIUI's 2015 build has no PSCI 0.2) is replaced, last of all writes; a backup of it goes next
+# to the zip when the zip is on a writable card or stick (not needed: a sideloaded zip installs too, as other ROM
+# zips do). A TOS that is no TLK at all is an unknown state: refused, nothing written.
 n=$(part_by_name TOS) || die "partition TOS not found"
 TOS_DEV=$(node_for "$n") || die "no device node for TOS"
 dd if="$TOS_DEV" of="$W/tos.bin" bs=65536 2>/dev/null || die "cannot read TOS"
 th=$(sha256sum "$W/tos.bin" | cut -d ' ' -f 1)
 log "TOS sha256 $th"
-TOS_WRITE=0
+TOS_WRITE=0; TOS_BAK=""; TOS_OLD=""
 if grep -q "^tos-sha256 $th" "$W/manifest"; then
 	ui "  trusted OS: the PSCI 0.2 TLK MiLux is tested with (kept)"
 	rm -f "$W/tos.bin"
@@ -307,18 +308,28 @@ elif grep -q "Welcome to TLK" "$W/tos.bin" 2>/dev/null; then
 	gunzip -c "$W/tos.new.gz" > "$W/tos.new" || die "cannot unpack the trusted OS image"
 	rm -f "$W/tos.new.gz"
 	[ "$(sha256sum "$W/tos.new" | cut -d ' ' -f 1)" = "$TOS_RAW" ] || die "the zip's trusted OS image is corrupt"
-	[ -n "$ZIPDIR_WRITABLE" ] || die "the trusted OS must be replaced and its backup goes next to the zip: put the zip on the microSD card or a USB stick"
-	TOS_BAK=$ZIPDIR_WRITABLE/milux-tos-backup-$(printf %.12s "$th").bin
-	cp "$W/tos.bin" "$TOS_BAK" && sync && [ "$(sha256sum "$TOS_BAK" | cut -d ' ' -f 1)" = "$th" ] ||
-		die "cannot save a backup of the trusted OS next to the zip"
-	rm -f "$W/tos.bin"
 	TOS_WRITE=1
-	if grep -q psci_t124 "$TOS_BAK" 2>/dev/null; then
+	if grep -q psci_t124 "$W/tos.bin" 2>/dev/null; then
 		ui "  trusted OS: another PSCI TLK build; it is replaced by the one MiLux is tested with"
 	else
 		ui "  trusted OS: a TLK without PSCI 0.2 (stock MIUI); it is replaced by the PSCI 0.2 TLK"
 	fi
-	ui "  (backup of the old one: ${TOS_BAK##*/})"
+	# the old one stays in RAM for this recovery session (restored from there if the write fails), and goes next
+	# to the zip when that is a writable card or stick
+	TOS_OLD=$W/tos.bin
+	if [ -n "$ZIPDIR_WRITABLE" ]; then
+		bak=$ZIPDIR_WRITABLE/milux-tos-backup-$(printf %.12s "$th").bin
+		if [ -f "$bak" ] && [ "$(sha256sum "$bak" | cut -d ' ' -f 1)" = "$th" ]; then
+			TOS_BAK=$bak
+		elif cp "$TOS_OLD" "$bak.tmp" 2>>"$LOG" && sync && [ "$(sha256sum "$bak.tmp" | cut -d ' ' -f 1)" = "$th" ] &&
+			mv "$bak.tmp" "$bak"; then
+			TOS_BAK=$bak
+		else
+			rm -f "$bak.tmp"
+		fi
+	fi
+	if [ -n "$TOS_BAK" ]; then ui "  (backup of the old one: ${TOS_BAK##*/})"
+	else ui "  (no backup of the old one: the zip is not on a writable card or stick)"; fi
 else
 	rm -f "$W/tos.bin"
 	die "the trusted OS (TOS) partition holds no NVIDIA TLK: unknown state, nothing was written. See the install guide."
@@ -507,11 +518,12 @@ if [ "$TOS_WRITE" = 1 ]; then
 	if [ "$ok" != 1 ]; then
 		ui " "
 		ui "!!! The trusted OS (TOS) did not read back correctly. DO NOT REBOOT. !!!"
-		ui "Run the zip again, or restore the backup from the recovery's terminal:"
-		ui "  dd if=$TOS_BAK of=$TOS_DEV"
+		ui "Restore the old one from the recovery's terminal before rebooting:"
+		ui "  dd if=${TOS_BAK:-$TOS_OLD} of=$TOS_DEV"
+		[ -n "$TOS_BAK" ] || ui "  (that copy is in RAM: it is gone after a reboot)"
 		die "trusted OS write failed"
 	fi
-	rm -f "$W/tos.new"
+	rm -f "$W/tos.new" "$TOS_OLD"
 	ui "  trusted OS written and verified"
 fi
 

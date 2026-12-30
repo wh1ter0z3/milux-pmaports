@@ -46,7 +46,7 @@ TOOLS=${TOOLS:-$BASE/work/tools}            # armv7 busybox/musl/e2fsprogs from 
 SRCROOT=${SRCROOT:-}                        # the build's original root image, for the file-tree comparison
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=${TESTDIR:-$BASE/test}
-CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw reinstall-oldroot reinstall-merge minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
+CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw reinstall-oldroot reinstall-merge minimal-ok wrong-device zip-internal corrupt tos-stock tos-stock-sideload tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
 LOGO_ORIG=${LOGO_ORIG:-$BASE/bootlogo-orig}
 STOCK_RBL=a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0
 STOCK_B0=1f6cb0edb78e7ccec29080d5d6a573b17319b20ce9ba0a6507bce33b5b52bfa7
@@ -315,13 +315,18 @@ fi
 echo 0 > "$C/drop_caches"; mount --bind "$C/drop_caches" "$R/proc/sys/vm/drop_caches"
 mount -t tmpfs -o size=1200m tmpfs "$R/tmp"
 mount -o loop "$SD" "$R/external_sd"
+# adb sideload: the recovery serves the zip as /sideload/package.zip (read-only, no place for backups)
+if [ "$zipwhere" = sideload ]; then
+	mkdir -p "$R/sideload" && mount -t tmpfs -o size=1m tmpfs "$R/sideload" && : > "$R/sideload/package.zip" &&
+		mount -o bind,ro "$R/external_sd/$zipn" "$R/sideload/package.zip" && mount -o remount,ro "$R/sideload"
+fi
 # the recovery's own mounts: /data with /sdcard bound to /data/media/0, and Android's system read-only
 # (/data read-only here, so the fake recovery's own mount does not change UDA's bytes; the installer cannot tell)
 chroot "$R" /sbin/sh -c "mount -o ro -t ext4 $DATADEV /data && mount -o bind /data/media/0 /sdcard && mount -o ro -t ext4 $SYSDEV $SYSMP" 2>"$C/recovery-mounts.err"
 chroot "$R" /sbin/sh -c "cat /proc/mounts" > "$C/mounts-before.txt" 2>/dev/null
 if [ "$busy" = 1 ]; then ( cd "$R/data/local/tmp" && exec sleep 600 ) & BUSYPID=\$!; fi
 unzip -p "$R/external_sd/$zipn" META-INF/com/google/android/update-binary > "$R/tmp/updater"; chmod 755 "$R/tmp/updater"
-ZP=/external_sd/$zipn; [ "$zipwhere" = internal ] && ZP=/sdcard/$zipn
+ZP=/external_sd/$zipn; [ "$zipwhere" = internal ] && ZP=/sdcard/$zipn; [ "$zipwhere" = sideload ] && ZP=/sideload/package.zip
 start=\$(date +%s)
 # a hung case (qemu) fails with rc 124 instead of stopping the whole run
 timeout -k 30 1800 chroot "$R" /tmp/updater 3 47 "\$ZP" 47>"$C/outfd.txt" >"$C/stdout.txt" 2>"$C/stderr.txt"
@@ -353,7 +358,12 @@ EOF
 			[ "$(sha256sum < "${L}p6" | cut -d' ' -f1)" = "$(sha256sum < "$TOSIMG" | cut -d' ' -f1)" ] &&
 				why="$why TOS = tested TLK;" || { verdict=FAIL; why="$why TOS != tested TLK;"; }
 			grep -q "trusted OS written and verified" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS confirmation;"; }
-			grep -q "backup of the old one" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS backup message;"; }
+			if [ "$zipwhere" = sideload ]; then	# no place for a backup: none, and the install goes on
+				grep -q "backup of the old one" "$C/stdout.txt" && { verdict=FAIL; why="$why TOS backup claimed on a sideload;"; }
+				why="$why sideload: no TOS backup;"
+			else
+				grep -q "backup of the old one" "$C/stdout.txt" || { verdict=FAIL; why="$why no TOS backup message;"; }
+			fi
 		fi
 		if [ "$logo" = stock ] && [ "$optout" = 0 ]; then	# RBL and boot0 = the tested MiLux images, EBT stock, backups on the card
 			skip=' (p4|boot0)$'
@@ -494,6 +504,7 @@ for c in $CASES; do
 		zip-internal) run_case zip-internal twrp3 fail "on internal storage" zipwhere=internal ;;
 		corrupt)      run_case corrupt fox fail "checksum mismatch in the zip" zip=MiLux-corrupt.zip ;;
 		tos-stock)    run_case tos-stock twrp3 ok "MiLux .* is installed" tos=stock ;;
+		tos-stock-sideload) run_case tos-stock-sideload twrp3 ok "MiLux .* is installed" tos=stock zipwhere=sideload ;;
 		tos-notlk)    run_case tos-notlk twrp3 fail "holds no NVIDIA TLK" tos=notlk ;;
 		battery)      run_case battery fox fail "charge the battery first" battery=20:0 ;;
 		busy)         run_case busy twrp3 fail "busy" busy=1 ;;
