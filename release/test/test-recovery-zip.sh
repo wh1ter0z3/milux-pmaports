@@ -46,7 +46,7 @@ TOOLS=${TOOLS:-$BASE/work/tools}            # armv7 busybox/musl/e2fsprogs from 
 SRCROOT=${SRCROOT:-}                        # the build's original root image, for the file-tree comparison
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=${TESTDIR:-$BASE/test}
-CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
+CASES=${CASES:-"fox-ok twrp3-ok reinstall-fw reinstall-oldroot reinstall-merge minimal-ok wrong-device zip-internal corrupt tos-stock tos-notlk battery busy layout logo-stock logo-stock-bb logo-milux logo-unknown logo-badbct logo-optout"}
 LOGO_ORIG=${LOGO_ORIG:-$BASE/bootlogo-orig}
 STOCK_RBL=a5810b329bf8b6e6649ad4d5b74f6998004731a7a6efe740a0cf3fd9815c41e0
 STOCK_B0=1f6cb0edb78e7ccec29080d5d6a573b17319b20ce9ba0a6507bce33b5b52bfa7
@@ -209,7 +209,7 @@ mk_bb() {	# mk_bb ROOT minimal|full
 run_case() {
 	name=$1 prof=$2 expect=$3 pat=$4; shift 4
 	props="ro.product.device=mocha
-ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=good; zipwhere=sd; logo=""; optout=0; logopat=""
+ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=good; zipwhere=sd; logo=""; optout=0; logopat=""; FWEXP=""
 	for o in "$@"; do case $o in
 		props=*) props=${o#props=} ;; fw=*) fw=${o#fw=} ;; zip=*) zipn=${o#zip=} ;; tos=*) tos=${o#tos=} ;;
 		battery=*) bat=${o#battery=} ;; busy=*) busy=${o#busy=} ;; layout=*) layout=${o#layout=} ;; zipwhere=*) zipwhere=${o#zipwhere=} ;;
@@ -224,6 +224,28 @@ ro.build.product=mocha"; fw=1; zipn=MiLux.zip; tos=psci; bat=""; busy=0; layout=
 	if [ "$fw" = milux ]; then	# a reinstall: APP = the old MiLux /boot, holding milux-firmware-saved.tar.gz
 		dd if="$APPIMG" of="${L}p26" bs=1M conv=notrunc status=none
 		m=$(mktemp -d); mount "${L}p26" "$m"; tar -czf "$m/milux-firmware-saved.tar.gz" -C "$FWREF" etc vendor; umount "$m"; rmdir "$m"
+	fi
+	if [ "$fw" = miluxmerge ]; then	# an old archive without the hub image; the old root has it: merged
+		dd if="$APPIMG" of="${L}p26" bs=1M conv=notrunc status=none
+		m=$(mktemp -d); mount "${L}p26" "$m"; tar -czf "$m/milux-firmware-saved.tar.gz" -C "$FWREF" etc vendor; umount "$m"
+		mkfs.ext4 -q -F "${L}p29"; mount "${L}p29" "$m"; mkdir -p "$m/usr/lib/firmware/xiaomi" "$m/usr/lib/firmware/nvidia/tegra124"
+		printf 'hub image\n' > "$m/usr/lib/firmware/xiaomi/mocha-sensorhub.bin"; printf 'TISP\n' > "$m/usr/lib/firmware/nvidia/tegra124/isp-ov5693.bin"
+		umount "$m"; rmdir "$m"
+		FWEXP=$C/fwexp; mkdir -p "$FWEXP"; cp -a "$FWREF/." "$FWEXP/"; printf 'hub image\n' > "$FWEXP/mocha-sensorhub.bin"
+	fi
+	if [ "$fw" = miluxroot ]; then	# a reinstall over rc4 and older: old /boot without the archive, firmware on its root
+		dd if="$APPIMG" of="${L}p26" bs=1M conv=notrunc status=none
+		mkfs.ext4 -q -F "${L}p29"
+		m=$(mktemp -d); mount "${L}p29" "$m"; F=$m/usr/lib/firmware
+		mkdir -p "$F/tfa9890" "$F/brcm" "$F/xiaomi" "$F/nvidia/tegra124"
+		cp "$FWREF"/etc/firmware/tfa9890* "$F/tfa9890/"
+		[ -f "$FWREF/etc/firmware/BCM4350C0.hcd" ] && cp "$FWREF/etc/firmware/BCM4350C0.hcd" "$F/brcm/BCM4354.xiaomi,mocha.hcd"
+		printf 'hub image\n' > "$F/xiaomi/mocha-sensorhub.bin"; printf 'TISP\n' > "$F/nvidia/tegra124/isp-ov5693.bin"
+		FWEXP=$C/fwexp; mkdir -p "$FWEXP/etc/firmware" "$FWEXP/milux-isp"
+		cp "$F"/tfa9890/* "$FWEXP/etc/firmware/"
+		[ -f "$F/brcm/BCM4354.xiaomi,mocha.hcd" ] && cp "$F/brcm/BCM4354.xiaomi,mocha.hcd" "$FWEXP/etc/firmware/BCM4350C0.hcd"
+		cp "$F/xiaomi/mocha-sensorhub.bin" "$FWEXP/"; cp "$F/nvidia/tegra124/isp-ov5693.bin" "$FWEXP/milux-isp/"
+		umount "$m"; rmdir "$m"
 	fi
 	if [ "$tos" = stock ]; then
 		{ printf 'Welcome to TLK\0built: 2015\0'; head -c 2000000 /dev/zero | tr '\0' 'x'; } | dd of="${L}p6" conv=notrunc status=none
@@ -370,7 +392,7 @@ check_fw() {	# APP: the payload's files + milux-stock-firmware.tar.gz with exact
 	if [ ! -f "$a/milux-stock-firmware.tar.gz" ]; then echo "no tarball" > "$C/fwcheck"; r=1
 	else
 		tar -xzf "$a/milux-stock-firmware.tar.gz" -C "$x"
-		d1=$(diff -r "$x" "$FWREF" 2>&1 | head -n 3)
+		d1=$(diff -r "$x" "${FWEXP:-$FWREF}" 2>&1 | head -n 3)
 		d2=$(diff -r --exclude=milux-stock-firmware.tar.gz --exclude=milux-install.log "$a" "$b" 2>&1 | head -n 3)
 		[ -s "$a/milux-install.log" ] || d2="no milux-install.log on /boot $d2"
 		if [ -n "$d1" ]; then echo "tarball differs from the stock files: $d1" > "$C/fwcheck"; r=1
@@ -465,6 +487,8 @@ for c in $CASES; do
 		fox-ok)       run_case fox-ok fox ok "MiLux .* is installed" battery=80:1 zip=MiLux-tosknown.zip ;;
 		twrp3-ok)     run_case twrp3-ok twrp3 ok "MiLux .* is installed" fw=0 zip=MiLux-tosknown.zip ;;
 		reinstall-fw) run_case reinstall-fw twrp3 ok "kept this tablet's speaker" fw=milux zip=MiLux-tosknown.zip ;;
+		reinstall-merge) run_case reinstall-merge twrp3 ok "kept this tablet's speaker" fw=miluxmerge zip=MiLux-tosknown.zip ;;
+		reinstall-oldroot) run_case reinstall-oldroot twrp3 ok "kept this tablet's speaker" fw=miluxroot zip=MiLux-tosknown.zip ;;
 		minimal-ok)   run_case minimal-ok minimal ok "MiLux .* is installed" zip=MiLux-tosknown.zip ;;
 		wrong-device) run_case wrong-device fox fail "this is not a Mi Pad 1" "props=ro.product.device=hammerhead" ;;
 		zip-internal) run_case zip-internal twrp3 fail "on internal storage" zipwhere=internal ;;

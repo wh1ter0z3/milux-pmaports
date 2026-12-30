@@ -403,6 +403,46 @@ if mount -o ro -t ext4 "$DEV_APP" "$W/stock" 2>/dev/null || mount -o ro -t f2fs 
 			fi
 		done
 	fi
+	# a reinstall over MiLux: the firmware it installed is also on its root (UDA, formatted below), as
+	# milux-firmware-import put it there. Used when there is no archive (rc4 and older), and to complete an archive
+	# without the sensor hub image or the camera files. Packed in the archive layout (etc/firmware/..., the hub image,
+	# milux-isp/).
+	if [ -f "$W/stock/extlinux/extlinux.conf" ] && mkdir -p "$W/oldroot" &&
+		mount -o ro -t ext4 "$DEV_UDA" "$W/oldroot" 2>/dev/null; then
+		MOUNTED="$W/oldroot $MOUNTED"
+		F=$W/oldroot/usr/lib/firmware
+		rm -rf "$W/fw"; mkdir -p "$W/fw"
+		if [ -n "$FW" ]; then
+			gunzip -c "$FW" 2>>"$LOG" | tar -xf - -C "$W/fw" 2>>"$LOG" || die "cannot unpack the firmware archive of the MiLux being replaced. Not written."
+		elif [ -f "$F/tfa9890/tfa9890_boot.patch" ]; then
+			mkdir -p "$W/fw/etc/firmware"
+			cp -a "$F/tfa9890/." "$W/fw/etc/firmware/" 2>>"$LOG" || die "cannot copy the speaker files from the old MiLux root. Not written."
+			[ -f "$F/brcm/BCM4354.xiaomi,mocha.hcd" ] && cp "$F/brcm/BCM4354.xiaomi,mocha.hcd" "$W/fw/etc/firmware/BCM4350C0.hcd"
+		fi
+		added=""
+		if [ -f "$W/fw/etc/firmware/tfa9890_boot.patch" ]; then
+			if [ -f "$F/xiaomi/mocha-sensorhub.bin" ] && [ -z "$(find "$W/fw" -iname '*sensor*hub*.bin' 2>/dev/null)" ]; then
+				cp "$F/xiaomi/mocha-sensorhub.bin" "$W/fw/mocha-sensorhub.bin" 2>>"$LOG" && added="$added sensor-hub"
+			fi
+			if ls "$F"/nvidia/tegra124/isp-* > /dev/null 2>&1 && [ ! -f "$W/fw/vendor/lib/libnvodm_imager.so" ] &&
+				[ ! -d "$W/fw/milux-isp" ]; then
+				mkdir -p "$W/fw/milux-isp" && cp "$F"/nvidia/tegra124/isp-* "$W/fw/milux-isp/" 2>>"$LOG" && added="$added camera"
+			fi
+			if [ -z "$FW" ] || [ -n "$added" ]; then
+				tar -cf "$W/fw.tar" -C "$W/fw" . 2>>"$LOG" && gzip -c "$W/fw.tar" > "$W/milux-stock-firmware.tar.gz.new" 2>>"$LOG" &&
+					gunzip -c "$W/milux-stock-firmware.tar.gz.new" 2>>"$LOG" | tar -tf - 2>>"$LOG" | grep -q 'etc/firmware/tfa9890_boot.patch' &&
+					mv "$W/milux-stock-firmware.tar.gz.new" "$W/milux-stock-firmware.tar.gz" ||
+					die "cannot pack the firmware of the MiLux being replaced. Not written."
+				[ -z "$FW" ] && log "stock firmware: from the root of the MiLux being replaced"
+				[ -n "$added" ] && log "stock firmware: added from the old MiLux root:$added"
+				FW=$W/milux-stock-firmware.tar.gz; FW_FROM=milux
+				rm -f "$W/fw.tar"
+			fi
+		fi
+		rm -rf "$W/fw"
+		umount "$W/oldroot" 2>>"$LOG" || die "cannot unmount the old MiLux root"
+		MOUNTED="$W/stock"
+	fi
 	umount "$W/stock" 2>>"$LOG" || die "cannot unmount the Android system partition"
 	MOUNTED=""
 fi
