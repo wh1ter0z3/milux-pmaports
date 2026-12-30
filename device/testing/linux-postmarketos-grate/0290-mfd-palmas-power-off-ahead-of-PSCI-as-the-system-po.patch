@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 30 Dec 2026 12:30:00 +0000
+Subject: [PATCH 290/290] mfd: palmas: power off ahead of PSCI as the system
+ power controller
+
+With PSCI 0.2, psci.c sets pm_power_off at early boot, and palmas only
+claimed pm_power_off when it was still free, so on the Mi Pad 1 the
+TPS65913 was never asked to switch off: the TLK's PSCI SYSTEM_OFF halts
+the CPUs and leaves every rail on. After "power off" the status LED
+stayed lit, the battery kept draining, and the PMIC's 10 s long-press
+force-off was needed before the next boot.
+
+Register a sys-off handler at SYS_OFF_PRIO_HIGH instead when the node
+is ti,system-power-controller, so it runs before the legacy
+pm_power_off. If the tablet is still running 1 s after DEV_ON was
+cleared, log it and let the next handler try. Restart is unchanged
+(PSCI SYSTEM_RESET works). Mi Pad 1 tree only: this changes the
+power-off order on every board that marks its Palmas as the system
+power controller.
+---
+--- a/drivers/mfd/palmas.c
++++ b/drivers/mfd/palmas.c
+@@ -20,6 +20,8 @@
+ #include <linux/mfd/palmas.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/delay.h>
++#include <linux/reboot.h>
+ 
+ static const struct regmap_config palmas_regmap_config[PALMAS_NUM_CLIENTS] = {
+ 	{
+@@ -490,6 +492,19 @@
+ 				__func__, ret);
+ }
+ 
++static int palmas_sys_off(struct sys_off_data *data)
++{
++	if (!palmas_dev)
++		return NOTIFY_DONE;
++
++	palmas_power_off();
++	/* the rails drop within milliseconds; still running: let the next handler try */
++	mdelay(1000);
++	pr_emerg("palmas: still powered 1 s after DEV_ON=0, trying the next power-off handler\n");
++
++	return NOTIFY_DONE;
++}
++
+ struct palmas_driver_data {
+ 	unsigned int features;
+ 	const struct regmap_irq_chip *irq_chip;
+@@ -765,9 +780,26 @@
+ 		ret = devm_of_platform_populate(&i2c->dev);
+ 		if (ret < 0) {
+ 			goto err_irq;
+-		} else if (pdata->pm_off && !pm_power_off) {
++		} else if (pdata->pm_off) {
++			/*
++			 * The system power controller: ahead of the legacy
++			 * pm_power_off, which PSCI 0.2 claims at boot (on the
++			 * Mi Pad 1 the TLK's SYSTEM_OFF only halts the CPUs and
++			 * leaves every rail on). If the PMIC write fails, the
++			 * next handler still runs.
++			 */
+ 			palmas_dev = palmas;
+-			pm_power_off = palmas_power_off;
++			ret = devm_register_sys_off_handler(&i2c->dev,
++							    SYS_OFF_MODE_POWER_OFF,
++							    SYS_OFF_PRIO_HIGH,
++							    palmas_sys_off, NULL);
++			if (ret) {
++				dev_warn(&i2c->dev,
++					 "cannot register the power-off handler: %d\n",
++					 ret);
++				palmas_dev = NULL;
++				ret = 0;
++			}
+ 		}
+ 	}
+ 
+@@ -795,10 +827,8 @@
+ 			i2c_unregister_device(palmas->i2c_clients[i]);
+ 	}
+ 
+-	if (palmas == palmas_dev) {
+-		pm_power_off = NULL;
++	if (palmas == palmas_dev)
+ 		palmas_dev = NULL;
+-	}
+ }
+ 
+ static const struct of_device_id of_palmas_match_tbl[] = {
+-- 
+2.53.0

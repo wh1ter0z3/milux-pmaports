@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 30 Dec 2026 11:00:00 +0000
+Subject: [PATCH 288/288] iio: accel: st_sensorhub_accel: hold a hub that does
+ not run in reset
+
+Without the application image (a fresh install whose firmware was not
+imported) the probe asked the MCU for its Who-Am-I, gave up and released
+the reset line. The MCU was then left holding the I2C bus: everything
+else on i2c-0 (the LP8556 backlight, the RT5671 codec, both TFA9890
+amplifiers, the DRV2604, the TMP451) failed with "un-recovered
+arbitration lost", the backlight could no longer be changed, and since
+a warm reboot does not reset the MCU the next boot started with the bus
+already blocked: the backlight driver failed its probe and the panel
+stayed dark.
+
+When the application cannot be started, assert the reset line and stay
+bound with no sensors, so the line stays claimed (released, the Tegra
+pin goes back to its function and the pull-up lets the MCU run again).
+Suspend and resume leave a held hub alone.
+---
+--- a/drivers/iio/accel/st_sensorhub_accel.c
++++ b/drivers/iio/accel/st_sensorhub_accel.c
+@@ -157,6 +157,8 @@
+ 	struct iio_mount_matrix orientation;
+ 	struct st_hub_sensor *sensors[ST_HUB_NUM_SENSORS];
+ 	int irq;
++	/* held in reset: the application could not be started */
++	bool held;
+ 	u8 pkt[ST_HUB_LD_HDR + ST_HUB_LD_BLK_1K];
+ };
+ 
+@@ -870,6 +872,20 @@
+ 	return 0;
+ }
+ 
++/*
++ * An MCU that does not run the application (no image to load, or loading
++ * failed) can be left in a state where it holds the bus: every other device on
++ * it (on the Mi Pad: the backlight, the codec, the speaker amplifiers) then
++ * fails with arbitration lost, and the state survives a warm reboot because
++ * nothing resets the MCU. Keep it in reset instead, and stay bound so that the
++ * reset line stays claimed (released, the pin goes back to its pull-up).
++ */
++static void st_hub_hold(struct st_hub *hub)
++{
++	gpiod_set_value_cansleep(hub->reset, 1);
++	hub->held = true;
++}
++
+ static int st_hub_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -916,13 +932,18 @@
+ 	}
+ 
+ 	ret = st_hub_start(hub);
+-	if (ret == -ENOENT) {
+-		dev_warn(dev, "sensor hub app %s not found; sensors unavailable\n",
+-			 fw_name);
+-		return -ENODEV;
+-	}
+-	if (ret)
++	if (ret == -EPROBE_DEFER)
+ 		return ret;
++	if (ret) {
++		st_hub_hold(hub);
++		if (ret == -ENOENT)
++			dev_warn(dev, "sensor hub app %s not found; hub held in reset, sensors unavailable\n",
++				 fw_name);
++		else
++			dev_warn(dev, "sensor hub not running (%d); hub held in reset, sensors unavailable\n",
++				 ret);
++		return 0;
++	}
+ 	if (!hub->fw)
+ 		dev_warn(dev, "sensor hub app %s not found; it cannot be reloaded after a power loss\n",
+ 			 fw_name);
+@@ -972,7 +993,11 @@
+ 
+ static int st_hub_suspend(struct device *dev)
+ {
+-	st_hub_sensors_off(dev_get_drvdata(dev));
++	struct st_hub *hub = dev_get_drvdata(dev);
++
++	if (hub->held)
++		return 0;
++	st_hub_sensors_off(hub);
+ 
+ 	return 0;
+ }
+@@ -982,6 +1007,9 @@
+ 	struct st_hub *hub = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (hub->held)
++		return 0;
++
+ 	/*
+ 	 * The application is gone if the hub lost power: load it again. The
+ 	 * sensors are off and switched on again by their next read.
+-- 
+2.53.0

@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: psigod <@psigod:tchncs.de>
+Date: Wed, 30 Dec 2026 11:30:00 +0000
+Subject: [PATCH 289/289] mfd: palmas: clear and mask the PMIC interrupts
+ before power-off
+
+Mainline switches the TPS65913 off by clearing DEV_ON alone and leaves
+its interrupts as Linux had them: unmasked, some pending. The Mi Pad 1
+vendor kernel (drivers/power/reset/palmas-poweroff.c) masks all four
+interrupt registers and reads their status first, lets only a charger
+insertion (VBUS) switch the PMIC on again besides the power key, masks
+the cold reset conditions (SWOFF_COLDRST = 0) and locks the long press
+key setting. Do the same.
+
+Switching the tablet on after a mainline power-off has been reported to
+need a longer press of the power key; whether this change is what makes
+the difference is still to be measured on the tablet.
+---
+--- a/drivers/mfd/palmas.c
++++ b/drivers/mfd/palmas.c
+@@ -424,8 +424,8 @@
+ static struct palmas *palmas_dev;
+ static void palmas_power_off(void)
+ {
+-	unsigned int addr;
+-	int ret, slave;
++	unsigned int addr, val;
++	int ret, slave, i;
+ 	u8 powerhold_mask;
+ 	struct device_node *np = palmas_dev->dev->of_node;
+ 
+@@ -449,7 +449,34 @@
+ 				ret);
+ 	}
+ 
++	/*
++	 * As the vendor kernel does before switching off: mask every interrupt
++	 * and read the status registers, so that no event is left pending in
++	 * the PMIC while it is off, then let only a charger insertion (VBUS)
++	 * switch it on again besides the power key; mask the cold reset
++	 * conditions and lock the long press key setting.
++	 */
++	slave = PALMAS_BASE_TO_SLAVE(PALMAS_INTERRUPT_BASE);
++	for (i = 0; i < 4; i++) {
++		addr = PALMAS_BASE_TO_REG(PALMAS_INTERRUPT_BASE,
++					  PALMAS_INT1_MASK + 5 * i);
++		regmap_write(palmas_dev->regmap[slave], addr, 0xff);
++		addr = PALMAS_BASE_TO_REG(PALMAS_INTERRUPT_BASE,
++					  PALMAS_INT1_STATUS + 5 * i);
++		regmap_read(palmas_dev->regmap[slave], addr, &val);
++	}
++	addr = PALMAS_BASE_TO_REG(PALMAS_INTERRUPT_BASE, PALMAS_INT3_MASK);
++	regmap_update_bits(palmas_dev->regmap[slave], addr,
++			   PALMAS_INT3_MASK_VBUS | PALMAS_INT3_MASK_VBUS_OTG, 0);
++
+ 	slave = PALMAS_BASE_TO_SLAVE(PALMAS_PMU_CONTROL_BASE);
++	addr = PALMAS_BASE_TO_REG(PALMAS_PMU_CONTROL_BASE, PALMAS_SWOFF_COLDRST);
++	regmap_write(palmas_dev->regmap[slave], addr, 0);
++	addr = PALMAS_BASE_TO_REG(PALMAS_PMU_CONTROL_BASE, PALMAS_LONG_PRESS_KEY);
++	regmap_update_bits(palmas_dev->regmap[slave], addr,
++			   PALMAS_LONG_PRESS_KEY_LPK_LOCK,
++			   PALMAS_LONG_PRESS_KEY_LPK_LOCK);
++
+ 	addr = PALMAS_BASE_TO_REG(PALMAS_PMU_CONTROL_BASE, PALMAS_DEV_CTRL);
+ 
+ 	ret = regmap_update_bits(
+-- 
+2.53.0

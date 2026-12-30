@@ -3,7 +3,7 @@
 # Maintainer: psigod <@psigod:tchncs.de>
 pkgname=linux-postmarketos-grate
 pkgver=7.3.1
-pkgrel=222
+pkgrel=226
 _commit="eab1ff1e1eefc77e0adb3384f45dc3aadd9f5714"
 pkgdesc="Linux kernel with experimental patches for Tegra"
 url="https://codeberg.org/libre-tegra/linux"
@@ -285,6 +285,9 @@ source="$pkgname-$_tag.tar.gz::https://codeberg.org/libre-tegra/linux/archive/$_
 	0285-drm-panel-sharp-lq079l1sx01-follow-the-specified-pow.patch
 	0286-gpio-tegra-don-t-unmask-a-masked-wake-pin-at-suspend.patch
 	0287-drm-panel-sharp-lq079l1sx01-keep-the-panel-off-for-1.patch
+	0288-iio-accel-st_sensorhub_accel-hold-a-hub-that-does-not.patch
+	0289-mfd-palmas-clear-and-mask-the-PMIC-interrupts-before.patch
+	0290-mfd-palmas-power-off-ahead-of-PSCI-as-the-system-po.patch
 "
 builddir="$srcdir/linux"
 options="
@@ -588,4 +591,7 @@ c543ddc41c9b6b31b4ff2730e618b392b1cf024ead252a3e4dd8f1d01deb199f1d7edf31328afbdb
 2c4f22c6a975af7e0831223860bed958385b89c881bccf3cddb835d9823f0581f99f899bae7cb42ab28485c5277baa51f96def4ccfbdacc5b628a62b0c4d9cf6  0285-drm-panel-sharp-lq079l1sx01-follow-the-specified-pow.patch
 b5766b0b0a0c52bbf4e5c8451b3e8c1cc402394620739697732ba314e8a86edc29cf859e7b26137baacd68e7dc674bb9b2128f0b76074cee48363116d13404b9  0286-gpio-tegra-don-t-unmask-a-masked-wake-pin-at-suspend.patch
 bea2b76c94f9d00552c7b9e9356c34857ef3a7a355da61e9712fcf3329694986af212fb345b4b86227e969988386665640acda779fbd8672ded31ec041ccfdcc  0287-drm-panel-sharp-lq079l1sx01-keep-the-panel-off-for-1.patch
+47b02c7639f766293e44f29cdf6fd0c3e1cd1d4e01759311d24319ab4fed4f808c86f60a637ceb59501e794b848860050ba0643234e03ba47d7711cfaa047594  0288-iio-accel-st_sensorhub_accel-hold-a-hub-that-does-not.patch
+0b8463248e187c3c8774274676b45dfd70c24c4f6759da8f317d766ccfe2e413d8490dd026aaf3ea087d9d3e0cccf37e399c37aff3aad0574801f950801ac429  0289-mfd-palmas-clear-and-mask-the-PMIC-interrupts-before.patch
+4c84563e988e28a7984275111360dd4551bef24b499547c7a10bd47e0b5cddfdd8c8933e15956e3eed745cd0e10f850c8c744ee6c1274869e517b08f752d4a3f  0290-mfd-palmas-power-off-ahead-of-PSCI-as-the-system-po.patch
 "
