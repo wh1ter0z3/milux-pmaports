@@ -83,10 +83,17 @@ else
 	echo "sensors: no sensor hub image found in this backup (see docs/FIRMWARE.md); no auto-rotate without it"
 fi
 
-# camera ISP: open baseline isp-ov5693.bin + per-sensor CCM calibration from libnvodm_imager.so
+# camera ISP: open baseline isp-ov5693.bin + per-sensor CCM calibration from libnvodm_imager.so; or, from a MiLux being
+# reinstalled (the recovery zip packs them as milux-isp/), the files it had already extracted
 ISP_EXTRACT=${MILUX_ISP_EXTRACT:-$(command -v milux-isp-extract || true)}
 imager=$(find "$DIR" -path '*vendor/lib/libnvodm_imager.so' -type f 2>/dev/null | head -1)
-if [ -n "$ISP_EXTRACT" ]; then
+kept=$(find "$DIR" -path '*milux-isp/isp-*' -type f 2>/dev/null | head -10)
+if [ -z "$imager" ] && [ -n "$kept" ]; then
+	install -d "$FW/nvidia/tegra124"
+	echo "$kept" | while read -r f; do install -m 644 "$f" "$FW/nvidia/tegra124/$(basename "$f")"; done
+	echo "isp: camera files kept from the previous MiLux"
+	found=1
+elif [ -n "$ISP_EXTRACT" ]; then
 	if [ -n "$imager" ]; then
 		"$ISP_EXTRACT" --lib "$imager" --out-dir "$FW/nvidia/tegra124" && found=1
 	else

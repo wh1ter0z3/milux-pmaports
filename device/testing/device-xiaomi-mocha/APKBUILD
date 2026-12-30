@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=135
+pkgrel=136
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -34,6 +34,7 @@ source="
 	deviceinfo
 	mocha-power.sh
 	mocha-power.service
+	milux-led-off.service
 	90-device-xiaomi-mocha.preset
 	phoc.ini
 	90_device-xiaomi-mocha.gschema.override
@@ -133,6 +134,7 @@ package() {
 	# charger /CE and input limit, 80 % hold, CPU/GPU limits, low-battery guard (worn cell)
 	install -Dm755 "$srcdir"/mocha-power.sh "$pkgdir"/usr/sbin/mocha-power
 	install -Dm644 "$srcdir"/mocha-power.service -t "$pkgdir"/usr/lib/systemd/system/
+	install -Dm644 "$srcdir"/milux-led-off.service -t "$pkgdir"/usr/lib/systemd/system/
 	# CPU/GPU ceilings: power profile, battery droop (reactive capping), CPU heat
 	install -Dm755 "$srcdir"/mocha-powercap.sh "$pkgdir"/usr/sbin/mocha-powercap
 	install -Dm755 "$srcdir"/milux-led.sh "$pkgdir"/usr/bin/milux-led
@@ -270,7 +272,8 @@ sha512sums="
 8266539baa9f733f631d053ea8a93c0e1a8d61d586d3f26f6df97a3b0bf6a9f211bb74c0269b80442349bcfa433a358b4339b0981c3f945a303e9bceac48cc80  deviceinfo
 e72fe8b607ce7ecfd1b8a4636d840305487145b65793fe7bedd59050468e6a1d7391f61e69dc0e83a6c6f1764cd8a4d3227729005f4aa789efc59e7dc9eac499  mocha-power.sh
 be3e97326e8cba197b6840d85a03f9d3b7631cf00a1e9335fbb29897aa3119f3e3b462e0dfdb1b1a52d22eccfded038563c2309ffcd0b131c01f72d1f05f240d  mocha-power.service
-1e3c451bb94d63ea4b6492a56c39e8d2f9d4da458746e80e9899117ee1c6ca47f2403363a5630e348b1e6662a8798b3e59538453fb07ec70bc8e77ef22c6bdb8  90-device-xiaomi-mocha.preset
+5319a62f40cdc6bbcccb8fd7acd98b5144545d902670eb4c543960e9126fe828b721639ba13d02e1da5cebcaddcf6d55f06896716e5bd5ffa1ea3e8ff538d074  milux-led-off.service
+6fbc6802360f5a827edfaeb833244791a030f30bd64f4ee02025352bf15ea36956b654f1e671522b816b1c831c06f937870567632d98696095d09520417036fd  90-device-xiaomi-mocha.preset
 592ec2fee4abab18039691a59970d131efd5e120b4730b052b30f6a62df82b3be56645e666e1b0a5ed68c808379fcfd84a968443721c2d60f1479a6f05863433  phoc.ini
 fcb450cf21e9cba557f3bc58c0c1216a70942784eeb035d971f826145d053b888ac7292c8809700fc3d386fdf985ac59b51bbb22f21704a31a024e121b04831c  90_device-xiaomi-mocha.gschema.override
 baaf865e5a6fd7b533220928c4eb9ce7e2a98002702af9c76a03daed36e7f76c279c4950dca70a0d9357c1a2c8283147fffd76593ff270e2f4e162279492efb9  90-mocha-sleep.conf
@@ -315,7 +318,7 @@ a62f2aa2c473a08694528d2e89a01b45a1900185115cc81a53902bacdbd0fd24e6a7c4fb111b5d9a
 d10afc01d7d4ff715bb0fbcee70a7a802e3ba5e9af27820ea80c9cdb0ef060e4c9e53bc35d54c154401c92cc6ff9999e4c9b6050f77e56b5190801a1daaf5e01  milux-wowlan-off.service
 f887fd1bfcee0422d10e82aa9772f26b747ac423638c59c3f482fafafa06d43c11ec9fcde29af747eacbd3fe517e2f6175dbaf996665012c13bcc81626cc1d44  50-milux-wowlan.rules
 b3a96260f486267cd9fa7f8727b08d7c1dec967148416831aeaf700a56eb0f1d602bb3276c35361aab07d655026dad27a9697946d74bf1eacbfdd4556a163dd8  mocha-top
-88fd4231c2298ca556646de9f86c80a1c9aa60707048f1eebf0739fc78197103e7324d1c265ed168ac04c4c02b4c49144877a175266c2c10dc7006e70b7e2670  milux-firmware-import
+48aa6e775efdddbe34e20010dc5e4c9bacb9b2179e516bc894ae3306396f079705196f1db06db270be79d2ebb26a1de1e270129770b7d9fd7e1d25deb24581a9  milux-firmware-import
 fc2871122f648ec3e6f58a3e3a89e4a479d19d9bee80c390fac9744d1eb2827dd90601bb64a7efb0de7c723ca2e2f7fa09314f2cbee091ffe2d0f1d4baf5e41d  milux-isp-extract
 77af24199cb19f287f625f6704d9bb5e4ff890874b9048454254d1312b2f48d2b2e84cf282d46fc7ac100b97fa133ab6359e02a900a98b609378b7e6fe471fd8  90-mocha-pulse.conf
 4983530edc0ebe766a890f09ce83cae112892a4e2e311a02dd6e68667e26d2352a311e9a599e2868d18e3de602b7b42f78c019496dc8c78e6bf5e883c82dbe56  milux.plymouth

@@ -1,0 +1,15 @@
+[Unit]
+Description=Mi Pad status LED off at power-off and reboot
+Documentation=file:///usr/bin/milux-led
+# stopped after mocha-power.service (which sets the charge colour): the LED chip runs off the battery, so without
+# this the last colour stays lit while the tablet is off
+Before=mocha-power.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/bin/milux-led init
+
+[Install]
+WantedBy=multi-user.target

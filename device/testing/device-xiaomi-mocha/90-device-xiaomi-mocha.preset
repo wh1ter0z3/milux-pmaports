@@ -1,4 +1,5 @@
 enable mocha-power.service
+enable milux-led-off.service
 enable mocha-powercap.service
 enable mocha-charger.service
 enable mocha-btaddr.service
