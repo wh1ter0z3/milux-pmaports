@@ -4,7 +4,7 @@
 pkgname=device-xiaomi-mocha
 pkgdesc="Xiaomi Mi Pad"
 pkgver=1
-pkgrel=138
+pkgrel=139
 url="https://postmarketos.org"
 # deviceinfo and the APKBUILD skeleton come from postmarketOS (MIT); our scripts and configs are GPL-3.0-or-later
 license="GPL-3.0-or-later AND MIT"
@@ -97,6 +97,7 @@ source="
 	charger-theme/assets/splash.bmp
 	milux-init
 	90-milux-bootlogo.files
+	90-milux-quiet-beebzzr.sh
 	milux-splash
 	milux-splash-tinydm.conf
 	milux-splash-plymouth-quit.conf
@@ -213,6 +214,8 @@ package() {
 	install -Dm755 "$srcdir"/milux-init "$pkgdir"/usr/share/milux/milux-init
 	install -Dm644 "$srcdir"/bootlogo.xr24 "$pkgdir"/usr/share/milux/bootlogo.xr24
 	install -Dm644 "$srcdir"/90-milux-bootlogo.files -t "$pkgdir"/usr/share/mkinitfs/files/
+	# postmarketOS's boot vibration without its text on the screen (an initramfs hook)
+	install -Dm755 "$srcdir"/90-milux-quiet-beebzzr.sh -t "$pkgdir"/usr/share/mkinitfs/hooks/
 	# Plymouth (initramfs to sway): the boot logo alone, and mocha-charger's charging screen
 	install -Dm644 "$srcdir"/milux.plymouth "$srcdir"/milux.script "$srcdir"/logo.png \
 		"$srcdir"/seg-white.png "$srcdir"/seg-red.png "$srcdir"/seg-amber.png "$srcdir"/seg-green.png \
@@ -343,6 +346,7 @@ bd271ebfa93f517bf245e27f3fe0071c1859ab64775716e260717b49a5295cd3d9c4f5c5281f9ffd
 4e759d284c99f4d3f0d0690abe163bf1873a2b0f237d299c583ed8162741c313bb41f55cf7e19f379bc2875b6c95dffde0e45fb159b140f9e09e4678b73f2aee  splash.bmp
 3bdc414bc0473734d0cea1da0c1d5d53a9fbc9a20b95ddff1edbef3f3426eb6beacd3214117f314056c032903eaee005d7973508a5c8c7ddcb9f3573e16119ec  milux-init
 c58b5c331f0c3ae9339e3b71d3f2f1219638c0d9ba2c177cbf9c84d1d34a9edfda382b8a55b51d0b9f1bc9e720736fb88cdd658ec3618cc9f9f04ec465edf9f3  90-milux-bootlogo.files
+73013f90bd6897eea6229dd6fa0146f368bc7feba76762e350ec81936af5f05a14b5e29728944dd284b6c914e3b093069428d83569333618981e063c2dfc3ad0  90-milux-quiet-beebzzr.sh
 2427bcf4a90f41e9518489c80661af5ca9b315e49b8bccd9bc83ad3c144a443b5bab2fac4225110f781ee577415c33dd5db4ffcc9a43a79a47025f108ec8763b  milux-splash
 e10cb7946279ab5ca63e4cc656bdf2a57697ab9366339bde6cf820dbe094d53bbd46005bacefea05422c7cb2f0f1bfc26f56fbeb5197732a131d40ba4b71e22c  milux-splash-tinydm.conf
 5af21c89d3b4fa9556479e57de6885d9edc593847beb45dc6a30ea950011729291249c4c5bcb5b6f1b44b8a3df234319361ecc0480601b3a375a9e2b9e864b4c  milux-splash-plymouth-quit.conf
