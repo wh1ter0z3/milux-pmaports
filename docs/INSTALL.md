@@ -3,7 +3,7 @@
 MiLux replaces Android on the **Xiaomi Mi Pad 1** (A0101, `mocha`, NVIDIA Tegra K1, 2 GB RAM). It is a postmarketOS
 (Alpine Linux) system with mainline Linux 7.3, a touch shell on Sxmo/sway and its own small apps.
 
-**This is a beta.** It erases Android and everything on the tablet. Take the backup first and keep it: you need it to go
+**This is a release candidate**, tested on one tablet. It erases Android and everything on the tablet. Take the backup first and keep it: you need it to go
 back to Android, and it is a second source for the speaker and sensor firmware ([Firmware](#firmware-if-the-installer-didnt-add-it)).
 
 ## What works
@@ -17,7 +17,8 @@ to 3840x2160 for mpv, ffmpeg, GStreamer apps and Smedio (VA-API), auto-rotate, l
 Known issues: occasional random restart; Wi-Fi drops now and then; the front camera can tear or streak at the top of
 the picture when something moves fast; camera image quality is still being tuned (focus, sharpness, colours; rear
 corners a little pink under warm light); the display can stay dark after toggling it with the Sxmo power-button menu
-(use the power key); H.264 videos with custom scaling matrices are decoded in software, 4096-wide (DCI 4K) videos not
+(use the power key); after powering off with the charger connected, re-plugging it does not show the charging screen
+(start it with the power key); the screen blinks once when Linux takes over the display; H.264 videos with custom scaling matrices are decoded in software, 4096-wide (DCI 4K) videos not
 at all; Firefox decodes video in software unless started with `MOZ_DISABLE_RDD_SANDBOX=1` (that runs its media
 decoders unsandboxed). Details: [HARDWARE.md](HARDWARE.md).
 
@@ -78,7 +79,8 @@ and `vendor`) and lists what it found.
    erases MiLux.
 5. Reboot → System. Continue with [First start](#first-start).
 
-The installer's log is `milux-install.log` next to the zip. Details of every check and write:
+The installer's log, `milux-install.log`, is saved next to the zip when it is on a card or stick, as
+`/boot/milux-install.log` once MiLux is written, and as `/tmp/milux-install.log` in recovery until you reboot. Details of every check and write:
 [RECOVERY-ZIP.md](RECOVERY-ZIP.md).
 
 ## Developer route: fastboot and flash.sh
@@ -128,8 +130,9 @@ once Remote access is on and your computer's key is added, see below).
 
 ## First start
 
-The first boot takes about a minute (Mi logo, MiLux logo, a short vibration, then text, then the desktop; with the
-firmware it restarts once first). The **setup** opens by itself: Wi-Fi, your PIN, light or dark look
+At power-on the tablet shows the bootloader's logo (the MiLux penguin, or the Mi logo if you kept it), then the MiLux
+penguin until the desktop appears, without any text; a normal boot takes about 11 seconds. After the `flash.sh` route,
+the first boot installs the firmware and then restarts once by itself. The **setup** opens by itself: Wi-Fi, your PIN, light or dark look
 and a wallpaper.
 
 - **There is no default PIN.** The setup asks you to choose one (4 to 8 digits) before it goes on; until then the
@@ -160,7 +163,7 @@ sudo milux-firmware-import ~/system.ext4.win
 ```
 
 It installs the speaker and Bluetooth firmware and runs `milux-isp-extract`: the open baseline `isp-ov5693.bin`
-(**the cameras show black and white** in this beta until its colour table is calibrated) plus your unit's
+(**the cameras show black and white** in this release until its colour table is calibrated) plus your unit's
 `isp-imx179.cal` / `isp-ov5693.cal` colour calibration from `libnvodm_imager.so`. [FIRMWARE.md](FIRMWARE.md) lists
 the files and what each is for.
 
@@ -169,8 +172,8 @@ the files and what each is for.
 - Swipe down from the top edge: quick settings (Wi-Fi, Bluetooth, brightness, volume, EasyEye night light: tap to
   switch, hold for warmer).
 - The keys under the screen are Back, Home and Recents.
-- Plugging in the charger with the tablet off starts a charger mode (it charges without starting the desktop; hold
-  the power key to start).
+- Plugging in the charger with the tablet off shows the charging screen (a ring with the charge level; it charges
+  without starting the desktop). Hold the power key to start MiLux.
 - Updates: `sudo apk upgrade` updates the Alpine/postmarketOS packages. The packages MiLux patches (kernel, Mesa,
   GStreamer's bad plug-ins, the keyboard, the device package) are pinned and only change with a MiLux update; if
   `apk upgrade` stops because of a pinned package, wait for the next MiLux release instead of forcing it.
